@@ -50,6 +50,8 @@ impl Emitter<'_> {
         let mut fields = Vec::with_capacity(members.len());
         for ((_, ty), name) in members.iter().zip(&names) {
             let key = self.text_as(self.key.node, self.string_type()?, name.as_bytes())?;
+            // Earlier child decoders can collect before this key is used.
+            self.root_value(key, self.string_type()?);
             let field = self.dictionary_lookup(collection, key, width);
             fields.push((
                 self.plan.layouts[ty.ok_or("Wasm: decode field type missing")?].id(),

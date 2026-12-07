@@ -24,7 +24,7 @@ fn decoder_array_diagnostic_paths_survive_collection_before_child_handoff() {
                     result.unwrap(),
                     serde_json::json!({"field_roles": [
                         {"title": "first long title"}, {"title": "second long title"}
-                    ]})
+                    ], "long_field_after_array": "retained"})
                 );
             } else {
                 let error = result.unwrap_err();
