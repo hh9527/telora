@@ -1,0 +1,469 @@
+use std::prelude as prelude;
+use std::type_property as property;
+use std::type_desc as td;
+use std::type_memorizer as memo;
+use std::array as array;
+use std::dict as dict;
+use std::string as string;
+use std::codec as codec;
+use std::value::{ Value };
+
+type EnumMemberSpec = struct {
+    id: String,
+    wire: String,
+    itag: Option(Int),
+    description: String,
+};
+
+type DimensionSpec = struct {
+    name: String,
+    members: Array(EnumMemberSpec),
+};
+
+type FieldSpec = struct {
+    name: String,
+    column: String,
+    role: String,
+    field_type: String,
+    nullable: Bool,
+    filterable: Bool,
+    exact: Bool,
+    search: Bool,
+    description: String,
+    dim_ref: Option(String),
+};
+
+type DatasetSpec = struct {
+    id: String,
+    source: String,
+    entity: String,
+    grain: String,
+    fields: Array(FieldSpec),
+};
+
+type RelationSpec = struct {
+    name: String,
+    from_dataset: String,
+    to_dataset: String,
+    from_field: String,
+    to_field: String,
+};
+
+type World = struct {
+    revision: String,
+    dimensions: Array(DimensionSpec),
+    datasets: Array(DatasetSpec),
+    relations: Array(RelationSpec),
+    dimension_index: Dict(DimensionSpec),
+    dataset_index: Dict(DatasetSpec),
+};
+
+# --- Legacy runtime reflection properties ---
+
+@prelude::property(PropertyTarget::Variant)
+type VariantTagsProp = struct {
+    wire: Option(String),
+    itag: Option(Int),
+};
+
+@prelude::property(PropertyTarget::Variant)
+type VariantDescProp = struct {
+    text: String,
+};
+
+@prelude::property(PropertyTarget::Type)
+type DatasetProp = struct {
+    id: String,
+    source: String,
+    entity: String,
+    grain: String,
+};
+
+@prelude::property(PropertyTarget::Field)
+type ColumnProp = struct {
+    column: String,
+};
+
+@prelude::property(PropertyTarget::Field)
+type RoleProp = struct {
+    role: String,
+};
+
+@prelude::property(PropertyTarget::Field)
+type FlagsProp = struct {
+    filterable: Bool,
+    exact: Bool,
+    search: Bool,
+};
+
+@prelude::property(PropertyTarget::Field)
+type FieldDescProp = struct {
+    text: String,
+};
+
+@prelude::property(PropertyTarget::Field)
+type DimRefProp = struct {
+    name: String,
+};
+
+def itag: Fn(Int) -> Fn(property::VariantPropertyCtx, Option(VariantTagsProp)) -> VariantTagsProp = fn(v) {
+    fn(ctx, prev) {
+        match prev {
+            Some(p) => { wire: p.wire, itag: Some(v) },
+            None => { wire: None, itag: Some(v) },
+        }
+    }
+};
+
+def rename: Fn(String) -> Fn(property::VariantPropertyCtx, Option(VariantTagsProp)) -> VariantTagsProp = fn(w) {
+    fn(ctx, prev) {
+        match prev {
+            Some(p) => { wire: Some(w), itag: p.itag },
+            None => { wire: Some(w), itag: None },
+        }
+    }
+};
+
+def variant_description: Fn(String) -> Fn(property::VariantPropertyCtx, Option(VariantDescProp)) -> VariantDescProp = fn(text) {
+    fn(ctx, prev) { { text } }
+};
+
+def dataset: Fn(String, String, String, String) -> Fn(Type, Option(DatasetProp)) -> DatasetProp =
+    fn(id, source, entity, grain) {
+        fn(ctx, prev) { { id, source, entity, grain } }
+    };
+
+def column: Fn(String) -> Fn(property::FieldPropertyCtx, Option(ColumnProp)) -> ColumnProp = fn(column) {
+    fn(ctx, prev) { { column } }
+};
+
+def field_role: Fn(String) -> Fn(property::FieldPropertyCtx, Option(RoleProp)) -> RoleProp = fn(role) {
+    fn(ctx, prev) { { role } }
+};
+
+def filterable: Fn(property::FieldPropertyCtx, Option(FlagsProp)) -> FlagsProp = fn(ctx, prev) {
+    match prev {
+        Some(p) => { filterable: True, exact: p.exact, search: p.search },
+        None => { filterable: True, exact: False, search: False },
+    }
+};
+
+def exact: Fn(property::FieldPropertyCtx, Option(FlagsProp)) -> FlagsProp = fn(ctx, prev) {
+    match prev {
+        Some(p) => { filterable: p.filterable, exact: True, search: p.search },
+        None => { filterable: False, exact: True, search: False },
+    }
+};
+
+def search: Fn(property::FieldPropertyCtx, Option(FlagsProp)) -> FlagsProp = fn(ctx, prev) {
+    match prev {
+        Some(p) => { filterable: p.filterable, exact: p.exact, search: True },
+        None => { filterable: False, exact: False, search: True },
+    }
+};
+
+def field_description: Fn(String) -> Fn(property::FieldPropertyCtx, Option(FieldDescProp)) -> FieldDescProp = fn(text) {
+    fn(ctx, prev) { { text } }
+};
+
+def dim_ref: Fn(String) -> Fn(property::FieldPropertyCtx, Option(DimRefProp)) -> DimRefProp = fn(name) {
+    fn(ctx, prev) { { name } }
+};
+
+def resolved: Fn(Type) -> Type = fn(ty) {
+    if td::kind(ty) == td::TypeDescKind::Ref {
+        match td::resolve(ty) {
+            Ok(inner) => inner,
+            Err(err) => fail!(err.message),
+        }
+    } else {
+        ty
+    }
+};
+
+def unwrap_option: Fn(Type) -> (Bool, Type) = fn(ty) {
+    if td::kind(ty) == td::TypeDescKind::Enum && td::name(ty) == None {
+        let cs = td::children(ty);
+        if array::length(cs) == 1 {
+            (True, cs[0])
+        } else {
+            (False, ty)
+        }
+    } else {
+        (False, ty)
+    }
+};
+
+def short_name: Fn(String) -> String = fn(full) {
+    let parts = string::split(full, "::");
+    let n = array::length(parts);
+    if n == 0 { full } else { parts[n - 1] }
+};
+
+def legacy_type_name: Fn(Type) -> String = fn(ty) {
+    if ty == Int.type {
+        "Int"
+    } else if ty == Float.type {
+        "Float"
+    } else if ty == Bool.type {
+        "Bool"
+    } else if ty == String.type {
+        "String"
+    } else if ty == Bytes.type {
+        "Bytes"
+    } else {
+        match td::name(ty) {
+            Some(n) => short_name(n),
+            None => match td::kind(ty) {
+                td::TypeDescKind::Array => `Array(\{legacy_type_name(td::children(ty)[0])})`,
+                _ => "Other",
+            },
+        }
+    }
+};
+
+def prepare_dimension: Fn(Type) -> DimensionSpec = fn(ty) {
+    let body = resolved(ty);
+    if td::kind(body) != td::TypeDescKind::Enum {
+        fail!("dimension requires an enum type", ty)
+    } else { () };
+    let name = match td::name(ty) {
+        Some(n) => short_name(n),
+        None => fail!("dimension requires a named type", ty),
+    };
+    let members = array::map(td::variants(body), fn(v) {
+        let tags = property::get_variant_prop(ty, v.index, VariantTagsProp.type);
+        let wire = match tags {
+            Some(t) => match t.wire { Some(w) => w, None => v.name },
+            None => v.name,
+        };
+        let itag_v = match tags {
+            Some(t) => t.itag,
+            None => None,
+        };
+        let desc = match property::get_variant_prop(ty, v.index, VariantDescProp.type) {
+            Some(d) => d.text,
+            None => "",
+        };
+        { id: v.name, wire, itag: itag_v, description: desc }.ty!(EnumMemberSpec)
+    });
+    { name, members }
+};
+
+def dimension_memo: memo::TypeMemorizer(DimensionSpec) = memo::type_memorizer(prepare_dimension);
+
+def register_dimension: Fn(Type) -> DimensionSpec = fn(ty) {
+    memo::computed_with_type(dimension_memo, ty)
+};
+
+def prepare_dataset: Fn(Type) -> DatasetSpec = fn(ty) {
+    let meta = match property::get_type_prop(ty, DatasetProp.type) {
+        Some(d) => d,
+        None => fail!("dataset type missing @onto::dataset", ty),
+    };
+    let fields = array::map(td::fields(ty), fn(f) {
+        let col = match property::get_field_prop(ty, f.index, ColumnProp.type) {
+            Some(c) => c.column,
+            None => f.name,
+        };
+        let role = match property::get_field_prop(ty, f.index, RoleProp.type) {
+            Some(r) => r.role,
+            None => "attribute",
+        };
+        let flags = match property::get_field_prop(ty, f.index, FlagsProp.type) {
+            Some(fl) => fl,
+            None => { filterable: False, exact: False, search: False }.ty!(FlagsProp),
+        };
+        let desc = match property::get_field_prop(ty, f.index, FieldDescProp.type) {
+            Some(d) => d.text,
+            None => "",
+        };
+        let dref = match property::get_field_prop(ty, f.index, DimRefProp.type) {
+            Some(r) => Some(r.name),
+            None => None,
+        };
+        let pair = unwrap_option(f.ty);
+        {
+            name: f.name,
+            column: col,
+            role,
+            field_type: legacy_type_name(pair.1),
+            nullable: pair.0,
+            filterable: flags.filterable,
+            exact: flags.exact,
+            search: flags.search,
+            description: desc,
+            dim_ref: dref,
+        }.ty!(FieldSpec)
+    });
+    {
+        id: meta.id,
+        source: meta.source,
+        entity: meta.entity,
+        grain: meta.grain,
+        fields,
+    }
+};
+
+def dataset_memo: memo::TypeMemorizer(DatasetSpec) = memo::type_memorizer(prepare_dataset);
+
+def register_dataset: Fn(Type) -> DatasetSpec = fn(ty) {
+    memo::computed_with_type(dataset_memo, ty)
+};
+
+# --- Shared world builder and query dispatch (identical between legacy & next) ---
+
+def build_world: Fn(String, Array(DimensionSpec), Array(DatasetSpec), Array(RelationSpec)) -> World =
+    fn(revision, dimensions, datasets, relations) {
+        let dimension_index = dict::from_pairs(array::map(dimensions, fn(d) { (d.name, d) }));
+        let dataset_index = dict::from_pairs(array::map(datasets, fn(d) { (d.id, d) }));
+        { revision, dimensions, datasets, relations, dimension_index, dataset_index }
+    };
+
+type Request = struct {
+    op: String,
+    name: Option(String),
+    from: Option(String),
+    to: Option(String),
+    keyword: Option(String),
+};
+
+type FieldView = struct {
+    name: String,
+    column: String,
+    role: String,
+};
+
+type DatasetFieldHit = struct {
+    dataset: String,
+    field: String,
+    column: String,
+    role: String,
+};
+
+def filterable_of: Fn(DatasetSpec) -> Array(FieldView) = fn(ds) {
+    array::map(
+        array::filter(ds.fields, fn(f) { f.filterable }),
+        fn(f) { { name: f.name, column: f.column, role: f.role }.ty!(FieldView) }
+    )
+};
+
+def require_opt: Fn(Option(String), String) -> String = fn(opt, field) {
+    match opt {
+        Some(v) => v,
+        None => fail!("missing request field", field),
+    }
+};
+
+def dispatch: Fn(World, Value) -> Value = fn(world, input) {
+    let req = codec::decode@[Request](input).unwrap!();
+    if req.op == "summary" {
+        let total_fields = array::fold(world.datasets, 0, fn(acc, d) { acc + array::length(d.fields) });
+        let filterable_fields = array::fold(world.datasets, 0, fn(acc, d) {
+            acc + array::length(array::filter(d.fields, fn(f) { f.filterable }))
+        });
+        let searchable_fields = array::fold(world.datasets, 0, fn(acc, d) {
+            acc + array::length(array::filter(d.fields, fn(f) { f.search }))
+        });
+        let total_enum_members = array::fold(world.dimensions, 0, fn(acc, d) {
+            acc + array::length(d.members)
+        });
+        Value::Object({
+            revision: Value::String(world.revision),
+            dataset_count: Value::Int(array::length(world.datasets)),
+            dimension_count: Value::Int(array::length(world.dimensions)),
+            relation_count: Value::Int(array::length(world.relations)),
+            total_fields: Value::Int(total_fields),
+            filterable_fields: Value::Int(filterable_fields),
+            searchable_fields: Value::Int(searchable_fields),
+            total_enum_members: Value::Int(total_enum_members),
+        })
+    } else if req.op == "describe_dataset" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dataset_index, key) {
+            Some(ds) => codec::encode(ds),
+            None => fail!("unknown dataset", key),
+        }
+    } else if req.op == "describe_dimension" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dimension_index, key) {
+            Some(dim) => codec::encode(dim),
+            None => fail!("unknown dimension", key),
+        }
+    } else if req.op == "find_filterable" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dataset_index, key) {
+            Some(ds) => codec::encode(filterable_of(ds)),
+            None => fail!("unknown dataset", key),
+        }
+    } else if req.op == "plan_join" {
+        let from_name = require_opt(req.from, "from");
+        let to_name = require_opt(req.to, "to");
+        let from_ds = match dict::get(world.dataset_index, from_name) {
+            Some(ds) => ds,
+            None => fail!("unknown source dataset", from_name),
+        };
+        let to_ds = match dict::get(world.dataset_index, to_name) {
+            Some(ds) => ds,
+            None => fail!("unknown target dataset", to_name),
+        };
+        let matched = array::filter(world.relations, fn(r) {
+            r.from_dataset == from_name && r.to_dataset == to_name
+        });
+        Value::Object({
+            from: Value::String(from_name),
+            to: Value::String(to_name),
+            relations: codec::encode(matched),
+            from_filterable: codec::encode(filterable_of(from_ds)),
+            to_filterable: codec::encode(filterable_of(to_ds)),
+        })
+    } else if req.op == "search_fields" {
+        let kw = require_opt(req.keyword, "keyword");
+        let hits = array::flat_map(world.datasets, fn(ds) {
+            array::map(
+                array::filter(ds.fields, fn(f) {
+                    string::contains(f.name, kw) || string::contains(f.column, kw) || string::contains(f.description, kw)
+                }),
+                fn(f) {
+                    { dataset: ds.id, field: f.name, column: f.column, role: f.role }.ty!(DatasetFieldHit)
+                }
+            )
+        });
+        codec::encode(hits)
+    } else {
+        fail!("unknown request op", req.op)
+    }
+};
+
+pub use self::{
+    EnumMemberSpec,
+    DimensionSpec,
+    FieldSpec,
+    DatasetSpec,
+    RelationSpec,
+    World,
+    Request,
+    VariantTagsProp,
+    VariantDescProp,
+    DatasetProp,
+    ColumnProp,
+    RoleProp,
+    FlagsProp,
+    FieldDescProp,
+    DimRefProp,
+    itag,
+    rename,
+    variant_description,
+    dataset,
+    column,
+    field_role,
+    filterable,
+    exact,
+    search,
+    field_description,
+    dim_ref,
+    register_dimension,
+    register_dataset,
+    build_world,
+    dispatch,
+};

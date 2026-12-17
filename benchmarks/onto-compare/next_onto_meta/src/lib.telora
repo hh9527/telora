@@ -1,0 +1,172 @@
+use std::array as array;
+use std::meta as meta;
+
+def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) = fn(attrs, name) {
+    array::find(attrs, fn(a) { a.attr.name == name })
+};
+
+def string_arg: Fn(meta::AttrInstance, Int) -> Option(String) = fn(attr, idx) {
+    match array::get(attr.args, idx) {
+        Some(arg) => match arg {
+            meta::AttrArg::String(s) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def int_arg: Fn(meta::AttrInstance, Int) -> Option(Int) = fn(attr, idx) {
+    match array::get(attr.args, idx) {
+        Some(arg) => match arg {
+            meta::AttrArg::Int(v) => Some(v),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def type_name: Fn(meta::TypeRef) -> String = fn(ty) {
+    match ty {
+        meta::TypeRef::Int => "Int",
+        meta::TypeRef::Float => "Float",
+        meta::TypeRef::String => "String",
+        meta::TypeRef::Bool => "Bool",
+        meta::TypeRef::Bytes => "Bytes",
+        meta::TypeRef::Unit => "Unit",
+        meta::TypeRef::Named((sym, _)) => sym.name,
+        meta::TypeRef::Array(inner) => `Array(\{type_name(inner)})`,
+        meta::TypeRef::Option(inner) => `Option(\{type_name(inner)})`,
+        _ => "Other",
+    }
+};
+
+def expand_dimension: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        match input.target.kind {
+            meta::TypeKind::Enum => {
+                let empty_sym: meta::Sym = { module: "", name: "" };
+                let member_exprs = array::map(input.target.variants, fn(v) {
+                    let wire = match find_attr(v.attrs, "rename") {
+                        Some(a) => match string_arg(a, 0) { Some(s) => s, None => v.name },
+                        None => v.name,
+                    };
+                    let itag_expr = match find_attr(v.attrs, "itag") {
+                        Some(a) => match int_arg(a, 0) {
+                            Some(n) => quote!(Some($(n))),
+                            None => quote!(None),
+                        },
+                        None => quote!(None),
+                    };
+                    let desc = match find_attr(v.attrs, "description") {
+                        Some(a) => match string_arg(a, 0) { Some(s) => s, None => "" },
+                        None => "",
+                    };
+                    meta::Expr::RecordLit((empty_sym, [
+                        ("id", quote!($(v.name))),
+                        ("wire", quote!($(wire))),
+                        ("itag", itag_expr),
+                        ("description", quote!($(desc))),
+                    ]))
+                });
+                let dim_expr = meta::Expr::RecordLit((empty_sym, [
+                    ("name", quote!($(input.target.sym.name))),
+                    ("members", meta::Expr::ArrayLit(member_exprs)),
+                ]));
+                let bounds: Array(meta::ImplBound) = [];
+                Ok({
+                    bounds,
+                    methods: [{
+                        name: "spec",
+                        body: meta::Expr::Lambda(([], dim_expr)),
+                    }],
+                })
+            },
+            _ => Err({
+                message: `@DimensionMeta requires an enum type, found '\{input.target.sym.name}'`,
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+def expand_dataset: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        match input.target.kind {
+            meta::TypeKind::Struct => match find_attr(input.target.attrs, "dataset") {
+                None => Err({
+                    message: `@DatasetMeta on '\{input.target.sym.name}' requires @DatasetMeta::dataset(id, source, entity, grain)`,
+                    loc: Some(input.target.loc),
+                }),
+                Some(ds_attr) => {
+                    let ds_id = match string_arg(ds_attr, 0) { Some(s) => s, None => input.target.sym.name };
+                    let ds_source = match string_arg(ds_attr, 1) { Some(s) => s, None => "" };
+                    let ds_entity = match string_arg(ds_attr, 2) { Some(s) => s, None => "" };
+                    let ds_grain = match string_arg(ds_attr, 3) { Some(s) => s, None => "" };
+                    let empty_sym: meta::Sym = { module: "", name: "" };
+                    let field_exprs = array::map(input.target.fields, fn(f) {
+                        let col = match find_attr(f.attrs, "column") {
+                            Some(a) => match string_arg(a, 0) { Some(s) => s, None => f.name },
+                            None => f.name,
+                        };
+                        let role = match find_attr(f.attrs, "field_role") {
+                            Some(a) => match string_arg(a, 0) { Some(s) => s, None => "attribute" },
+                            None => "attribute",
+                        };
+                        let is_filterable = array::any(f.attrs, fn(a) { a.attr.name == "filterable" });
+                        let is_exact = array::any(f.attrs, fn(a) { a.attr.name == "exact" });
+                        let is_search = array::any(f.attrs, fn(a) { a.attr.name == "search" });
+                        let desc = match find_attr(f.attrs, "description") {
+                            Some(a) => match string_arg(a, 0) { Some(s) => s, None => "" },
+                            None => "",
+                        };
+                        let dim_ref_expr = match find_attr(f.attrs, "dim_ref") {
+                            Some(a) => match string_arg(a, 0) {
+                                Some(s) => quote!(Some($(s))),
+                                None => quote!(None),
+                            },
+                            None => quote!(None),
+                        };
+                        let (is_nullable, ftype_name) = match f.ty {
+                            meta::TypeRef::Option(inner) => (True, type_name(inner)),
+                            other => (False, type_name(other)),
+                        };
+                        meta::Expr::RecordLit((empty_sym, [
+                            ("name", quote!($(f.name))),
+                            ("column", quote!($(col))),
+                            ("role", quote!($(role))),
+                            ("field_type", quote!($(ftype_name))),
+                            ("nullable", quote!($(is_nullable))),
+                            ("filterable", quote!($(is_filterable))),
+                            ("exact", quote!($(is_exact))),
+                            ("search", quote!($(is_search))),
+                            ("description", quote!($(desc))),
+                            ("dim_ref", dim_ref_expr),
+                        ]))
+                    });
+                    let ds_expr = meta::Expr::RecordLit((empty_sym, [
+                        ("id", quote!($(ds_id))),
+                        ("source", quote!($(ds_source))),
+                        ("entity", quote!($(ds_entity))),
+                        ("grain", quote!($(ds_grain))),
+                        ("fields", meta::Expr::ArrayLit(field_exprs)),
+                    ]));
+                    let bounds: Array(meta::ImplBound) = [];
+                    Ok({
+                        bounds,
+                        methods: [{
+                            name: "spec",
+                            body: meta::Expr::Lambda(([], ds_expr)),
+                        }],
+                    })
+                },
+            },
+            _ => Err({
+                message: `@DatasetMeta requires a struct type, found '\{input.target.sym.name}'`,
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+pub use self::{
+    expand_dimension,
+    expand_dataset,
+};

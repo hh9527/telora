@@ -1,0 +1,219 @@
+use std::array as array;
+use std::dict as dict;
+use std::string as string;
+use std::codec as codec;
+use std::meta as meta;
+use std::value::{ Value };
+
+type EnumMemberSpec = struct {
+    id: String,
+    wire: String,
+    itag: Option(Int),
+    description: String,
+};
+
+type DimensionSpec = struct {
+    name: String,
+    members: Array(EnumMemberSpec),
+};
+
+type FieldSpec = struct {
+    name: String,
+    column: String,
+    role: String,
+    field_type: String,
+    nullable: Bool,
+    filterable: Bool,
+    exact: Bool,
+    search: Bool,
+    description: String,
+    dim_ref: Option(String),
+};
+
+type DatasetSpec = struct {
+    id: String,
+    source: String,
+    entity: String,
+    grain: String,
+    fields: Array(FieldSpec),
+};
+
+type RelationSpec = struct {
+    name: String,
+    from_dataset: String,
+    to_dataset: String,
+    from_field: String,
+    to_field: String,
+};
+
+type World = struct {
+    revision: String,
+    dimensions: Array(DimensionSpec),
+    datasets: Array(DatasetSpec),
+    relations: Array(RelationSpec),
+    dimension_index: Dict(DimensionSpec),
+    dataset_index: Dict(DatasetSpec),
+};
+
+# --- Compile-time closed Stage 0 AutoImpl traits ---
+
+@meta::auto_impl("onto_meta/lib:expand_dimension")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DimensionMeta {
+    @meta::attr(Variant) itag: Fn(Int),
+    @meta::attr(Variant) rename: Fn(String),
+    @meta::attr(Variant) description: Fn(String),
+    spec: Fn() -> DimensionSpec,
+};
+
+@meta::auto_impl("onto_meta/lib:expand_dataset")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DatasetMeta {
+    @meta::attr(Type) dataset: Fn(String, String, String, String),
+    @meta::attr(Field) column: Fn(String),
+    @meta::attr(Field) field_role: Fn(String),
+    @meta::attr(Field) filterable,
+    @meta::attr(Field) exact,
+    @meta::attr(Field) search,
+    @meta::attr(Field) description: Fn(String),
+    @meta::attr(Field) dim_ref: Fn(String),
+    spec: Fn() -> DatasetSpec,
+};
+
+# --- Shared world builder and query dispatch (identical between legacy & next) ---
+
+def build_world: Fn(String, Array(DimensionSpec), Array(DatasetSpec), Array(RelationSpec)) -> World =
+    fn(revision, dimensions, datasets, relations) {
+        let dimension_index = dict::from_pairs(array::map(dimensions, fn(d) { (d.name, d) }));
+        let dataset_index = dict::from_pairs(array::map(datasets, fn(d) { (d.id, d) }));
+        { revision, dimensions, datasets, relations, dimension_index, dataset_index }
+    };
+
+type Request = struct {
+    op: String,
+    name: Option(String),
+    from: Option(String),
+    to: Option(String),
+    keyword: Option(String),
+};
+
+type FieldView = struct {
+    name: String,
+    column: String,
+    role: String,
+};
+
+type DatasetFieldHit = struct {
+    dataset: String,
+    field: String,
+    column: String,
+    role: String,
+};
+
+def filterable_of: Fn(DatasetSpec) -> Array(FieldView) = fn(ds) {
+    array::map(
+        array::filter(ds.fields, fn(f) { f.filterable }),
+        fn(f) { { name: f.name, column: f.column, role: f.role }.ty!(FieldView) }
+    )
+};
+
+def require_opt: Fn(Option(String), String) -> String = fn(opt, field) {
+    match opt {
+        Some(v) => v,
+        None => fail!("missing request field", field),
+    }
+};
+
+def dispatch: Fn(World, Value) -> Value = fn(world, input) {
+    let req = codec::decode@[Request](input).unwrap!();
+    if req.op == "summary" {
+        let total_fields = array::fold(world.datasets, 0, fn(acc, d) { acc + array::length(d.fields) });
+        let filterable_fields = array::fold(world.datasets, 0, fn(acc, d) {
+            acc + array::length(array::filter(d.fields, fn(f) { f.filterable }))
+        });
+        let searchable_fields = array::fold(world.datasets, 0, fn(acc, d) {
+            acc + array::length(array::filter(d.fields, fn(f) { f.search }))
+        });
+        let total_enum_members = array::fold(world.dimensions, 0, fn(acc, d) {
+            acc + array::length(d.members)
+        });
+        Value::Object({
+            revision: Value::String(world.revision),
+            dataset_count: Value::Int(array::length(world.datasets)),
+            dimension_count: Value::Int(array::length(world.dimensions)),
+            relation_count: Value::Int(array::length(world.relations)),
+            total_fields: Value::Int(total_fields),
+            filterable_fields: Value::Int(filterable_fields),
+            searchable_fields: Value::Int(searchable_fields),
+            total_enum_members: Value::Int(total_enum_members),
+        })
+    } else if req.op == "describe_dataset" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dataset_index, key) {
+            Some(ds) => codec::encode(ds),
+            None => fail!("unknown dataset", key),
+        }
+    } else if req.op == "describe_dimension" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dimension_index, key) {
+            Some(dim) => codec::encode(dim),
+            None => fail!("unknown dimension", key),
+        }
+    } else if req.op == "find_filterable" {
+        let key = require_opt(req.name, "name");
+        match dict::get(world.dataset_index, key) {
+            Some(ds) => codec::encode(filterable_of(ds)),
+            None => fail!("unknown dataset", key),
+        }
+    } else if req.op == "plan_join" {
+        let from_name = require_opt(req.from, "from");
+        let to_name = require_opt(req.to, "to");
+        let from_ds = match dict::get(world.dataset_index, from_name) {
+            Some(ds) => ds,
+            None => fail!("unknown source dataset", from_name),
+        };
+        let to_ds = match dict::get(world.dataset_index, to_name) {
+            Some(ds) => ds,
+            None => fail!("unknown target dataset", to_name),
+        };
+        let matched = array::filter(world.relations, fn(r) {
+            r.from_dataset == from_name && r.to_dataset == to_name
+        });
+        Value::Object({
+            from: Value::String(from_name),
+            to: Value::String(to_name),
+            relations: codec::encode(matched),
+            from_filterable: codec::encode(filterable_of(from_ds)),
+            to_filterable: codec::encode(filterable_of(to_ds)),
+        })
+    } else if req.op == "search_fields" {
+        let kw = require_opt(req.keyword, "keyword");
+        let hits = array::flat_map(world.datasets, fn(ds) {
+            array::map(
+                array::filter(ds.fields, fn(f) {
+                    string::contains(f.name, kw) || string::contains(f.column, kw) || string::contains(f.description, kw)
+                }),
+                fn(f) {
+                    { dataset: ds.id, field: f.name, column: f.column, role: f.role }.ty!(DatasetFieldHit)
+                }
+            )
+        });
+        codec::encode(hits)
+    } else {
+        fail!("unknown request op", req.op)
+    }
+};
+
+pub use self::{
+    EnumMemberSpec,
+    DimensionSpec,
+    FieldSpec,
+    DatasetSpec,
+    RelationSpec,
+    World,
+    Request,
+    DimensionMeta,
+    DatasetMeta,
+    build_world,
+    dispatch,
+};
