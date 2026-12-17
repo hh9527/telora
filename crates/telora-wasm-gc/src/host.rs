@@ -78,7 +78,7 @@ pub struct StoreState {
     pub manifest: Manifest,
     pub line_indices: Vec<(u32, SourceLines)>,
     pub host_pres: Option<HostPres>,
-    pub value_pres: Option<ValuePres>,
+    pub value_pres: Option<Arc<ValuePres>>,
     pub regexes: Vec<regex::Regex>,
     pub fmts: Vec<FmtNode>,
     pub blames: Vec<BlameRecord>,

@@ -15,56 +15,91 @@ use telora_data::{
 };
 use crate::json_text::Writer;
 use wasmtime::{
-    ArrayRef, ArrayRefPre, AsContextMut, Caller, HeapType, Rooted, StructRef, StructRefPre, Val,
-    ValType,
+    ArrayRef, ArrayRefPre, AsContext, AsContextMut, Caller, HeapType, Rooted, StructRef,
+    StructRefPre, Val, ValType,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
+pub struct ValueTags {
+    pub none: i32,
+    pub true_: i32,
+    pub false_: i32,
+    pub int: i32,
+    pub float: i32,
+    pub string: i32,
+    pub array: i32,
+    pub object: i32,
+}
+
+impl ValueTags {
+    pub fn from_manifest(manifest: &Manifest) -> wasmtime::Result<Self> {
+        let vty = manifest
+            .value_type
+            .ok_or_else(|| wasmtime::format_err!("module has no Value type"))?;
+        if manifest.types[vty as usize].kind != TypeKind::Enum {
+            wasmtime::bail!("Value must be Enum");
+        }
+        Ok(Self {
+            none: tag_for(manifest, "None")?,
+            true_: tag_for(manifest, "True")?,
+            false_: tag_for(manifest, "False")?,
+            int: tag_for(manifest, "Int")?,
+            float: tag_for(manifest, "Float")?,
+            string: tag_for(manifest, "String")?,
+            array: tag_for(manifest, "Array")?,
+            object: tag_for(manifest, "Object")?,
+        })
+    }
+}
+
 pub struct ValuePres {
-    pub v_none: Arc<StructRefPre>,
-    pub v_true: Arc<StructRefPre>,
-    pub v_false: Arc<StructRefPre>,
-    pub v_int: Arc<StructRefPre>,
-    pub v_float: Arc<StructRefPre>,
-    pub v_string: Arc<StructRefPre>,
-    pub v_array: Arc<StructRefPre>,
-    pub v_object: Arc<StructRefPre>,
-    pub arr_val_view: Arc<StructRefPre>,
-    pub arr_val_backing: Arc<ArrayRefPre>,
-    pub dict_val: Arc<StructRefPre>,
-    pub dict_keys_backing: Arc<ArrayRefPre>,
-    pub dict_vals_backing: Arc<ArrayRefPre>,
+    pub tags: ValueTags,
+    pub v_none: StructRefPre,
+    pub v_true: StructRefPre,
+    pub v_false: StructRefPre,
+    pub v_int: StructRefPre,
+    pub v_float: StructRefPre,
+    pub v_string: StructRefPre,
+    pub v_array: StructRefPre,
+    pub v_object: StructRefPre,
+    pub arr_val_view: StructRefPre,
+    pub arr_val_backing: ArrayRefPre,
+    pub dict_val: StructRefPre,
+    pub dict_keys_backing: ArrayRefPre,
+    pub dict_vals_backing: ArrayRefPre,
 }
 
 pub fn extract_value_pres(
-    store: &mut impl wasmtime::AsContextMut,
+    store: &mut impl AsContextMut<Data = StoreState>,
     witness_fn: &wasmtime::Func,
-) -> wasmtime::Result<ValuePres> {
+) -> wasmtime::Result<Arc<ValuePres>> {
+    let tags = ValueTags::from_manifest(&store.as_context().data().manifest)?;
     let ty = witness_fn.ty(&*store);
     let params: Vec<ValType> = ty.params().collect();
     if params.len() != 13 {
         wasmtime::bail!("expected 13 witness parameters, got {}", params.len());
     }
-    let get_struct = |idx: usize, store: &mut wasmtime::StoreContextMut<'_, _>| -> wasmtime::Result<Arc<StructRefPre>> {
+    let get_struct = |idx: usize, store: &mut wasmtime::StoreContextMut<'_, _>| -> wasmtime::Result<StructRefPre> {
         let ValType::Ref(r) = &params[idx] else {
             wasmtime::bail!("witness param {idx} is not a ref");
         };
         let HeapType::ConcreteStruct(st) = r.heap_type() else {
             wasmtime::bail!("witness param {idx} is not a concrete struct");
         };
-        Ok(Arc::new(StructRefPre::new(store, st.clone())))
+        Ok(StructRefPre::new(store, st.clone()))
     };
-    let get_array = |idx: usize, store: &mut wasmtime::StoreContextMut<'_, _>| -> wasmtime::Result<Arc<ArrayRefPre>> {
+    let get_array = |idx: usize, store: &mut wasmtime::StoreContextMut<'_, _>| -> wasmtime::Result<ArrayRefPre> {
         let ValType::Ref(r) = &params[idx] else {
             wasmtime::bail!("witness param {idx} is not a ref");
         };
         let HeapType::ConcreteArray(at) = r.heap_type() else {
             wasmtime::bail!("witness param {idx} is not a concrete array");
         };
-        Ok(Arc::new(ArrayRefPre::new(store, at.clone())))
+        Ok(ArrayRefPre::new(store, at.clone()))
     };
     let mut ctx = store.as_context_mut();
-    Ok(ValuePres {
+    Ok(Arc::new(ValuePres {
+        tags,
         v_none: get_struct(0, &mut ctx)?,
         v_true: get_struct(1, &mut ctx)?,
         v_false: get_struct(2, &mut ctx)?,
@@ -78,7 +113,7 @@ pub fn extract_value_pres(
         dict_val: get_struct(10, &mut ctx)?,
         dict_keys_backing: get_array(11, &mut ctx)?,
         dict_vals_backing: get_array(12, &mut ctx)?,
-    })
+    }))
 }
 
 fn tag_for(manifest: &Manifest, name: &str) -> wasmtime::Result<i32> {
@@ -121,21 +156,15 @@ pub fn parse_json_bytes_to_value_ref(
         }
     };
 
-    let manifest = store.as_context().data().manifest.clone();
-    let pres = store
-        .as_context()
-        .data()
-        .value_pres
-        .clone()
-        .ok_or_else(|| wasmtime::format_err!("ValuePres not bound for JSON value construction"))?;
-    let tag_none = tag_for(&manifest, "None")?;
-    let tag_true = tag_for(&manifest, "True")?;
-    let tag_false = tag_for(&manifest, "False")?;
-    let tag_int = tag_for(&manifest, "Int")?;
-    let tag_float = tag_for(&manifest, "Float")?;
-    let tag_string = tag_for(&manifest, "String")?;
-    let tag_array = tag_for(&manifest, "Array")?;
-    let tag_object = tag_for(&manifest, "Object")?;
+    let pres = Arc::clone(
+        store
+            .as_context()
+            .data()
+            .value_pres
+            .as_ref()
+            .ok_or_else(|| wasmtime::format_err!("ValuePres not bound for JSON value construction"))?,
+    );
+    let tags = pres.tags;
 
     let mut built: Vec<Option<Rooted<StructRef>>> = vec![None; plan.nodes.len()];
     for (idx, node) in plan.nodes.iter().enumerate() {
@@ -146,24 +175,24 @@ pub fn parse_json_bytes_to_value_ref(
             JsonKind::Null => StructRef::new(
                 &mut store,
                 &pres.v_none,
-                &[Val::I64(node_loc), Val::I32(tag_none)],
+                &[Val::I64(node_loc), Val::I32(tags.none)],
             )?,
             JsonKind::Bool(true) => StructRef::new(
                 &mut store,
                 &pres.v_true,
-                &[Val::I64(node_loc), Val::I32(tag_true)],
+                &[Val::I64(node_loc), Val::I32(tags.true_)],
             )?,
             JsonKind::Bool(false) => StructRef::new(
                 &mut store,
                 &pres.v_false,
-                &[Val::I64(node_loc), Val::I32(tag_false)],
+                &[Val::I64(node_loc), Val::I32(tags.false_)],
             )?,
             JsonKind::Int(n) => {
                 let inner = alloc_int_ref(&mut store, node_loc, *n)?;
                 StructRef::new(
                     &mut store,
                     &pres.v_int,
-                    &[Val::I64(node_loc), Val::I32(tag_int), Val::AnyRef(Some(inner.to_anyref()))],
+                    &[Val::I64(node_loc), Val::I32(tags.int), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
             }
             JsonKind::Float(f) => {
@@ -171,7 +200,7 @@ pub fn parse_json_bytes_to_value_ref(
                 StructRef::new(
                     &mut store,
                     &pres.v_float,
-                    &[Val::I64(node_loc), Val::I32(tag_float), Val::AnyRef(Some(inner.to_anyref()))],
+                    &[Val::I64(node_loc), Val::I32(tags.float), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
             }
             JsonKind::String(span) => {
@@ -179,7 +208,7 @@ pub fn parse_json_bytes_to_value_ref(
                 StructRef::new(
                     &mut store,
                     &pres.v_string,
-                    &[Val::I64(node_loc), Val::I32(tag_string), Val::AnyRef(Some(inner.to_anyref()))],
+                    &[Val::I64(node_loc), Val::I32(tags.string), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
             }
             JsonKind::Array(items) => {
@@ -203,7 +232,7 @@ pub fn parse_json_bytes_to_value_ref(
                 StructRef::new(
                     &mut store,
                     &pres.v_array,
-                    &[Val::I64(node_loc), Val::I32(tag_array), Val::AnyRef(Some(view.to_anyref()))],
+                    &[Val::I64(node_loc), Val::I32(tags.array), Val::AnyRef(Some(view.to_anyref()))],
                 )?
             }
             JsonKind::Object(fields) => {
@@ -235,7 +264,7 @@ pub fn parse_json_bytes_to_value_ref(
                 StructRef::new(
                     &mut store,
                     &pres.v_object,
-                    &[Val::I64(node_loc), Val::I32(tag_object), Val::AnyRef(Some(dict.to_anyref()))],
+                    &[Val::I64(node_loc), Val::I32(tags.object), Val::AnyRef(Some(dict.to_anyref()))],
                 )?
             }
         };
@@ -272,16 +301,12 @@ pub fn json_stringify_impl(
     indent: i32,
     call_loc: i64,
 ) -> wasmtime::Result<Option<Rooted<StructRef>>> {
-    let manifest = caller.data().manifest.clone();
-    let vty = manifest
-        .value_type
-        .ok_or_else(|| wasmtime::format_err!("module has no Value type"))?;
-    let info = &manifest.types[vty as usize];
-    if info.kind != TypeKind::Enum {
-        wasmtime::bail!("Value must be Enum");
-    }
+    let tags = match caller.data().value_pres.as_ref() {
+        Some(pres) => pres.tags,
+        None => ValueTags::from_manifest(&caller.data().manifest)?,
+    };
     let mut writer = Writer::new((indent >= 0).then_some(indent.min(16) as u32));
-    if let Err(msg) = write_value_rec(&mut caller, &manifest, vty, &val, &mut writer) {
+    if let Err(msg) = write_value_rec(&mut caller, tags, &val, &mut writer) {
         let loc = val.field(&mut caller, 0)?.i64().unwrap_or(call_loc);
         caller.data_mut().push_error(msg, loc);
         return Ok(None);
@@ -293,138 +318,130 @@ pub fn json_stringify_impl(
 
 fn write_value_rec(
     caller: &mut Caller<'_, StoreState>,
-    manifest: &Manifest,
-    vty: u32,
+    tags: ValueTags,
     val: &Rooted<StructRef>,
     writer: &mut Writer,
 ) -> Result<(), String> {
-    let info = &manifest.types[vty as usize];
     let tag = val
         .field(&mut *caller, 1)
         .map_err(|e| e.to_string())?
-        .unwrap_i32() as usize;
-    let variant = info
-        .variants
-        .get(tag)
-        .ok_or_else(|| "invalid Value variant tag".to_string())?;
-    match variant.name.as_str() {
-        "None" => writer.output.push_str("null"),
-        "True" => writer.output.push_str("true"),
-        "False" => writer.output.push_str("false"),
-        "Int" => {
-            let inner = val
-                .field(&mut *caller, 2)
+        .unwrap_i32();
+    if tag == tags.none {
+        writer.output.push_str("null");
+    } else if tag == tags.true_ {
+        writer.output.push_str("true");
+    } else if tag == tags.false_ {
+        writer.output.push_str("false");
+    } else if tag == tags.int {
+        let inner = val
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_struct(&*caller)
+            .map_err(|e| e.to_string())?;
+        let n = inner.field(&mut *caller, 1).map_err(|e| e.to_string())?.unwrap_i64();
+        writer.integer(n);
+    } else if tag == tags.float {
+        let inner = val
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_struct(&*caller)
+            .map_err(|e| e.to_string())?;
+        let f = inner.field(&mut *caller, 1).map_err(|e| e.to_string())?.unwrap_f64();
+        if !writer.float(f) {
+            return Err("JSON cannot represent non-finite float".into());
+        }
+    } else if tag == tags.string {
+        let inner = val
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_struct(&*caller)
+            .map_err(|e| e.to_string())?;
+        let s = read_str_ref(caller, &inner).map_err(|e| e.to_string())?;
+        writer.quoted(&s);
+    } else if tag == tags.array {
+        let view = val
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_struct(&*caller)
+            .map_err(|e| e.to_string())?;
+        let backing = view
+            .field(&mut *caller, 1)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_array(&*caller)
+            .map_err(|e| e.to_string())?;
+        let start = view.field(&mut *caller, 2).map_err(|e| e.to_string())?.unwrap_i32() as u32;
+        let end = view.field(&mut *caller, 3).map_err(|e| e.to_string())?.unwrap_i32() as u32;
+        writer.open(false);
+        for (idx, pos) in (start..end).enumerate() {
+            writer.item(idx as u32);
+            let elem = backing
+                .get(&mut *caller, pos)
                 .map_err(|e| e.to_string())?
                 .unwrap_anyref()
                 .unwrap()
                 .unwrap_struct(&*caller)
                 .map_err(|e| e.to_string())?;
-            let n = inner.field(&mut *caller, 1).map_err(|e| e.to_string())?.unwrap_i64();
-            writer.integer(n);
+            write_value_rec(caller, tags, &elem, writer)?;
         }
-        "Float" => {
-            let inner = val
-                .field(&mut *caller, 2)
+        writer.close(false, start < end);
+    } else if tag == tags.object {
+        let dict = val
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_struct(&*caller)
+            .map_err(|e| e.to_string())?;
+        let keys = dict
+            .field(&mut *caller, 1)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_array(&*caller)
+            .map_err(|e| e.to_string())?;
+        let vals = dict
+            .field(&mut *caller, 2)
+            .map_err(|e| e.to_string())?
+            .unwrap_anyref()
+            .unwrap()
+            .unwrap_array(&*caller)
+            .map_err(|e| e.to_string())?;
+        let len = dict.field(&mut *caller, 3).map_err(|e| e.to_string())?.unwrap_i32() as u32;
+        writer.open(true);
+        for idx in 0..len {
+            writer.item(idx);
+            let k_struct = keys
+                .get(&mut *caller, idx)
                 .map_err(|e| e.to_string())?
                 .unwrap_anyref()
                 .unwrap()
                 .unwrap_struct(&*caller)
                 .map_err(|e| e.to_string())?;
-            let f = inner.field(&mut *caller, 1).map_err(|e| e.to_string())?.unwrap_f64();
-            if !writer.float(f) {
-                return Err("JSON cannot represent non-finite float".into());
-            }
-        }
-        "String" => {
-            let inner = val
-                .field(&mut *caller, 2)
+            let k = read_str_ref(caller, &k_struct).map_err(|e| e.to_string())?;
+            writer.quoted(&k);
+            writer.colon();
+            let v_struct = vals
+                .get(&mut *caller, idx)
                 .map_err(|e| e.to_string())?
                 .unwrap_anyref()
                 .unwrap()
                 .unwrap_struct(&*caller)
                 .map_err(|e| e.to_string())?;
-            let s = read_str_ref(caller, &inner).map_err(|e| e.to_string())?;
-            writer.quoted(&s);
+            write_value_rec(caller, tags, &v_struct, writer)?;
         }
-        "Array" => {
-            let view = val
-                .field(&mut *caller, 2)
-                .map_err(|e| e.to_string())?
-                .unwrap_anyref()
-                .unwrap()
-                .unwrap_struct(&*caller)
-                .map_err(|e| e.to_string())?;
-            let backing = view
-                .field(&mut *caller, 1)
-                .map_err(|e| e.to_string())?
-                .unwrap_anyref()
-                .unwrap()
-                .unwrap_array(&*caller)
-                .map_err(|e| e.to_string())?;
-            let start = view.field(&mut *caller, 2).map_err(|e| e.to_string())?.unwrap_i32() as u32;
-            let end = view.field(&mut *caller, 3).map_err(|e| e.to_string())?.unwrap_i32() as u32;
-            writer.open(false);
-            for (idx, pos) in (start..end).enumerate() {
-                writer.item(idx as u32);
-                let elem = backing
-                    .get(&mut *caller, pos)
-                    .map_err(|e| e.to_string())?
-                    .unwrap_anyref()
-                    .unwrap()
-                    .unwrap_struct(&*caller)
-                    .map_err(|e| e.to_string())?;
-                write_value_rec(caller, manifest, vty, &elem, writer)?;
-            }
-            writer.close(false, start < end);
-        }
-        "Object" => {
-            let dict = val
-                .field(&mut *caller, 2)
-                .map_err(|e| e.to_string())?
-                .unwrap_anyref()
-                .unwrap()
-                .unwrap_struct(&*caller)
-                .map_err(|e| e.to_string())?;
-            let keys = dict
-                .field(&mut *caller, 1)
-                .map_err(|e| e.to_string())?
-                .unwrap_anyref()
-                .unwrap()
-                .unwrap_array(&*caller)
-                .map_err(|e| e.to_string())?;
-            let vals = dict
-                .field(&mut *caller, 2)
-                .map_err(|e| e.to_string())?
-                .unwrap_anyref()
-                .unwrap()
-                .unwrap_array(&*caller)
-                .map_err(|e| e.to_string())?;
-            let len = dict.field(&mut *caller, 3).map_err(|e| e.to_string())?.unwrap_i32() as u32;
-            writer.open(true);
-            for idx in 0..len {
-                writer.item(idx);
-                let k_struct = keys
-                    .get(&mut *caller, idx)
-                    .map_err(|e| e.to_string())?
-                    .unwrap_anyref()
-                    .unwrap()
-                    .unwrap_struct(&*caller)
-                    .map_err(|e| e.to_string())?;
-                let k = read_str_ref(caller, &k_struct).map_err(|e| e.to_string())?;
-                writer.quoted(&k);
-                writer.colon();
-                let v_struct = vals
-                    .get(&mut *caller, idx)
-                    .map_err(|e| e.to_string())?
-                    .unwrap_anyref()
-                    .unwrap()
-                    .unwrap_struct(&*caller)
-                    .map_err(|e| e.to_string())?;
-                write_value_rec(caller, manifest, vty, &v_struct, writer)?;
-            }
-            writer.close(true, len > 0);
-        }
-        other => return Err(format!("Value::{other} cannot be serialized as JSON")),
+        writer.close(true, len > 0);
+    } else {
+        return Err("invalid Value variant tag".into());
     }
     Ok(())
 }
