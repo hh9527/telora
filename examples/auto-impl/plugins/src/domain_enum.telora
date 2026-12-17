@@ -1,0 +1,50 @@
+use std::array as array;
+use std::meta as meta;
+
+def variant_tag: Fn(meta::VariantDecl) -> String = fn(variant) {
+    match array::find(variant.attrs, fn(a) { a.attr.name == "tag" }) {
+        Some(attr) => match array::get(attr.args, 0) {
+            Some(arg) => match arg {
+                meta::AttrArg::String(s) => s,
+                _ => variant.name,
+            },
+            None => variant.name,
+        },
+        None => variant.name,
+    }
+};
+
+def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        match input.target.kind {
+            meta::TypeKind::Enum => {
+                let target_name = input.target.sym.name;
+                let arms = array::map(input.target.variants, fn(v) {
+                    let lbl = variant_tag(v);
+                    let text = `\{target_name}::\{v.name}[\{lbl}]`;
+                    let bindings = match v.payload {
+                        Some(_) => ["_"],
+                        None => [],
+                    };
+                    (v.name, bindings, quote!($(text)))
+                });
+                let bounds: Array(meta::ImplBound) = [];
+                Ok({
+                    bounds: bounds,
+                    methods: [{
+                        name: "describe",
+                        body: meta::Expr::Lambda((
+                            ["self"],
+                            meta::Expr::Match((meta::Expr::Var("self"), arms)),
+                        )),
+                    }],
+                })
+            },
+            _ => Err({
+                message: `@describe requires an enum type, found '\{input.target.sym.name}'`,
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+pub use self::{ expand };

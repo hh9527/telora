@@ -117,7 +117,7 @@ pub(crate) fn analyze(mir: &Mir, key: Key) -> Vec<Candidate> {
         let hir = &mir.hir[node.index()];
         // Include nested references in use counts so closure capture blocks a
         // transfer, but analyze each nested function in its own lexical scope.
-        let nested = nested || matches!(hir.kind, HirKind::Closure | HirKind::Interpreter);
+        let nested = nested || matches!(hir.kind, HirKind::Closure);
         if matches!(hir.kind, HirKind::Variable(_) | HirKind::StaticPath(_)) {
             if let Ok(symbol) = symbol(mir, node) {
                 *local.uses.entry(symbol).or_default() += 1;

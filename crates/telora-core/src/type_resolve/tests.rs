@@ -1,6 +1,7 @@
 use super::*;
 use crate::module_resolve::{self, ModuleSpec};
 
+mod auto_impl;
 mod contracts;
 mod convergence;
 mod diagnostics;

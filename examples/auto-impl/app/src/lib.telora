@@ -1,0 +1,93 @@
+pub mod traits;
+
+use std::codec as codec;
+use std::value as value;
+use crate::traits::{Show, Describe, MetricEval};
+
+type CustomTag = struct {
+    name: String,
+};
+
+impl Show for CustomTag {
+    show: fn(self) { `tag:\{self.name}` },
+};
+
+@Show
+type Endpoint = struct {
+    host: String,
+    @Show::label("port_no")
+    port: Int,
+    @Show::skip
+    secret: String,
+};
+
+@Show::format_template("{service}@{region}")
+type ServiceInfo = struct {
+    service: String,
+    region: String,
+};
+
+@Show
+type Pair(A, B) = struct {
+    first: A,
+    second: B,
+};
+
+@Show
+@Describe
+type DeviceStatus = enum {
+    @Describe::tag("ok")
+    Healthy,
+    @Describe::tag("warn")
+    Degraded(String),
+    @Describe::tag("down")
+    Offline(Int),
+};
+
+@MetricEval
+type NetworkDeviceKPI = struct {
+    tx: Float,
+    rx: Float,
+    @MetricEval::kpi_expr(fn(tx: Float, rx: Float) { tx / (tx + rx) })
+    utilization: Float,
+};
+
+# Intentionally invalid template; must NEVER trigger unless an export uses UnusedModel.
+@Show::format_template("{nonexistent}")
+type UnusedModel = struct {
+    value: Int,
+};
+
+type Summary = struct {
+    custom: String,
+    endpoint: String,
+    service: String,
+    pair: String,
+    status_show: String,
+    status_desc: String,
+    kpi: Float,
+};
+
+pub def result: value::Value = {
+    let custom: CustomTag = { name: "edge-gw" };
+    let ep: Endpoint = { host: "10.0.0.1", port: 8443, secret: "top-secret" };
+    let svc: ServiceInfo = { service: "auth", region: "cn-north-1" };
+    let pair: Pair(CustomTag, Endpoint) = { first: custom, second: ep };
+    let status = DeviceStatus::Degraded("high-latency");
+    let kpi: NetworkDeviceKPI = { tx: 75.0, rx: 25.0, utilization: 0.0 };
+    let summary: Summary = {
+        custom: Show::show(custom),
+        endpoint: Show::show(ep),
+        service: Show::show(svc),
+        pair: Show::show(pair),
+        status_show: Show::show(status),
+        status_desc: Describe::describe(status),
+        kpi: MetricEval::eval_metric(kpi),
+    };
+    codec::encode(summary)
+};
+
+pub def broken_unused: value::Value = {
+    let unused: UnusedModel = { value: 42 };
+    codec::encode(Show::show(unused))
+};

@@ -45,6 +45,8 @@ pub struct CrateManifest {
     pub name: String,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub meta_dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +75,8 @@ pub struct WorkspaceLock {
 pub struct LockedPackage {
     pub source: LockedSource,
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -297,6 +301,7 @@ impl WorkspaceSpec {
                     LockedPackage {
                         source,
                         dependencies: package.manifest.dependencies.clone(),
+                        meta_dependencies: package.manifest.meta_dependencies.clone(),
                     },
                 )
             })
@@ -334,7 +339,9 @@ impl WorkspaceSpec {
         for name in self.config.sources.keys() {
             let resolved = &crates[name];
             let locked = &lock.packages[name];
-            if resolved.manifest.dependencies != locked.dependencies {
+            if resolved.manifest.dependencies != locked.dependencies
+                || resolved.manifest.meta_dependencies != locked.meta_dependencies
+            {
                 return Err(PackageError::new(format!(
                     "materialized crate {name:?} does not match {LOCK_FILE}"
                 )));
@@ -354,7 +361,9 @@ impl WorkspaceSpec {
                     .packages
                     .get(name)
                     .expect("validated lock contains every override source");
-                if resolved.manifest.dependencies != locked.dependencies {
+                if resolved.manifest.dependencies != locked.dependencies
+                    || resolved.manifest.meta_dependencies != locked.meta_dependencies
+                {
                     return Err(PackageError::new(format!(
                         "override crate {name:?} dependencies do not match {LOCK_FILE}"
                     )));
@@ -518,6 +527,31 @@ impl ResolvedWorkspace {
         })
     }
 
+    pub fn declares_meta_dependency(&self, owner: &str, dependency: &str) -> bool {
+        self.crates.get(owner).is_some_and(|package| {
+            package
+                .manifest
+                .meta_dependencies
+                .binary_search_by(|item| item.as_str().cmp(dependency))
+                .is_ok()
+        })
+    }
+
+    pub fn meta_dependencies(&self, name: &str) -> Option<impl Iterator<Item = (&str, &Path)>> {
+        let package = self.crates.get(name)?;
+        Some(
+            package
+                .manifest
+                .meta_dependencies
+                .iter()
+                .filter_map(|dependency| {
+                    self.crates
+                        .get(dependency)
+                        .map(|resolved| (dependency.as_str(), resolved.root.as_path()))
+                }),
+        )
+    }
+
     pub fn dependencies(&self, name: &str) -> Option<impl Iterator<Item = (&str, &Path)>> {
         let package = self.crates.get(name)?;
         Some(
@@ -544,6 +578,17 @@ impl CrateManifest {
             if dependency == &self.name {
                 return Err(PackageError::new(format!(
                     "crate {:?} cannot depend on itself",
+                    self.name
+                )));
+            }
+        }
+        ensure_unique_sorted_set("metaDependency", &self.meta_dependencies)?;
+        for dependency in &self.meta_dependencies {
+            validate_crate_name(dependency)
+                .map_err(|error| PackageError::new(error.to_string()))?;
+            if dependency == &self.name {
+                return Err(PackageError::new(format!(
+                    "crate {:?} cannot meta-depend on itself",
                     self.name
                 )));
             }
@@ -613,6 +658,14 @@ fn validate_lock(lock: &WorkspaceLock, spec: &WorkspaceSpec) -> Result<(), Packa
                 )));
             }
         }
+        ensure_sorted_set("locked metaDependency", &package.meta_dependencies)?;
+        for dependency in &package.meta_dependencies {
+            if !lock.packages.contains_key(dependency) {
+                return Err(PackageError::new(format!(
+                    "locked crate {name:?} meta-requires missing crate {dependency:?}"
+                )));
+            }
+        }
         match &package.source {
             LockedSource::Workspace { workspace } => {
                 let member = spec.members.get(name).ok_or_else(|| {
@@ -630,7 +683,9 @@ fn validate_lock(lock: &WorkspaceLock, spec: &WorkspaceSpec) -> Result<(), Packa
                         "locked workspace path for {name:?} does not match config"
                     )));
                 }
-                if package.dependencies != member.manifest.dependencies {
+                if package.dependencies != member.manifest.dependencies
+                    || package.meta_dependencies != member.manifest.meta_dependencies
+                {
                     return Err(PackageError::new(format!(
                         "locked workspace crate {name:?} does not match {CRATE_FILE}"
                     )));
@@ -666,7 +721,11 @@ fn validate_locked_dependency_graph(
                 "locked crate dependency cycle contains {name:?}"
             )));
         }
-        for dependency in &packages[name].dependencies {
+        for dependency in packages[name]
+            .dependencies
+            .iter()
+            .chain(&packages[name].meta_dependencies)
+        {
             visit(dependency, packages, visiting, visited)?;
         }
         visiting.remove(name);
@@ -710,7 +769,12 @@ fn installed_crate_root(root: &Path) -> Result<PathBuf, PackageError> {
 
 fn validate_dependency_graph(crates: &BTreeMap<String, ResolvedCrate>) -> Result<(), PackageError> {
     for (name, package) in crates {
-        for dependency in &package.manifest.dependencies {
+        for dependency in package
+            .manifest
+            .dependencies
+            .iter()
+            .chain(&package.manifest.meta_dependencies)
+        {
             if !crates.contains_key(dependency) {
                 return Err(PackageError::new(format!(
                     "crate {name:?} requires unavailable crate {dependency:?}"
@@ -733,7 +797,12 @@ fn validate_dependency_graph(crates: &BTreeMap<String, ResolvedCrate>) -> Result
                 "crate dependency cycle contains {name:?}"
             )));
         }
-        for dependency in &crates[name].manifest.dependencies {
+        for dependency in crates[name]
+            .manifest
+            .dependencies
+            .iter()
+            .chain(&crates[name].manifest.meta_dependencies)
+        {
             visit(dependency, crates, visiting, visited)?;
         }
         visiting.remove(name);
@@ -752,6 +821,7 @@ fn read_crate(root: &Path) -> Result<ResolvedCrate, PackageError> {
     let manifest_path = root.join(CRATE_FILE);
     let mut manifest: CrateManifest = read_json(&manifest_path)?;
     manifest.dependencies.sort();
+    manifest.meta_dependencies.sort();
     let declarations = manifest.declarations(root)?;
     let modules = declarations
         .into_iter()

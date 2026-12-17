@@ -1,0 +1,596 @@
+use super::input::build_auto_impl_input;
+use super::render::{PluginResult, render_auto_impl_snippet};
+use crate::session::Session;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use telora_core::mir::{AutoImplId, Mir, ModuleKind, ModuleTarget, SealedMir};
+use telora_core::module_resolve::{self, ModuleSpec};
+use telora_core::package::ResolvedWorkspace;
+use telora_core::source::{Diagnostic, Location, Severity, TextRange};
+use telora_core::static_sources::{BUILTINS, native_module};
+
+const MAX_EXPANSION_ROUNDS: usize = 16;
+const PLUGIN_FUEL: u64 = 50_000_000;
+const PLUGIN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AutoImplStats {
+    pub rounds: usize,
+    pub compiled_plugins: usize,
+    pub executions: usize,
+    pub cache_hits: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledPlugin {
+    wasm_bytes: Vec<u8>,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AutoImplCache {
+    plugins: BTreeMap<String, CompiledPlugin>,
+    outputs: BTreeMap<String, String>,
+    disk_dir: Option<PathBuf>,
+    pub stats: AutoImplStats,
+}
+
+impl AutoImplCache {
+    pub fn with_disk_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            disk_dir: Some(dir.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn reset_stats(&mut self) {
+        self.stats = AutoImplStats::default();
+    }
+}
+
+pub enum PluginResolver<'a> {
+    Workspace(&'a ResolvedWorkspace),
+    InMemory(BTreeMap<String, String>),
+}
+
+impl<'a> PluginResolver<'a> {
+    fn resolve_plugin_module(
+        &self,
+        declaring_crate: &str,
+        entry: &str,
+    ) -> Result<(String, String, BTreeMap<String, String>), String> {
+        let (module_part, export_name) = entry.rsplit_once(':').ok_or_else(|| {
+            format!(
+                "invalid AutoImpl plugin entry {entry:?}; expected `\"<crate>/<module>:<export>\"`"
+            )
+        })?;
+        if export_name.is_empty() {
+            return Err(format!("AutoImpl plugin entry {entry:?} has empty export"));
+        }
+        let (plugin_crate, rest) = module_part.split_once('/').ok_or_else(|| {
+            format!(
+                "invalid AutoImpl plugin entry {entry:?}; expected `\"<crate>/<module>:<export>\"`"
+            )
+        })?;
+        let rel = rest.strip_prefix("src/").unwrap_or(rest);
+        let rel = rel.strip_suffix(".telora").unwrap_or(rel);
+        let plugin_module = if rel == "lib" {
+            plugin_crate.to_owned()
+        } else {
+            format!("{plugin_crate}/{rel}")
+        };
+
+        let mut sources = BTreeMap::new();
+        match self {
+            PluginResolver::Workspace(workspace) => {
+                if !declaring_crate.is_empty()
+                    && !workspace.declares_meta_dependency(declaring_crate, plugin_crate)
+                {
+                    return Err(format!(
+                        "crate {declaring_crate:?} cannot invoke Stage 0 plugin {entry:?}: add {plugin_crate:?} to `metaDependencies` in telora-crate.json"
+                    ));
+                }
+                let mut crates_to_load = Vec::new();
+                let mut seen_crates = BTreeSet::new();
+                let mut queue = vec![plugin_crate.to_owned()];
+                while let Some(c) = queue.pop() {
+                    if !seen_crates.insert(c.clone()) {
+                        continue;
+                    }
+                    crates_to_load.push(c.clone());
+                    if let Some(deps) = workspace.dependencies(&c) {
+                        for (dep, _) in deps {
+                            queue.push(dep.to_owned());
+                        }
+                    }
+                }
+                for crate_name in crates_to_load {
+                    let root = workspace.crate_root(&crate_name).ok_or_else(|| {
+                        format!("AutoImpl plugin crate {crate_name:?} not found in workspace")
+                    })?;
+                    collect_crate_sources(&crate_name, &root.join("src"), &mut sources)?;
+                }
+            }
+            PluginResolver::InMemory(map) => {
+                sources = map.clone();
+            }
+        }
+        if !sources.contains_key(&plugin_module) {
+            return Err(format!(
+                "AutoImpl plugin module {plugin_module:?} (from {entry:?}) does not exist"
+            ));
+        }
+        Ok((plugin_module, export_name.to_owned(), sources))
+    }
+}
+
+fn collect_crate_sources(
+    crate_name: &str,
+    src_dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    fn walk(
+        crate_name: &str,
+        src_root: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("cannot inspect plugin directory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(crate_name, src_root, &path, out)?;
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("telora") {
+                continue;
+            }
+            let rel = path.strip_prefix(src_root).map_err(|e| e.to_string())?;
+            let rel_no_ext = rel.with_extension("");
+            let rel_str = rel_no_ext
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let module_name = if rel_str == "lib" {
+                crate_name.to_owned()
+            } else {
+                format!("{crate_name}/{rel_str}")
+            };
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read plugin source {}: {e}", path.display()))?;
+            out.insert(module_name, text);
+        }
+        Ok(())
+    }
+    walk(crate_name, src_dir, src_dir, out)
+}
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn compile_stage0_plugin(
+    declaring_crate: &str,
+    entry: &str,
+    resolver: &PluginResolver<'_>,
+) -> Result<CompiledPlugin, String> {
+    let (plugin_module, export_name, file_sources) =
+        resolver.resolve_plugin_module(declaring_crate, entry)?;
+
+    let mut inventory = Vec::new();
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    for &(name, text) in BUILTINS {
+        inventory.push(ModuleSpec {
+            native: native_module(name),
+            name: name.to_owned(),
+            kind: ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        });
+        texts.insert(name.to_owned(), text.to_owned());
+    }
+    for (name, text) in file_sources {
+        inventory.push(ModuleSpec {
+            native: None,
+            name: name.clone(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        });
+        texts.insert(name, text);
+    }
+
+    let roots = vec![plugin_module.clone()];
+    let mut mir = module_resolve::resolve(inventory, &roots, |_, name| {
+        texts
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing Stage 0 module {name:?}"))
+    });
+    if !mir.diagnostics.is_empty() {
+        return Err(render_diagnostics(
+            &format!("Stage 0 plugin `{entry}` module resolution failed"),
+            &mir,
+            &mir.diagnostics,
+        ));
+    }
+    telora_core::symbol_resolve::resolve(&mut mir);
+    if !mir.diagnostics.is_empty() {
+        return Err(render_diagnostics(
+            &format!("Stage 0 plugin `{entry}` symbol resolution failed"),
+            &mir,
+            &mir.diagnostics,
+        ));
+    }
+    telora_core::type_resolve::resolve(&mut mir);
+    if !mir.diagnostics.is_empty() {
+        return Err(render_diagnostics(
+            &format!("Stage 0 plugin `{entry}` type check failed"),
+            &mir,
+            &mir.diagnostics,
+        ));
+    }
+    let sealed = mir
+        .seal()
+        .map_err(|ds| render_diagnostics(&format!("Stage 0 plugin `{entry}` seal failed"), &mir, &ds))?;
+    let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        return Err(format!("Stage 0 plugin `{plugin_module}` did not bind"));
+    };
+    let symbol = *mir.exports[root_id.index()]
+        .iter()
+        .find(|sym| mir.symbols[sym.index()].name == export_name)
+        .ok_or_else(|| {
+            format!("Stage 0 plugin `{plugin_module}` does not export `{export_name}`")
+        })?;
+    let executable = sealed
+        .seal_export(symbol)
+        .map_err(|ds| render_diagnostics(&format!("Stage 0 plugin `{entry}` export seal failed"), &mir, &ds))?;
+    if !executable.auto_impls().is_empty() {
+        return Err(format!(
+            "Stage 0 plugin `{entry}` cannot itself rely on unexpanded AutoImpls"
+        ));
+    }
+    let wasm_bytes = crate::compile_executable(&executable)?;
+    let sha256 = sha256_hex(&[b"telora.auto_impl.plugin.v1", &wasm_bytes]);
+    Ok(CompiledPlugin { wasm_bytes, sha256 })
+}
+
+fn render_diagnostics(prefix: &str, mir: &Mir, ds: &[Diagnostic]) -> String {
+    let body = ds
+        .iter()
+        .map(|d| mir.sources.render(d))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{prefix}:\n{body}")
+}
+
+fn map_plugin_location(mir: &Mir, loc: Option<&super::input::MetaLoc>, fallback: Location) -> Location {
+    let Some(loc) = loc else {
+        return fallback;
+    };
+    let Some(file) = mir.sources.files().find(|f| f.name.as_ref() == loc.source) else {
+        return fallback;
+    };
+    let Ok(start) = u32::try_from(loc.start) else {
+        return fallback;
+    };
+    let Ok(end) = u32::try_from(loc.end) else {
+        return fallback;
+    };
+    let Ok(range) = TextRange::new(start, end) else {
+        return fallback;
+    };
+    if file.text().slice(range).is_ok() {
+        Location {
+            source: file.id(),
+            start,
+            end,
+        }
+    } else {
+        fallback
+    }
+}
+
+fn invoke_stage0_plugin(
+    plugin: &CompiledPlugin,
+    input_json: &serde_json::Value,
+    entry: &str,
+) -> Result<PluginResult, String> {
+    let mut session =
+        Session::load_with_limits(&plugin.wasm_bytes, PLUGIN_FUEL, PLUGIN_MEMORY_LIMIT)?;
+    session.initialize()?;
+    let result_json = session.call(&[input_json.clone()])?;
+    serde_json::from_value::<PluginResult>(result_json).map_err(|e| {
+        format!("Stage 0 plugin `{entry}` returned incompatible AutoImplResult shape: {e}")
+    })
+}
+
+pub trait AutoImplHost {
+    fn solve(&mut self, expanded: &BTreeSet<(String, String)>) -> Mir;
+    fn select_auto_impls(
+        &self,
+        mir: &Mir,
+        sealed: SealedMir<'_>,
+    ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>>;
+    fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String>;
+}
+
+/// Repeatedly solves Stage 1, inspects only the reachable `AutoImplId`s from the
+/// selected `SealedExecutable`, invokes Stage 0 plugins (with SHA-256 caching),
+/// and appends hygienic `impl` code back to each target module until fixpoint.
+pub fn expand_auto_impls(
+    resolver: &PluginResolver<'_>,
+    cache: &mut AutoImplCache,
+    host: &mut impl AutoImplHost,
+) -> Result<Mir, (Option<Mir>, String)> {
+    let mut expanded = BTreeSet::<(String, String)>::new();
+    let mut unique_counter = 0usize;
+
+    for round in 0..MAX_EXPANSION_ROUNDS {
+        let mut mir = host.solve(&expanded);
+        cache.stats.rounds = round + 1;
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err((Some(mir), String::new()));
+        }
+        let sealed = match mir.seal() {
+            Ok(sealed) => sealed,
+            Err(ds) => {
+                mir.diagnostics.extend(ds);
+                return Err((Some(mir), String::new()));
+            }
+        };
+        let pending_ids = match host.select_auto_impls(&mir, sealed) {
+            Ok(ids) => ids,
+            Err(ds) => {
+                mir.diagnostics.extend(ds);
+                return Err((Some(mir), String::new()));
+            }
+        };
+        if pending_ids.is_empty() {
+            return Ok(mir);
+        }
+
+        let mut plugin_diagnostics = Vec::new();
+        for id in pending_ids {
+            let record = &mir.auto_impls[id.index()];
+            let target_sym = &mir.symbols[record.target_symbol.index()];
+            let target_mod = target_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.clone())
+                .unwrap_or_default();
+            let trait_sym = &mir.symbols[record.trait_symbol.index()];
+            let trait_mod = trait_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.clone())
+                .unwrap_or_default();
+
+            let pair_key = (
+                format!("{target_mod}::{}", target_sym.name),
+                format!("{trait_mod}::{}", trait_sym.name),
+            );
+            if expanded.contains(&pair_key) {
+                continue;
+            }
+
+            let trait_spec_crate = mir
+                .auto_impl_traits
+                .iter()
+                .find(|spec| spec.trait_symbol == record.trait_symbol)
+                .map(|spec| {
+                    let m = mir.hir[spec.spec_node.index()].module;
+                    mir.modules[m.index()]
+                        .name
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .unwrap_or_else(|| target_mod.split('/').next().unwrap_or("").to_owned());
+
+            let input = build_auto_impl_input(&mir, record)
+                .map_err(|e| (None, format!("cannot encode AutoImpl input: {e}")))?;
+            let input_json = serde_json::to_value(&input)
+                .map_err(|e| (None, format!("cannot serialize AutoImpl input: {e}")))?;
+            let canonical_input = serde_json::to_vec(&input_json)
+                .map_err(|e| (None, format!("cannot encode canonical AutoImpl input: {e}")))?;
+
+            let plugin = if let Some(compiled) = cache.plugins.get(&record.plugin_entry) {
+                compiled.clone()
+            } else {
+                let compiled = compile_stage0_plugin(
+                    &trait_spec_crate,
+                    &record.plugin_entry,
+                    resolver,
+                )
+                .map_err(|e| (None, e))?;
+                cache.stats.compiled_plugins += 1;
+                cache.plugins.insert(record.plugin_entry.clone(), compiled.clone());
+                compiled
+            };
+
+            let cache_key = sha256_hex(&[
+                b"telora.auto_impl.output.v1",
+                plugin.sha256.as_bytes(),
+                target_mod.as_bytes(),
+                &canonical_input,
+            ]);
+
+            let snippet = if let Some(hit) = cache.outputs.get(&cache_key) {
+                cache.stats.cache_hits += 1;
+                hit.clone()
+            } else if let Some(disk_text) = cache.disk_dir.as_ref().and_then(|dir| {
+                fs::read_to_string(dir.join(format!("{cache_key}.telora"))).ok()
+            }) {
+                cache.stats.cache_hits += 1;
+                cache.outputs.insert(cache_key.clone(), disk_text.clone());
+                disk_text
+            } else {
+                cache.stats.executions += 1;
+                let result = invoke_stage0_plugin(&plugin, &input_json, &record.plugin_entry)
+                    .map_err(|e| (None, e))?;
+                match result {
+                    PluginResult::Ok(output) => {
+                        unique_counter += 1;
+                        let snippet = render_auto_impl_snippet(
+                            &target_mod,
+                            &input.target,
+                            &input.trait_sym,
+                            &output,
+                            unique_counter,
+                        )
+                        .map_err(|e| (None, e))?;
+                        if let Some(dir) = &cache.disk_dir {
+                            let _ = fs::create_dir_all(dir);
+                            let _ = fs::write(dir.join(format!("{cache_key}.telora")), &snippet);
+                        }
+                        cache.outputs.insert(cache_key.clone(), snippet.clone());
+                        snippet
+                    }
+                    PluginResult::Err(diag) => {
+                        let loc = map_plugin_location(&mir, diag.loc.as_ref(), record.location);
+                        plugin_diagnostics.push(Diagnostic::error(diag.message, loc));
+                        continue;
+                    }
+                }
+            };
+
+            host.append_source(&target_mod, &snippet)
+                .map_err(|e| (None, e))?;
+            expanded.insert(pair_key);
+        }
+
+        if !plugin_diagnostics.is_empty() {
+            mir.diagnostics.extend(plugin_diagnostics);
+            return Err((Some(mir), String::new()));
+        }
+    }
+
+    Err((
+        None,
+        format!("AutoImpl expansion did not converge after {MAX_EXPANSION_ROUNDS} rounds"),
+    ))
+}
+
+struct InMemoryHost<'a> {
+    sources: &'a mut BTreeMap<String, String>,
+    root_module: String,
+    export_name: String,
+}
+
+impl AutoImplHost for InMemoryHost<'_> {
+    fn solve(&mut self, expanded: &BTreeSet<(String, String)>) -> Mir {
+        let mut inventory = Vec::new();
+        let mut texts = BTreeMap::new();
+        for &(name, text) in BUILTINS {
+            inventory.push(ModuleSpec {
+                native: native_module(name),
+                name: name.to_owned(),
+                kind: ModuleKind::Source,
+                implicit_imports: if name == "std/prelude" {
+                    vec![]
+                } else {
+                    vec!["std/prelude".into()]
+                },
+            });
+            texts.insert(name.to_owned(), text.to_owned());
+        }
+        for (name, text) in self.sources.iter() {
+            inventory.push(ModuleSpec {
+                native: None,
+                name: name.clone(),
+                kind: ModuleKind::Source,
+                implicit_imports: vec!["std/prelude".into()],
+            });
+            texts.insert(name.clone(), text.clone());
+        }
+        let roots = vec![self.root_module.clone()];
+        let mut mir = module_resolve::resolve(inventory, &roots, |_, name| {
+            texts
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing Stage 1 module {name:?}"))
+        });
+        if !mir.diagnostics.is_empty() {
+            return mir;
+        }
+        telora_core::symbol_resolve::resolve(&mut mir);
+        if !mir.diagnostics.is_empty() {
+            return mir;
+        }
+        telora_core::type_resolve::resolve_with_expanded(
+            &mut mir,
+            telora_core::CompilerOptions::default(),
+            expanded,
+        );
+        mir
+    }
+
+    fn select_auto_impls(
+        &self,
+        mir: &Mir,
+        sealed: SealedMir<'_>,
+    ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+        let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+            return Err(vec![Diagnostic {
+                severity: Severity::Error,
+                message: format!("unresolved root module {:?}", self.root_module),
+                locs: vec![],
+            }]);
+        };
+        let symbol = *mir.exports[root_id.index()]
+            .iter()
+            .find(|sym| mir.symbols[sym.index()].name == self.export_name)
+            .ok_or_else(|| {
+                vec![Diagnostic {
+                    severity: Severity::Error,
+                    message: format!("missing export {:?}", self.export_name),
+                    locs: vec![],
+                }]
+            })?;
+        sealed
+            .seal_export(symbol)
+            .map(|exe| exe.auto_impls().to_vec())
+    }
+
+    fn append_source(&mut self, target_mod: &str, snippet: &str) -> Result<(), String> {
+        let buf = self
+            .sources
+            .get_mut(target_mod)
+            .ok_or_else(|| format!("missing target module buffer {target_mod:?}"))?;
+        buf.push_str(snippet);
+        Ok(())
+    }
+}
+
+/// Helper for unit tests and in-memory multi-module pipelines targeting a single export `root:export`.
+pub fn expand_auto_impls_in_mir(
+    sources: &mut BTreeMap<String, String>,
+    root_module: &str,
+    export_name: &str,
+    plugins: BTreeMap<String, String>,
+    cache: &mut AutoImplCache,
+) -> Result<Mir, (Option<Mir>, String)> {
+    let resolver = PluginResolver::InMemory(plugins);
+    let mut host = InMemoryHost {
+        sources,
+        root_module: root_module.to_owned(),
+        export_name: export_name.to_owned(),
+    };
+    expand_auto_impls(&resolver, cache, &mut host)
+}

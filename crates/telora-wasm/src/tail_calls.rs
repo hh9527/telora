@@ -16,10 +16,7 @@ impl Emitter<'_> {
         // nested closure receives its own analysis when its function is emitted.
         let mut pending = vec![body];
         while let Some(node) = pending.pop() {
-            if matches!(
-                self.mir.hir[node.index()].kind,
-                HirKind::Closure | HirKind::Interpreter
-            ) {
+            if matches!(self.mir.hir[node.index()].kind, HirKind::Closure) {
                 continue;
             }
             if matches!(self.mir.hir[node.index()].kind, HirKind::Return) {

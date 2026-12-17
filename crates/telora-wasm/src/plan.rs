@@ -235,7 +235,6 @@ impl Plan {
             if matches!(
                 mir.hir[root.node.index()].kind,
                 HirKind::Closure
-                    | HirKind::Interpreter
                     | HirKind::Binding {
                         kind: telora_core::syntax::kinds::BindingKind::Native,
                         ..
@@ -251,12 +250,10 @@ impl Plan {
                     },
                     0,
                 );
-                if matches!(mir.hir[root.node.index()].kind, HirKind::Interpreter)
-                    || matches!(
-                        crate::natives::identity(mir, root.node),
-                        Some((18, "property") | (17, "stringify_pretty") | (19, "parse_by"))
-                    )
-                {
+                if matches!(
+                    crate::natives::identity(mir, root.node),
+                    Some((18, "property") | (17, "stringify_pretty") | (19, "parse_by"))
+                ) {
                     plan.functions.insert(
                         Key {
                             special: Special::Configured,
@@ -451,7 +448,11 @@ impl Plan {
                         referenced.insert(symbol, key.effective_ty(mir, node)?);
                     }
                 }
-                pending.extend(syntax.children.iter().map(|edge| edge.node));
+                if matches!(syntax.kind, HirKind::Quote) {
+                    pending.extend(mir.quote_runtime_splices(node));
+                } else {
+                    pending.extend(syntax.children.iter().map(|edge| edge.node));
+                }
             }
             let captures = referenced
                 .into_iter()

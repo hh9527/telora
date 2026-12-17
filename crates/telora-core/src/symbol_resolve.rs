@@ -113,7 +113,28 @@ fn resolve_with_scheduler(mir: &mut Mir, scheduler: Scheduler) {
         }
     }
     pass.drain();
+    let mut suppressed = pass.mir.quote_template_nodes();
     for node in &pass.mir.hir {
+        if matches!(node.kind, HirKind::TraitAttribute { .. }) {
+            for edge in &node.children {
+                if edge.role == Role::Decorator {
+                    for arg_edge in &pass.mir.hir[edge.node.index()].children {
+                        if arg_edge.role == Role::Argument {
+                            if let HirKind::Variable(name) = &pass.mir.hir[arg_edge.node.index()].kind
+                                && matches!(name.as_str(), "Type" | "Field" | "Variant")
+                            {
+                                suppressed[arg_edge.node.index()] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (index, node) in pass.mir.hir.iter().enumerate() {
+        if suppressed[index] {
+            continue;
+        }
         if let Some(slot) = node.resolution {
             assert_ne!(pass.mir.resolve_slots[slot.index()], ResolveState::Pending);
             if pass.mir.resolve_slots[slot.index()] == ResolveState::Unresolved {

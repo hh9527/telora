@@ -6,12 +6,9 @@ impl Lower<'_> {
         let shape = match self.rule(node) {
             Some(Rule::StringExpr) => return self.string(node),
             Some(Rule::BytesExpr) => return self.bytes(node),
-            Some(Rule::NamedIntrinsic | Rule::InterpreterIntrinsic) => return self.intrinsic(node),
-            Some(Rule::LegacyInterpreterExpr) => {
-                return Err(self.error(
-                    node,
-                    "interpreter(...) has been replaced by interpreter!(...)",
-                ));
+            Some(Rule::NamedIntrinsic) => return self.intrinsic(node),
+            Some(Rule::InterpreterIntrinsic | Rule::LegacyInterpreterExpr) => {
+                return Err(self.error(node, "interpreter! has been removed"));
             }
             Some(Rule::SectionExpr) => return self.section(node),
             Some(Rule::TypeApplyExpr) => return self.type_apply(node),
@@ -132,44 +129,73 @@ impl Lower<'_> {
                 )
             }
             Some(Rule::DotPostfixExpr) => {
-                let [receiver] = self.operands(node)?;
-                if let Ok(suffix) = self.child(node, Rule::ProjectionSuffix) {
-                    if let Some(name) = self.token(suffix, Token::Identifier) {
+                if let Ok(suffix) = self.child(node, Rule::SpliceExpr) {
+                    let [receiver, _] = self.operands(node)?;
+                    let [field_expr] = self.operands(suffix)?;
+                    Shape::Node(
+                        HirKind::SpliceField,
+                        vec![
+                            Input::expr(Role::Receiver, receiver),
+                            Input::expr(Role::Value, field_expr),
+                        ],
+                    )
+                } else {
+                    let [receiver] = self.operands(node)?;
+                    if let Ok(suffix) = self.child(node, Rule::ProjectionSuffix) {
+                        if let Some(name) = self.token(suffix, Token::Identifier) {
+                            Shape::Node(
+                                HirKind::Field,
+                                vec![
+                                    Input::expr(Role::Receiver, receiver),
+                                    Input::with(Role::Name, name, Mode::Name),
+                                ],
+                            )
+                        } else {
+                            let index = self.token(suffix, Token::Int).ok_or(())?;
+                            let index = self.text(index).parse().map_err(|_| {
+                                self.error(index, "tuple projection index is too large")
+                            })?;
+                            Shape::Node(
+                                HirKind::TupleProjection(index),
+                                vec![Input::expr(Role::Receiver, receiver)],
+                            )
+                        }
+                    } else if self.child(node, Rule::MetadataSuffix).is_ok() {
+                        Shape::Node(
+                            HirKind::TypeMetadata,
+                            vec![Input::with(Role::Operand, receiver, Mode::Type)],
+                        )
+                    } else if let Ok(suffix) = self.child(node, Rule::FieldProjectionSuffix) {
+                        return self.field_projection(node, receiver, suffix);
+                    } else if let Ok(suffix) = self.child(node, Rule::PostfixIntrinsicSuffix) {
+                        return self.postfix_intrinsic(node, receiver, suffix);
+                    } else {
                         Shape::Node(
                             HirKind::Field,
                             vec![
                                 Input::expr(Role::Receiver, receiver),
-                                Input::with(Role::Name, name, Mode::Name),
+                                self.synthetic(Role::Name, node, HirKind::Missing, vec![]),
                             ],
                         )
-                    } else {
-                        let index = self.token(suffix, Token::Int).ok_or(())?;
-                        let index = self.text(index).parse().map_err(|_| {
-                            self.error(index, "tuple projection index is too large")
-                        })?;
-                        Shape::Node(
-                            HirKind::TupleProjection(index),
-                            vec![Input::expr(Role::Receiver, receiver)],
-                        )
                     }
-                } else if self.child(node, Rule::MetadataSuffix).is_ok() {
-                    Shape::Node(
-                        HirKind::TypeMetadata,
-                        vec![Input::with(Role::Operand, receiver, Mode::Type)],
-                    )
-                } else if let Ok(suffix) = self.child(node, Rule::FieldProjectionSuffix) {
-                    return self.field_projection(node, receiver, suffix);
-                } else if let Ok(suffix) = self.child(node, Rule::PostfixIntrinsicSuffix) {
-                    return self.postfix_intrinsic(node, receiver, suffix);
-                } else {
-                    Shape::Node(
-                        HirKind::Field,
-                        vec![
-                            Input::expr(Role::Receiver, receiver),
-                            self.synthetic(Role::Name, node, HirKind::Missing, vec![]),
-                        ],
-                    )
                 }
+            }
+            Some(Rule::SpliceExpr) => {
+                let [value] = self.operands(node)?;
+                Shape::Node(HirKind::Splice, vec![Input::expr(Role::Value, value)])
+            }
+            Some(Rule::SpliceSpreadExpr) => {
+                let [value] = self.operands(node)?;
+                Shape::Node(HirKind::SpliceSpread, vec![Input::expr(Role::Value, value)])
+            }
+            Some(Rule::SplicePathExpr) => {
+                let splice = self.child(node, Rule::SpliceExpr)?;
+                let [receiver] = self.operands(splice)?;
+                let method = self.required_token(node, Token::Identifier)?;
+                Shape::Node(
+                    HirKind::SplicePath(self.text(method).into_owned()),
+                    vec![Input::expr(Role::Receiver, receiver)],
+                )
             }
             Some(Rule::CallExpr) => {
                 let callee = self.expressions(node).into_iter().next();

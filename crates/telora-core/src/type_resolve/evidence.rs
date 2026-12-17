@@ -88,7 +88,12 @@ impl Solver<'_> {
                 trait_type,
                 requirements,
                 compiler_fallback,
+                auto_impl: None,
             });
+        }
+        self.inject_auto_impl_implementations();
+        if self.mir.type_layouts.len() < self.mir.types.len() {
+            self.materialize_layouts();
         }
         for (index, implementation) in self.mir.trait_implementations.iter().enumerate() {
             for other in &self.mir.trait_implementations[..index] {
@@ -97,14 +102,19 @@ impl Solver<'_> {
                 {
                     let here = self.mir.symbols[implementation.symbol.index()].declarations[0];
                     let previous = self.mir.symbols[other.symbol.index()].declarations[0];
+                    let format_impl = |item: &TraitImplementation| -> String {
+                        if item.auto_impl.is_some() {
+                            format!("{} (auto-impl)", self.diagnostic_resolved_type(item.trait_type))
+                        } else {
+                            self.diagnostic_type(self.mir.symbol_types[item.symbol.index()])
+                        }
+                    };
                     self.mir.diagnostics.push(
                         Diagnostic::error(
                             format!(
                                 "overlapping trait implementations: {} and {}",
-                                self.diagnostic_type(
-                                    self.mir.symbol_types[implementation.symbol.index()]
-                                ),
-                                self.diagnostic_type(self.mir.symbol_types[other.symbol.index()])
+                                format_impl(implementation),
+                                format_impl(other)
                             ),
                             self.mir.hir[here.index()].location,
                         )
@@ -176,8 +186,13 @@ impl Solver<'_> {
                 self.mir.member_selections[reference.index()] =
                     Some(MemberSelection::TraitMember {
                         index,
-                        implementation: root
-                            .and_then(|root| self.mir.evidence[root].implementation),
+                        implementation: root.and_then(|root| {
+                            if self.mir.evidence[root].auto_impl.is_some() {
+                                None
+                            } else {
+                                self.mir.evidence[root].implementation
+                            }
+                        }),
                     });
             }
             if matches!(

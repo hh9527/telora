@@ -79,7 +79,11 @@ pub(crate) fn run(context: PathBuf, name: &str, pattern: Option<&str>) -> Result
         return Err(format!("unknown test module {root:?}"));
     }
     let warnings = vec![];
-    let mut mir = inventory.solve(&root);
+    let mut mir = match crate::wasm_cli::solve_and_expand_modules(&mut inventory, &[root.clone()]) {
+        Ok(mir) => mir,
+        Err((Some(mir), _)) => mir,
+        Err((None, msg)) => return Err(msg),
+    };
     let compiled = mir.seal().and_then(|sealed| {
         let telora_core::mir::ModuleTarget::Bound(module) = mir.roots[0] else {
             unreachable!("sealed root must be resolved");

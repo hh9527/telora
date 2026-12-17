@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 mod alias_cycles;
 mod arena;
+mod auto_impl;
 mod constraints;
 mod construction_origins;
 mod contract_sources;
@@ -17,7 +18,6 @@ mod expansion_limits;
 mod family_cycles;
 mod generalization;
 mod instances;
-mod interpreters;
 mod layouts;
 mod materializations;
 mod members;
@@ -26,6 +26,7 @@ mod parse_adapters;
 mod patterns;
 mod propagation;
 mod properties;
+mod quote;
 mod record_operations;
 mod sequence_spreads;
 #[cfg(test)]
@@ -33,10 +34,6 @@ mod tests;
 mod type_facets;
 
 enum Task {
-    Interpreter {
-        node: HirId,
-        parameters: Vec<SymbolId>,
-    },
     TypeFacet {
         node: HirId,
         source: TypeSlotId,
@@ -193,6 +190,11 @@ struct Solver<'a> {
     decorator_contexts: Vec<Option<TypeSlotId>>,
     property_declarations: Vec<(TypeSlotId, PropertySite, HirId)>,
     check_declarations: Vec<(TypeSlotId, PropertySite, HirId)>,
+    expanded_auto_impls: BTreeSet<(String, String)>,
+    auto_impl_decorators: Vec<bool>,
+    auto_impl_attr_uses: Vec<Option<usize>>,
+    auto_impl_attr_params: Vec<Vec<TypeSlotId>>,
+    quote_splice_nodes: Vec<HirId>,
     bottom_candidates: Vec<TypeSlotId>,
     literal_bottom_candidates: Vec<TypeSlotId>,
     generalizations: Vec<Option<generalization::Candidate>>,
@@ -207,6 +209,14 @@ pub fn resolve(mir: &mut Mir) {
 }
 
 pub fn resolve_with_options(mir: &mut Mir, options: crate::CompilerOptions) {
+    resolve_with_expanded(mir, options, &BTreeSet::new());
+}
+
+pub fn resolve_with_expanded(
+    mir: &mut Mir,
+    options: crate::CompilerOptions,
+    expanded_auto_impls: &BTreeSet<(String, String)>,
+) {
     if let Err(message) = options.validate() {
         mir.diagnostics.push(Diagnostic {
             severity: crate::source::Severity::Error,
@@ -225,10 +235,10 @@ pub fn resolve_with_options(mir: &mut Mir, options: crate::CompilerOptions) {
     );
     mir.required_types.resize(mir.hir.len(), false);
     mir.member_selections.resize(mir.hir.len(), None);
-    mir.interpreter_plans.resize(mir.hir.len(), None);
     mir.type_instances.resize_with(mir.hir.len(), Vec::new);
     let mut solver = Solver::new(mir);
     solver.options = options;
+    solver.expanded_auto_impls = expanded_auto_impls.clone();
     for _ in 0..solver.mir.symbols.len() {
         let slot = solver.fresh();
         solver.mir.symbol_types.push(slot);
@@ -279,7 +289,9 @@ pub fn resolve_with_options(mir: &mut Mir, options: crate::CompilerOptions) {
         }
     }
     solver.reject_alias_cycles();
+    solver.mark_quote_templates_administrative();
     let generated = solver.solve_contracts();
+    solver.prepare_auto_impls();
     solver.prepare_properties();
     for index in 0..solver.mir.hir.len() {
         if !generated[index] {
@@ -312,6 +324,7 @@ pub fn resolve_with_options(mir: &mut Mir, options: crate::CompilerOptions) {
     solver.resolve_constructor_patterns();
     solver.diagnose_pending_constraints();
     solver.finalize();
+    solver.finalize_quotes();
     if !solver.check_type_expansion(None) {
         solver.mir.types_solved = true;
         return;
@@ -424,6 +437,11 @@ impl Solver<'_> {
             decorator_contexts: vec![None; mir.hir.len()],
             property_declarations: vec![],
             check_declarations: vec![],
+            expanded_auto_impls: BTreeSet::new(),
+            auto_impl_decorators: vec![false; mir.hir.len()],
+            auto_impl_attr_uses: vec![None; mir.hir.len()],
+            auto_impl_attr_params: vec![],
+            quote_splice_nodes: vec![],
             bottom_candidates: vec![],
             literal_bottom_candidates: vec![],
             generalizations: vec![],
@@ -549,6 +567,24 @@ impl Solver<'_> {
                 TypeOperation::Struct | TypeOperation::Enum | TypeOperation::Newtype,
             ) => self.type_operation(node),
             HirKind::TypeMember { .. } => {}
+            HirKind::TraitAttribute { .. } => {
+                if let Some(annotation) = self.child(node, Role::Annotation) {
+                    self.generate(annotation);
+                    self.same(node, annotation.ty());
+                } else {
+                    self.mir.required_types[node.index()] = false;
+                }
+            }
+            HirKind::Quote => {
+                self.generate_quote(node);
+            }
+            HirKind::Splice | HirKind::SpliceSpread | HirKind::SpliceField | HirKind::SplicePath(_) => {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    "`$(...)` splice syntax is only valid inside `quote!(...)`",
+                    self.mir.hir[node.index()].location,
+                ));
+                self.mir.required_types[node.index()] = false;
+            }
             HirKind::TypeOperation(
                 operation @ (TypeOperation::Function | TypeOperation::Tuple | TypeOperation::Unit),
             ) => {
@@ -898,6 +934,10 @@ impl Solver<'_> {
                 }
             }
             HirKind::Decorator { configured } => {
+                if self.auto_impl_decorators[node.index()] {
+                    self.check_auto_impl_decorator(node);
+                    return;
+                }
                 let configured = *configured;
                 if self.decorator_contexts[node.index()].is_none() {
                     self.mir.diagnostics.push(Diagnostic::error(
@@ -1067,7 +1107,6 @@ impl Solver<'_> {
             HirKind::Name(_) | HirKind::NativeTypeSlot(_) => {
                 self.mir.required_types[node.index()] = false
             }
-            HirKind::Interpreter => self.prepare_interpreter(node),
             _ => self.unsupported(node),
         }
     }
@@ -1091,8 +1130,7 @@ impl Solver<'_> {
             _ => None,
         };
         let origin = match &task {
-            Task::Interpreter { node, .. }
-            | Task::TypeFacet { node, .. }
+            Task::TypeFacet { node, .. }
             | Task::ValueEqual { node, .. }
             | Task::Ordered { node, .. }
             | Task::Reference { node, .. }

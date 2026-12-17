@@ -341,3 +341,66 @@ fn imos_plan_is_deterministic_and_domain_scoped() {
     assert!(first["name"].as_str().unwrap().len() <= 64);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn meta_dependencies_are_locked_validated_and_isolated_from_stage1_deps() {
+    let root = fixture();
+    fs::create_dir_all(root.join("plugin/src")).unwrap();
+    fs::write(
+        root.join("plugin/telora-crate.json"),
+        r#"{"name":"plugin","dependencies":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("plugin/src/lib.telora"),
+        "pub def marker: Int = 1;",
+    )
+    .unwrap();
+    fs::write(
+        root.join(CONFIG_FILE),
+        r#"{"version":1,"members":["app","model","plugin"]}"#,
+    )
+    .unwrap();
+    let spec = WorkspaceSpec::discover(&root).unwrap();
+    let lock = spec.generate_lock(&BTreeMap::new()).unwrap();
+    spec.write_lock(&lock).unwrap();
+
+    fs::write(
+        root.join("app/telora-crate.json"),
+        r#"{"name":"app","dependencies":["model"],"metaDependencies":["plugin"]}"#,
+    )
+    .unwrap();
+
+    let spec = WorkspaceSpec::discover(&root).unwrap();
+    // Stale lock missing metaDependencies must be rejected.
+    let stale = spec.validate_existing_lock().unwrap_err().to_string();
+    assert!(stale.contains("does not match"), "{stale}");
+
+    let lock = spec.generate_lock(&BTreeMap::new()).unwrap();
+    assert_eq!(lock.packages["app"].meta_dependencies, vec!["plugin"]);
+    spec.write_lock(&lock).unwrap();
+
+    let resolved = spec.resolve_workspace_only().unwrap();
+    assert!(resolved.declares_dependency("app", "model"));
+    assert!(!resolved.declares_dependency("app", "plugin"));
+    assert!(resolved.declares_meta_dependency("app", "plugin"));
+    let meta_deps: Vec<_> = resolved
+        .meta_dependencies("app")
+        .unwrap()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(meta_deps, vec!["plugin"]);
+    assert!(resolved.crate_root("plugin").is_some());
+
+    // Combined dependency + metaDependency cycle is rejected.
+    fs::write(
+        root.join("plugin/telora-crate.json"),
+        r#"{"name":"plugin","dependencies":["app"]}"#,
+    )
+    .unwrap();
+    let spec = WorkspaceSpec::discover(&root).unwrap();
+    let cycle = spec.generate_lock(&BTreeMap::new()).unwrap_err().to_string();
+    assert!(cycle.contains("cycle"), "{cycle}");
+
+    fs::remove_dir_all(root).unwrap();
+}

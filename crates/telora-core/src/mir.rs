@@ -6,6 +6,7 @@ use crate::syntax::kinds::{
 use crate::syntax::telora::cst::{CstData, NodeRef};
 use std::fmt::Write;
 
+mod auto_impl;
 mod constraint_outcomes;
 mod declaration_contracts;
 mod executable;
@@ -17,6 +18,10 @@ mod resolution;
 mod seal;
 mod substitution;
 mod type_schemes;
+pub use auto_impl::{
+    AutoImplAttrSpec, AutoImplAttrUse, AutoImplParamMode, AutoImplRecord, AutoImplSite,
+    AutoImplTraitSpec,
+};
 pub use declaration_contracts::{DeclarationContract, DeclarationContractState};
 pub use executable::{ExecutionClosure, ExecutionRoot, SealedExecutable};
 pub use function_dependencies::{
@@ -72,6 +77,7 @@ pub enum SchemeNode {
 id!(TypeTermId, TypeConflictId);
 id!(GenericInstanceId);
 id!(PropertyId);
+id!(AutoImplId);
 id!(FuncId, FuncProtoId);
 
 /// The type pass decides whether a reference publishes a quantified contract
@@ -486,6 +492,8 @@ pub struct TraitImplementation {
     /// Compiler-owned derivation is the last-resort implementation. Source
     /// modules cannot declare this flag.
     pub compiler_fallback: bool,
+    /// Synthetic zero-execution AutoImpl placeholder awaiting Stage 0 backfill.
+    pub auto_impl: Option<AutoImplId>,
 }
 
 #[derive(Debug)]
@@ -509,6 +517,8 @@ pub struct EvidenceNode {
     pub dependencies: Vec<usize>,
     /// Closed generic implementation selected for code generation.
     pub instance: Option<GenericInstanceId>,
+    /// Stage 0 AutoImpl obligation selected for this evidence node.
+    pub auto_impl: Option<AutoImplId>,
 }
 
 /// A compiler-generated `T: FromStr` obligation required by a sealed builtin
@@ -611,6 +621,8 @@ pub enum Role {
     Subject,
     Elaboration,
     Part,
+    Attribute,
+    Template,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Edge {
@@ -641,6 +653,15 @@ pub enum HirKind {
         name: String,
         nullary: bool,
     },
+    TraitAttribute {
+        name: String,
+        nullary: bool,
+    },
+    Quote,
+    Splice,
+    SpliceSpread,
+    SpliceField,
+    SplicePath(String),
     Block,
     Binding {
         kind: BindingKind,
@@ -691,7 +712,6 @@ pub enum HirKind {
     Call,
     TypeApply,
     InferredTypeArgument,
-    Interpreter,
     Closure,
     If,
     IfLet,
@@ -707,14 +727,6 @@ pub enum HirKind {
     TuplePattern,
     StructPattern,
     PatternField,
-}
-
-/// Static parameter adapter for an interpreter factory. Each inner argument
-/// either passes through or packs with the indicated outer witness argument.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InterpreterPlan {
-    pub witness_count: u32,
-    pub parameters: Vec<Option<u32>>,
 }
 
 #[derive(Default)]
@@ -759,7 +771,6 @@ pub struct Mir {
     pub type_layouts: Vec<Option<TypeLayout>>,
     pub member_selections: Vec<Option<MemberSelection>>,
     pub value_materializations: Vec<Option<ValueMaterialization>>,
-    pub interpreter_plans: Vec<Option<InterpreterPlan>>,
     pub type_definitions: Vec<TypeDefinition>,
     pub properties: Vec<PropertyRecord>,
     pub construction_checks: Vec<ConstructionCheck>,
@@ -772,6 +783,9 @@ pub struct Mir {
     pub propagation_boundaries: Vec<Option<HirId>>,
     pub bound_requirements: Vec<BoundRequirement>,
     pub trait_implementations: Vec<TraitImplementation>,
+    pub auto_impl_traits: Vec<AutoImplTraitSpec>,
+    pub auto_impl_attrs: Vec<AutoImplAttrSpec>,
+    pub auto_impls: Vec<AutoImplRecord>,
     pub evidence: Vec<EvidenceNode>,
     pub parse_adapters: Vec<ParseAdapter>,
     pub type_conflicts: Vec<TypeConflict>,
@@ -986,11 +1000,6 @@ impl Mir {
         for (id, selection) in self.member_selections.iter().enumerate() {
             if let Some(selection) = selection {
                 writeln!(out, "member-selection {id} {selection:?}").unwrap();
-            }
-        }
-        for (id, plan) in self.interpreter_plans.iter().enumerate() {
-            if let Some(plan) = plan {
-                writeln!(out, "interpreter-plan {id} {plan:?}").unwrap();
             }
         }
         for (id, fact) in self.value_materializations.iter().enumerate() {

@@ -1,0 +1,179 @@
+type Loc = struct {
+    source: String,
+    start: Int,
+    end: Int,
+};
+
+type Attr = struct {
+    _tag: Int,
+};
+
+type Spec = struct {
+    _tag: Int,
+};
+
+type ExprArg(T) = struct {
+    _expr: String,
+};
+
+type TargetSite = enum {
+    Type,
+    Field,
+    Variant,
+};
+
+type ParamMode = enum {
+    Inherit,
+    All(Array(String)),
+    None,
+};
+
+type TypeKind = enum {
+    Struct,
+    Newtype,
+    Enum,
+};
+
+type Sym = struct {
+    module: String,
+    name: String,
+};
+
+type TypeRef = enum {
+    Named((Sym, Array(TypeRef))),
+    Param(String),
+    Tuple(Array(TypeRef)),
+    Array(TypeRef),
+    Option(TypeRef),
+    Int,
+    Float,
+    String,
+    Bool,
+    Bytes,
+    Unit,
+};
+
+type AttrArg = enum {
+    Int(Int),
+    Float(Float),
+    String(String),
+    Bool(Bool),
+    Ident(String),
+    Path(Array(String)),
+    ExprRef(String),
+    List(Array(AttrArg)),
+};
+
+type AttrInstance = struct {
+    attr: Sym,
+    args: Array(AttrArg),
+    loc: Loc,
+};
+
+type FieldDecl = struct {
+    name: String,
+    ty: TypeRef,
+    attrs: Array(AttrInstance),
+    loc: Loc,
+};
+
+type VariantDecl = struct {
+    name: String,
+    payload: Option(TypeRef),
+    attrs: Array(AttrInstance),
+    loc: Loc,
+};
+
+type TypeDecl = struct {
+    sym: Sym,
+    kind: TypeKind,
+    type_params: Array(String),
+    fields: Array(FieldDecl),
+    variants: Array(VariantDecl),
+    attrs: Array(AttrInstance),
+    loc: Loc,
+};
+
+type AutoImplInput = struct {
+    target: TypeDecl,
+    trait_sym: Sym,
+    trait_attrs: Array(AttrInstance),
+};
+
+type Expr = enum {
+    Var(String),
+    SelfField(String),
+    Call((Expr, Array(Expr))),
+    MethodCall((Expr, String, Array(Expr))),
+    FieldAccess((Expr, String)),
+    Binary((String, Expr, Expr)),
+    If((Expr, Expr, Expr)),
+    SymRef((Sym, Array(Expr))),
+    TraitMethod((Sym, String, Array(TypeRef), Array(Expr))),
+    Lambda((Array(String), Expr)),
+    Let((String, Expr, Expr)),
+    Block((Array((String, Expr)), Expr)),
+    Match((Expr, Array((String, Array(String), Expr)))),
+    LitInt(Int),
+    LitFloat(Float),
+    LitString(String),
+    LitBool(Bool),
+    LitUnit,
+    ArrayLit(Array(Expr)),
+    TupleLit(Array(Expr)),
+    DictLit(Array((String, Expr))),
+    RecordLit((Sym, Array((String, Expr)))),
+    RawExprRef(String),
+};
+
+type ImplMethod = struct {
+    name: String,
+    body: Expr,
+};
+
+type ImplBound = struct {
+    param: String,
+    trait_sym: Sym,
+};
+
+type AutoImplOutput = struct {
+    bounds: Array(ImplBound),
+    methods: Array(ImplMethod),
+};
+
+type Diagnostic = struct {
+    message: String,
+    loc: Option(Loc),
+};
+
+decl auto_impl: Fn(String) -> Unit;
+decl auto_impl_params: Fn(ParamMode) -> Unit;
+decl attr: Fn(TargetSite) -> Unit;
+decl attr_for: Fn(Type, TargetSite, Attr) -> Unit;
+
+pub use self::{
+    Loc,
+    Attr,
+    Spec,
+    ExprArg,
+    TargetSite,
+    ParamMode,
+    TypeKind,
+    Sym,
+    TypeRef,
+    AttrArg,
+    AttrInstance,
+    FieldDecl,
+    VariantDecl,
+    TypeDecl,
+    AutoImplInput,
+    Expr,
+    ImplMethod,
+    ImplBound,
+    AutoImplOutput,
+    Diagnostic,
+    auto_impl,
+    auto_impl_params,
+    attr,
+    attr_for,
+};

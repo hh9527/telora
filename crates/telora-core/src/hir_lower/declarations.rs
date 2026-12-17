@@ -104,6 +104,15 @@ impl Lower<'_> {
                     vec![name],
                 ));
                 inputs.push(Input::with(Role::Value, node, Mode::TypeInitializer));
+                for member in self
+                    .cst
+                    .children(node)
+                    .filter(|child| self.rule(*child) == Some(Rule::TraitMember))
+                {
+                    if !self.decorators(member).is_empty() {
+                        inputs.push(Input::with(Role::Attribute, member, Mode::TraitAttribute));
+                    }
+                }
                 B::Trait
             }
             Rule::ImplBinding => {
@@ -233,6 +242,9 @@ impl Lower<'_> {
                 )
             )
         }) {
+            if self.rule(member) == Some(Rule::TraitMember) && !self.decorators(member).is_empty() {
+                continue;
+            }
             let name = self.required_token(member, Token::Identifier)?;
             if !names.insert(self.text(name).into_owned()) {
                 let label = match self.rule(member).unwrap() {
@@ -262,6 +274,67 @@ impl Lower<'_> {
         }
         Ok(Shape::Node(
             HirKind::TypeMember {
+                name: self.text(name).into_owned(),
+                nullary,
+            },
+            inputs,
+        ))
+    }
+
+    pub(super) fn trait_attribute(&self, node: NodeRef) -> Result<Shape, ()> {
+        let name = self.required_token(node, Token::Identifier)?;
+        let mut inputs = self.decorators(node);
+        let nullary = if let Ok(contract) = self.contract_child(node) {
+            let mut target = contract;
+            while self.rule(target) == Some(Rule::Contract) {
+                if let Some(child) = self
+                    .cst
+                    .children(target)
+                    .find(|child| self.rule(*child).is_some())
+                {
+                    target = child;
+                } else {
+                    break;
+                }
+            }
+            if self.rule(target) == Some(Rule::FunctionContract) {
+                let parts = self.contract_parts(target);
+                let arrow = self.token(target, Token::Arrow);
+                if !arrow.is_some_and(|arrow| parts.iter().any(|part| part.0 > arrow.0)) {
+                    let mut fn_args: Vec<_> = parts
+                        .into_iter()
+                        .map(|part| Input::with(Role::Argument, part, Mode::Contract))
+                        .collect();
+                    fn_args.push(self.synthetic(
+                        Role::Argument,
+                        target,
+                        HirKind::TypeOperation(TypeOperation::Unit),
+                        vec![],
+                    ));
+                    let fn_op = self.synthetic(
+                        Role::Operand,
+                        target,
+                        HirKind::TypeOperation(TypeOperation::Function),
+                        fn_args,
+                    );
+                    inputs.push(self.synthetic(
+                        Role::Annotation,
+                        contract,
+                        HirKind::TypeSyntax,
+                        vec![fn_op],
+                    ));
+                } else {
+                    inputs.push(Input::with(Role::Annotation, contract, Mode::Contract));
+                }
+            } else {
+                inputs.push(Input::with(Role::Annotation, contract, Mode::Contract));
+            }
+            false
+        } else {
+            true
+        };
+        Ok(Shape::Node(
+            HirKind::TraitAttribute {
                 name: self.text(name).into_owned(),
                 nullary,
             },

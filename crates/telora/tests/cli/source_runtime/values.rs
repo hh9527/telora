@@ -270,46 +270,6 @@ fn source_structural_equality_preserves_identity_across_worlds() {
 }
 
 #[test]
-fn source_interpreter_uses_ordinary_closures_across_initialization_and_entry() {
-    let cwd = fixture();
-    fs::write(
-        cwd.join("src/main.telora"),
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/runtime/interpreter.telora"
-        ))
-        .expect("read test source"),
-    )
-    .unwrap();
-    for (command, export) in [("eval", "answer"), ("run", "main")] {
-        let selector = if command == "run" {
-            "@src/main".into()
-        } else {
-            format!("@src/main:{export}")
-        };
-        let observed = execute_value(&cwd, command, &selector);
-        {
-            let output = &observed;
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let events = String::from_utf8_lossy(&observed.stderr)
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        // Only the selected entry is evaluated; run does not evaluate answer.
-        assert_eq!(events.len(), 1);
-        assert!(events.iter().all(|event| event["message"] == "operand"));
-        let observed = serde_json::from_slice::<Value>(&observed.stdout).unwrap();
-        assert_eq!(observed, serde_json::json!(vec![true; 8]));
-    }
-    fs::remove_dir_all(cwd).unwrap();
-}
-
-#[test]
 fn source_test_descriptions_initialize_without_running_tests_or_fixtures() {
     let cwd = fixture();
     fs::write(

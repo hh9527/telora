@@ -21,6 +21,7 @@ impl Solver<'_> {
                     arguments: vec![],
                     dependencies: vec![],
                     instance: None,
+                    auto_impl: None,
                 });
                 id
             })
@@ -108,6 +109,7 @@ impl Solver<'_> {
                 continue;
             }
             let (implementation, substitutions) = candidates.pop().unwrap();
+            self.mir.evidence[index].auto_impl = implementation.auto_impl;
             self.mir.evidence[index].implementation = Some(implementation.symbol);
             self.mir.evidence[index].arguments =
                 substitutions.iter().map(|(&p, &t)| (p, t)).collect();

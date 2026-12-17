@@ -190,8 +190,20 @@ fn project_cancellable(
                 let mut cursor = node.walk();
                 children.clear();
                 children.extend(node.children(&mut cursor));
+                let is_trait_attr_contract = || {
+                    node.parent()
+                        .and_then(|p| p.parent())
+                        .is_some_and(|gp| {
+                            gp.kind() == "trait_member"
+                                && {
+                                    let mut w = gp.walk();
+                                    gp.children(&mut w).any(|c| c.kind() == "decorator")
+                                }
+                        })
+                };
                 if node.kind() == "function_contract"
                     && !children.iter().any(|child| child.kind() == "->")
+                    && !is_trait_attr_contract()
                 {
                     diagnostics.push(issue(
                         node.end_byte()..node.end_byte(),

@@ -73,6 +73,7 @@ enum Mode {
     TypeParameter,
     TypeInitializer,
     TypeMember,
+    TraitAttribute,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +242,7 @@ impl Lower<'_> {
             Mode::TypeParameter => self.type_parameter(node),
             Mode::TypeInitializer => self.type_initializer(node),
             Mode::TypeMember => self.type_member(node),
+            Mode::TraitAttribute => self.trait_attribute(node),
         }
     }
 

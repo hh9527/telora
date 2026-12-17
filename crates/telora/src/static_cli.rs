@@ -69,7 +69,15 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
     };
     let catalog_seconds = started.elapsed().as_secs_f64();
     let started = Instant::now();
-    let mut mir = inventory.solve_roots(&roots);
+    let mut mir = if types_only || roots.is_empty() {
+        inventory.solve_roots(&roots)
+    } else {
+        match crate::wasm_cli::solve_and_expand_modules(&mut inventory, &roots) {
+            Ok(mir) => mir,
+            Err((Some(mir), _)) => mir,
+            Err((None, message)) => return Err(message),
+        }
+    };
     if args.module_id.is_none() {
         roots = mir
             .roots

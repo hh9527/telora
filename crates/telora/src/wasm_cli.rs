@@ -220,11 +220,153 @@ pub(crate) fn check_diagnostics(
     diagnostics
 }
 
+pub(crate) fn solve_and_expand_export(
+    inventory: &mut Inventory,
+    root: &str,
+    export_name: &str,
+    transform: bool,
+) -> Result<telora_core::mir::Mir, String> {
+    struct ExportHost<'a> {
+        inventory: &'a mut Inventory,
+        root: String,
+        export_name: String,
+        transform: bool,
+        transform_error: Option<String>,
+    }
+    impl telora_wasm::auto_impl::AutoImplHost for ExportHost<'_> {
+        fn solve(&mut self, expanded: &std::collections::BTreeSet<(String, String)>) -> telora_core::mir::Mir {
+            if self.transform {
+                match self
+                    .inventory
+                    .solve_transform_with_expanded(&self.root, expanded)
+                {
+                    Ok(mir) => mir,
+                    Err(e) => {
+                        self.transform_error = Some(e);
+                        telora_core::mir::Mir::default()
+                    }
+                }
+            } else {
+                self.inventory.solve_with_expanded(&self.root, expanded)
+            }
+        }
+        fn select_auto_impls(
+            &self,
+            mir: &telora_core::mir::Mir,
+            sealed: SealedMir<'_>,
+        ) -> Result<Vec<telora_core::mir::AutoImplId>, Vec<Diagnostic>> {
+            let ModuleTarget::Bound(module) = mir.roots[0] else {
+                return Err(vec![error("unresolved Wasm entry module")]);
+            };
+            let symbol = *mir.exports[module.index()]
+                .iter()
+                .find(|id| mir.symbols[id.index()].name == self.export_name)
+                .ok_or_else(|| vec![error(format!("module has no export {:?}", self.export_name))])?;
+            sealed
+                .seal_export(symbol)
+                .map(|exe| exe.auto_impls().to_vec())
+        }
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            self.inventory.append_generated_source(target_module, snippet)
+        }
+    }
+
+    let workspace = inventory.workspace();
+    let resolver = match workspace.as_deref() {
+        Some(ws) => telora_wasm::auto_impl::PluginResolver::Workspace(ws),
+        None => telora_wasm::auto_impl::PluginResolver::InMemory(Default::default()),
+    };
+    let mut cache = match workspace.as_deref() {
+        Some(ws) => {
+            telora_wasm::auto_impl::AutoImplCache::with_disk_dir(ws.root().join(".telora-cache/auto-impl"))
+        }
+        None => telora_wasm::auto_impl::AutoImplCache::default(),
+    };
+    let mut host = ExportHost {
+        inventory,
+        root: root.to_owned(),
+        export_name: export_name.to_owned(),
+        transform,
+        transform_error: None,
+    };
+    match telora_wasm::auto_impl::expand_auto_impls(&resolver, &mut cache, &mut host) {
+        Ok(mir) => Ok(mir),
+        Err((_, msg)) if host.transform_error.is_some() => {
+            Err(host.transform_error.unwrap_or(msg))
+        }
+        Err((Some(mir), msg)) => {
+            let rendered = mir
+                .diagnostics
+                .iter()
+                .map(|d| mir.sources.render(d))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if rendered.is_empty() {
+                Err(msg)
+            } else {
+                Err(rendered)
+            }
+        }
+        Err((None, msg)) => Err(msg),
+    }
+}
+
+pub(crate) fn solve_and_expand_modules(
+    inventory: &mut Inventory,
+    roots: &[String],
+) -> Result<telora_core::mir::Mir, (Option<telora_core::mir::Mir>, String)> {
+    struct ModulesHost<'a> {
+        inventory: &'a mut Inventory,
+        roots: Vec<String>,
+    }
+    impl telora_wasm::auto_impl::AutoImplHost for ModulesHost<'_> {
+        fn solve(&mut self, expanded: &std::collections::BTreeSet<(String, String)>) -> telora_core::mir::Mir {
+            self.inventory.solve_roots_with_expanded(&self.roots, expanded)
+        }
+        fn select_auto_impls(
+            &self,
+            mir: &telora_core::mir::Mir,
+            sealed: SealedMir<'_>,
+        ) -> Result<Vec<telora_core::mir::AutoImplId>, Vec<Diagnostic>> {
+            let modules = mir
+                .hir
+                .iter()
+                .map(|node| node.module)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            sealed
+                .seal_modules(&modules)
+                .map(|exe| exe.auto_impls().to_vec())
+        }
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            self.inventory.append_generated_source(target_module, snippet)
+        }
+    }
+
+    let workspace = inventory.workspace();
+    let resolver = match workspace.as_deref() {
+        Some(ws) => telora_wasm::auto_impl::PluginResolver::Workspace(ws),
+        None => telora_wasm::auto_impl::PluginResolver::InMemory(Default::default()),
+    };
+    let mut cache = match workspace.as_deref() {
+        Some(ws) => {
+            telora_wasm::auto_impl::AutoImplCache::with_disk_dir(ws.root().join(".telora-cache/auto-impl"))
+        }
+        None => telora_wasm::auto_impl::AutoImplCache::default(),
+    };
+    let mut host = ModulesHost {
+        inventory,
+        roots: roots.to_vec(),
+    };
+    telora_wasm::auto_impl::expand_auto_impls(&resolver, &mut cache, &mut host)
+}
+
 pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, String> {
     let timer = PhaseTimer::new("frontend");
     let mut inventory = Inventory::new(&context, module.starts_with("std/"))?;
     let root = inventory.select(module)?;
-    let mut mir = inventory.solve(&root);
+    let mut mir = solve_and_expand_export(&mut inventory, &root, export, false)?;
     let sealed = mir.seal().map_err(|diagnostics| {
         mir.diagnostics
             .iter()

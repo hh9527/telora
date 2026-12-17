@@ -1,1 +1,0 @@
-inner parameter 1 contains type parameter A

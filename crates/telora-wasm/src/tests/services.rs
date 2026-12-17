@@ -69,7 +69,7 @@ fn collection_keeps_initialization_locations_without_registering_request_sources
 }
 
 #[test]
-fn collection_preserves_shared_graphs_resources_and_interpreter_captures() {
+fn collection_preserves_shared_graphs_and_resources() {
     let bytes = super::compile(
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -99,9 +99,7 @@ fn collection_preserves_shared_graphs_resources_and_interpreter_captures() {
             "[a long shared string é🦀]",
             true,
             42,
-            42,
-            42,
-            true
+            42
         ])
     );
     let mut plateau = None;

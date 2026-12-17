@@ -1,0 +1,49 @@
+use std::array as array;
+use std::meta as meta;
+
+def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        let found = array::find(input.target.fields, fn(f) {
+            array::any(f.attrs, fn(a) { a.attr.name == "kpi_expr" })
+        });
+        match found {
+            Some(field) => match array::find(field.attrs, fn(a) { a.attr.name == "kpi_expr" }) {
+                Some(attr) => match array::get(attr.args, 0) {
+                    Some(arg) => match arg {
+                        meta::AttrArg::ExprRef(src) => {
+                            let bounds: Array(meta::ImplBound) = [];
+                            let raw_fn = meta::Expr::RawExprRef(src);
+                            Ok({
+                                bounds: bounds,
+                                methods: [{
+                                    name: "eval_metric",
+                                    body: meta::Expr::Lambda((
+                                        ["self"],
+                                        quote!(($(raw_fn))(self.tx, self.rx)),
+                                    )),
+                                }],
+                            })
+                        },
+                        _ => Err({
+                            message: "@kpi_expr expects an ExprArg argument",
+                            loc: Some(attr.loc),
+                        }),
+                    },
+                    None => Err({
+                        message: "@kpi_expr requires an expression argument",
+                        loc: Some(attr.loc),
+                    }),
+                },
+                None => Err({
+                    message: "internal error locating @kpi_expr",
+                    loc: Some(input.target.loc),
+                }),
+            },
+            None => Err({
+                message: `@metric on '\{input.target.sym.name}' requires one field annotated with @kpi_expr(...)`,
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+pub use self::{ expand };

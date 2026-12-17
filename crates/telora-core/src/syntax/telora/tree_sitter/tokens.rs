@@ -171,6 +171,7 @@ pub(super) fn leaf(kind: &str) -> Option<Token> {
         "." => Token::Dot,
         "::" => Token::DoubleColon,
         "@" => Token::At,
+        "$" => Token::Dollar,
         "!" => Token::Bang,
         "?" => Token::Question,
         "+" => Token::Plus,

@@ -583,7 +583,7 @@ pub(crate) fn scalar_callbacks_safe(mir: &Mir, plan: &Plan, name: &str) -> bool 
         let mut pending = vec![key.node];
         while let Some(node) = pending.pop() {
             let h = &mir.hir[node.index()];
-            if node != key.node && matches!(h.kind, HirKind::Closure | HirKind::Interpreter) {
+            if node != key.node && matches!(h.kind, HirKind::Closure) {
                 continue;
             }
             if matches!(h.kind, HirKind::Call) {

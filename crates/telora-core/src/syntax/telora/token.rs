@@ -39,6 +39,7 @@ pub enum Token {
     Dot,
     DoubleColon,
     At,
+    Dollar,
     Bang,
     Question,
     Plus,

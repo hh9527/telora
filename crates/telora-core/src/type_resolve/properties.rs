@@ -40,6 +40,9 @@ impl Solver<'_> {
         payload: Option<TypeSlotId>,
     ) {
         for decorator in self.children(syntax, Role::Decorator) {
+            if self.auto_impl_decorators[decorator.index()] {
+                continue;
+            }
             if matches!(
                 self.mir.hir[decorator.index()].kind,
                 HirKind::ConstructionCheck { .. }

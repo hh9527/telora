@@ -653,6 +653,9 @@ fn is_expression_slot(syntax: SyntaxNode<'_>) -> bool {
                 | Rule::PropagateExpr
                 | Rule::ReturnExpr
                 | Rule::SectionExpr
+                | Rule::SpliceExpr
+                | Rule::SplicePathExpr
+                | Rule::SpliceSpreadExpr
                 | Rule::SpreadExpr
                 | Rule::StaticPathExpr
                 | Rule::StringExpr

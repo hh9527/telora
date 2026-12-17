@@ -4,23 +4,6 @@ use crate::syntax::kinds::{BindingKind, BlameAction};
 impl Lower<'_> {
     pub(super) fn intrinsic(&self, node: NodeRef) -> Result<Shape, ()> {
         let arguments = self.expressions(node);
-        if self.rule(node) == Some(Rule::InterpreterIntrinsic) {
-            if arguments.len() != 1 {
-                return Err(self.error(
-                    node,
-                    format!(
-                        "interpreter! expects exactly one argument, found {}",
-                        arguments.len()
-                    ),
-                ));
-            }
-            // The type pass already supplies the adapter plan. The old AST's
-            // name-based speculative closure expansion was discarded by HIR.
-            return Ok(Shape::Node(
-                HirKind::Interpreter,
-                vec![Input::expr(Role::Operand, arguments[0])],
-            ));
-        }
         let name = self.required_token(node, Token::Identifier)?;
         self.named_intrinsic(node, name, &arguments)
     }
@@ -56,6 +39,18 @@ impl Lower<'_> {
                 Ok(Shape::Node(
                     HirKind::Panic,
                     vec![Input::expr(Role::Value, args[0])],
+                ))
+            }
+            "quote" => {
+                if args.len() != 1 {
+                    return Err(self.error(
+                        node,
+                        format!("quote! expects exactly one expression, found {}", args.len()),
+                    ));
+                }
+                Ok(Shape::Node(
+                    HirKind::Quote,
+                    vec![Input::expr(Role::Template, args[0])],
                 ))
             }
             "ty" => {

@@ -414,6 +414,39 @@ impl Mir {
                 }
             }
         }
+        for spec in &self.auto_impl_traits {
+            for &node in &spec.marker_nodes {
+                let Some(hir) = self.hir.get(node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[node.index()] = true;
+            }
+        }
+        for spec in &self.auto_impl_attrs {
+            for &node in &spec.marker_nodes {
+                let Some(hir) = self.hir.get(node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[node.index()] = true;
+            }
+        }
+        for record in &self.auto_impls {
+            for attr_use in &record.attr_uses {
+                let Some(hir) = self.hir.get(attr_use.decorator_node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[attr_use.decorator_node.index()] = true;
+            }
+        }
         if self
             .hir
             .iter()
@@ -453,70 +486,6 @@ impl Mir {
             }
         }
         true
-    }
-
-    fn valid_interpreter_plan(&self, node: HirId) -> bool {
-        let Some(plan) = self
-            .interpreter_plans
-            .get(node.index())
-            .and_then(Option::as_ref)
-        else {
-            return false;
-        };
-        let Some(TypeState::Known(ty)) = self.ty_slots.get(node.index()) else {
-            return false;
-        };
-        let outer = &self.types[ty.index()];
-        if outer.constructor != TypeConstructor::Function
-            || outer.arguments.len() != plan.witness_count as usize + 1
-        {
-            return false;
-        }
-        if outer.arguments[..plan.witness_count as usize]
-            .iter()
-            .any(|ty| self.types[ty.index()].constructor != TypeConstructor::TypeOf)
-        {
-            return false;
-        }
-        let inner = &self.types[outer.arguments.last().unwrap().index()];
-        if inner.constructor != TypeConstructor::Function
-            || inner.arguments.len() != plan.parameters.len() + 1
-        {
-            return false;
-        }
-        let Some(operand) = self.hir[node.index()]
-            .children
-            .iter()
-            .find(|edge| edge.role == Role::Operand)
-            .map(|edge| edge.node)
-        else {
-            return false;
-        };
-        let Some(TypeState::Known(ty)) = self.ty_slots.get(operand.index()) else {
-            return false;
-        };
-        let erased = &self.types[ty.index()];
-        if erased.constructor != TypeConstructor::Function
-            || erased.arguments.len() != inner.arguments.len()
-            || (erased.arguments.last() != inner.arguments.last()
-                && self.types[erased.arguments.last().unwrap().index()].constructor
-                    != TypeConstructor::Never)
-        {
-            return false;
-        }
-        plan.parameters
-            .iter()
-            .enumerate()
-            .all(|(index, witness)| match witness {
-                Some(witness) if *witness < plan.witness_count => {
-                    let witness = &self.types[outer.arguments[*witness as usize].index()];
-                    witness.arguments.first() == Some(&inner.arguments[index])
-                        && self.types[erased.arguments[index].index()].constructor
-                            == TypeConstructor::Dyn
-                }
-                None => erased.arguments[index] == inner.arguments[index],
-                _ => false,
-            })
     }
 
     fn valid_newtype_selection(&self, node: HirId, ty: TypeId) -> bool {
@@ -645,11 +614,6 @@ impl Mir {
                 && node.children.iter().find(|edge| edge.role == Role::Else).is_none_or(|edge|
                     !matches!(self.ty_slots.get(edge.node.index()), Some(TypeState::Known(ty))
                         if self.types[ty.index()].constructor == TypeConstructor::Never))
-            })
-            || self.interpreter_plans.len() != self.hir.len()
-            || self.hir.iter().enumerate().any(|(index, node)| {
-                matches!(node.kind, HirKind::Interpreter)
-                    && !self.valid_interpreter_plan(HirId(index as u32))
             })
             || self
                 .member_selections

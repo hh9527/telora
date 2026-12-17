@@ -13,6 +13,7 @@ impl Solver<'_> {
                     || matches!(
                         node.kind,
                         HirKind::TypeParameter
+                            | HirKind::TraitAttribute { .. }
                             | HirKind::Binding {
                                 kind: BindingKind::Type
                                     | BindingKind::NativeType

@@ -59,6 +59,9 @@ impl Solver<'_> {
             .resize(self.mir.hir.len(), None);
         for index in 0..self.mir.evidence.len() {
             let evidence = &self.mir.evidence[index];
+            if evidence.auto_impl.is_some() {
+                continue;
+            }
             let Some(symbol) = evidence.implementation else {
                 continue;
             };
@@ -276,6 +279,7 @@ impl Solver<'_> {
                                 self.mir.member_selections[node.index()],
                                 Some(MemberSelection::TraitMember { .. })
                             )
+                            && evidence.auto_impl.is_none()
                             && let Some(symbol) = evidence.implementation
                         {
                             let arguments = evidence.arguments.clone();

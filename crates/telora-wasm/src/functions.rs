@@ -14,20 +14,6 @@ impl Emitter<'_> {
             callable: true,
             special: Special::Normal,
         };
-        if matches!(
-            self.mir.hir[node.index()].kind,
-            telora_core::mir::HirKind::Interpreter
-        ) {
-            // A trusted higher-order adapter captures its input function now.
-            let operand_node = child(self.mir, node, Role::Operand)?;
-            let operand = self.expression(operand_node)?;
-            return self.function_value(
-                node,
-                key,
-                self.effective_ty(node)?,
-                &[(operand, self.effective_ty(operand_node)?)],
-            );
-        }
         let captures = self
             .plan
             .captures

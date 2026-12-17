@@ -234,6 +234,12 @@ fn allocation_failures_report_capacity_and_budget_without_reading_panic_text() {
 fn guest_memory_growth_failure_is_distinct_from_managed_budget_exhaustion() {
     let bytes = super::compile("pub def answer: Int = 42;").unwrap();
     let mut session = Session::load_with_limits(&bytes, 200_000_000, 8 * 1024 * 1024).unwrap();
+    session
+        .configure_gc(crate::gc::GcConfig {
+            heap_limit: 32 * 1024 * 1024,
+            ..crate::gc::GcConfig::default()
+        })
+        .unwrap();
     session.initialize().unwrap();
     let allocate = session
         .instance

@@ -848,6 +848,7 @@ impl<'a> Emitter<'a> {
             HirKind::String(value) => self.text(node, value.as_bytes()),
             HirKind::InterpolatedString => self.interpolate(node),
             HirKind::Bytes(value) => self.bytes_literal(node, value),
+            HirKind::Quote => self.quote_expression(node),
             HirKind::Array => self.array_expression(node),
             HirKind::Dict => {
                 if self.mir.types[self.effective_ty(node)?.index()].constructor
@@ -963,7 +964,7 @@ impl<'a> Emitter<'a> {
                 Ok(value)
             }
             HirKind::Debug { .. } => unreachable!("debug is emitted by expression"),
-            HirKind::Closure | HirKind::Interpreter => self.closure(node),
+            HirKind::Closure => self.closure(node),
             HirKind::Call => unreachable!("calls are emitted by expression"),
             other => Err(format!(
                 "Wasm: unsupported expression {other:?} at {:?}",
@@ -1016,9 +1017,6 @@ fn compile_mode(
         emit.emit(I::LocalGet(value));
     } else if key.callable && crate::natives::identity(mir, key.node).is_some() {
         let value = emit.native()?;
-        emit.emit(I::LocalGet(value));
-    } else if key.callable && matches!(mir.hir[key.node.index()].kind, HirKind::Interpreter) {
-        let value = emit.interpreter()?;
         emit.emit(I::LocalGet(value));
     } else if key.callable && !matches!(mir.hir[key.node.index()].kind, HirKind::Closure) {
         let value = emit.constructor()?;

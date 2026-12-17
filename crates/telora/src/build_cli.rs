@@ -97,7 +97,7 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
         crate::static_input::Inventory::new(&context, args.module.starts_with("std/"))?;
     inventory.normalize_eol();
     let root = inventory.select(&args.module)?;
-    let mut mir = inventory.solve_transform(&root)?;
+    let mut mir = crate::wasm_cli::solve_and_expand_export(&mut inventory, &root, "main", true)?;
     if mir
         .diagnostics
         .iter()

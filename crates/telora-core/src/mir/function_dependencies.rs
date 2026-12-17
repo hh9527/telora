@@ -562,10 +562,7 @@ fn possible_functions(
 }
 
 fn is_function_body(mir: &Mir, node: HirId) -> bool {
-    matches!(
-        mir.hir[node.index()].kind,
-        HirKind::Closure | HirKind::Interpreter
-    )
+    matches!(mir.hir[node.index()].kind, HirKind::Closure)
 }
 
 fn body_roots(mir: &Mir, node: HirId) -> Vec<HirId> {
@@ -577,24 +574,26 @@ fn body_roots(mir: &Mir, node: HirId) -> Vec<HirId> {
     body.into_iter().collect()
 }
 
-fn runtime_children(mir: &Mir, node: HirId) -> impl Iterator<Item = HirId> + '_ {
-    mir.hir[node.index()]
-        .children
-        .iter()
-        .filter_map(move |edge| {
-            (!matches!(
-                edge.role,
-                Role::Annotation
-                    | Role::TypeParameter
-                    | Role::Bound
-                    | Role::ReturnType
-                    | Role::Decorator
-                    | Role::Name
-                    | Role::Target
-            ) && !(matches!(mir.hir[node.index()].kind, HirKind::TypeApply)
-                && edge.role != Role::Callee))
-                .then_some(edge.node)
-        })
+fn runtime_children(mir: &Mir, node: HirId) -> Box<dyn Iterator<Item = HirId> + '_> {
+    if matches!(mir.hir[node.index()].kind, HirKind::Quote) {
+        return Box::new(mir.quote_runtime_splices(node).into_iter());
+    }
+    Box::new(mir.hir[node.index()].children.iter().filter_map(move |edge| {
+        (!matches!(
+            edge.role,
+            Role::Annotation
+                | Role::TypeParameter
+                | Role::Bound
+                | Role::ReturnType
+                | Role::Decorator
+                | Role::Name
+                | Role::Target
+                | Role::Attribute
+                | Role::Template
+        ) && !(matches!(mir.hir[node.index()].kind, HirKind::TypeApply)
+            && edge.role != Role::Callee))
+            .then_some(edge.node)
+    }))
 }
 
 fn resolved_symbol(mir: &Mir, node: HirId) -> Option<SymbolId> {

@@ -1,0 +1,128 @@
+use std::array as array;
+use std::meta as meta;
+use std::string as string;
+
+def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) =
+    fn(attrs, name) {
+        array::find(attrs, fn(a) { a.attr.name == name })
+    };
+
+def first_string_arg: Fn(meta::AttrInstance) -> Option(String) = fn(attr) {
+    match array::get(attr.args, 0) {
+        Some(arg) => match arg {
+            meta::AttrArg::String(s) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def field_label: Fn(meta::FieldDecl) -> String = fn(field) {
+    match find_attr(field.attrs, "label") {
+        Some(attr) => match first_string_arg(attr) {
+            Some(s) => s,
+            None => field.name,
+        },
+        None => field.name,
+    }
+};
+
+def has_skip: Fn(meta::FieldDecl) -> Bool = fn(field) {
+    array::any(field.attrs, fn(a) { a.attr.name == "skip" })
+};
+
+def extract_placeholders: Fn(String) -> Array(String) = fn(tmpl) {
+    let chunks = string::split(tmpl, "{");
+    let indexed = array::enumerate(chunks);
+    let tail = array::filter(indexed, fn(pair) { pair.0 > 0 });
+    array::map(tail, fn(pair) {
+        let halves = string::split(pair.1, "}");
+        match array::get(halves, 0) {
+            Some(name) => name,
+            None => "",
+        }
+    })
+};
+
+def validate_template: Fn(meta::AutoImplInput, meta::AttrInstance, String) -> Result(meta::Expr, meta::Diagnostic) =
+    fn(input, attr, tmpl) {
+        let placeholders = extract_placeholders(tmpl);
+        let missing = array::find(placeholders, fn(ph) {
+            !array::any(input.target.fields, fn(f) { f.name == ph })
+        });
+        match missing {
+            Some(bad_field) => Err({
+                message: `unknown field '\{bad_field}' referenced in @format_template`,
+                loc: Some(attr.loc),
+            }),
+            None => {
+                let body = array::fold(placeholders, quote!($(tmpl)), fn(acc, name) {
+                    let ph = `{\{name}}`;
+                    quote!(string::replace($(acc), $(ph), $(input.trait_sym)::show(self.$(name))))
+                });
+                Ok(body)
+            },
+        }
+    };
+
+def build_struct_body: Fn(meta::AutoImplInput) -> Result(meta::Expr, meta::Diagnostic) =
+    fn(input) {
+        match find_attr(input.target.attrs, "format_template") {
+            Some(attr) => match first_string_arg(attr) {
+                Some(tmpl) => validate_template(input, attr, tmpl),
+                None => Err({
+                    message: "@format_template expects a String literal argument",
+                    loc: Some(attr.loc),
+                }),
+            },
+            None => {
+                let kept = array::filter(input.target.fields, fn(f) { !has_skip(f) });
+                let parts = array::map(kept, fn(f) {
+                    let prefix = `\{field_label(f)}=`;
+                    quote!(string::join([$(prefix), $(input.trait_sym)::show(self.$(f.name))], ""))
+                });
+                let open = `\{input.target.sym.name}(`;
+                Ok(quote!(string::join([$(open), string::join([$(...parts)], ", "), ")"], "")))
+            },
+        }
+    };
+
+def build_enum_body: Fn(meta::AutoImplInput) -> meta::Expr = fn(input) {
+    let arms = array::map(input.target.variants, fn(v) {
+        match v.payload {
+            Some(_) => {
+                let prefix = `\{v.name}(`;
+                (
+                    v.name,
+                    ["payload"],
+                    quote!(string::join([$(prefix), $(input.trait_sym)::show(payload), ")"], "")),
+                )
+            },
+            None => (v.name, [], quote!($(v.name))),
+        }
+    });
+    meta::Expr::Match((meta::Expr::Var("self"), arms))
+};
+
+def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        let bounds: Array(meta::ImplBound) = array::map(input.target.type_params, fn(p) {
+            { param: p, trait_sym: input.trait_sym }
+        });
+        let body_result = match input.target.kind {
+            meta::TypeKind::Enum => Ok(build_enum_body(input)),
+            _ => build_struct_body(input),
+        };
+        match body_result {
+            Ok(body) => Ok({
+                bounds: bounds,
+                methods: [{
+                    name: "show",
+                    body: meta::Expr::Lambda((["self"], body)),
+                }],
+            }),
+            Err(diag) => Err(diag),
+        }
+    };
+
+pub use self::{ expand };

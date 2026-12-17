@@ -324,7 +324,7 @@ impl Analysis<'_> {
                 self.calls.insert(n);
                 Some(true)
             }
-            HirKind::Closure | HirKind::Interpreter => {
+            HirKind::Closure => {
                 // Capturing the accumulator would let a use escape its region.
                 let mut pending = vec![n];
                 while let Some(v) = pending.pop() {

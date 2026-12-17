@@ -321,3 +321,36 @@ fn plans_are_ordinary_values_and_fold_reuse_preserves_the_initial_value() {
         ])
     );
 }
+
+#[test]
+fn stack_array_elements_preserve_captures_branches_and_failure_order() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stack-array-elements.telora"
+    ))
+    .unwrap();
+    let bytes = super::compile(&source).unwrap();
+    let mut session = crate::session::Session::load(&bytes, 10_000_000).unwrap();
+    session.initialize().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            session.call(&[]).unwrap(),
+            serde_json::json!([
+                18,
+                19,
+                7,
+                [[3, 4], [5, 6]],
+                [11, 14],
+                [[8, 9], [10, 11]],
+                2,
+                [[1, 2, 3], [4, 5]],
+                10,
+                17,
+                [42],
+                [2, 3]
+            ])
+        );
+        assert!(session.diagnostics().unwrap().is_empty());
+        session.collect_work(&[]).unwrap();
+    }
+}

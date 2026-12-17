@@ -1,5 +1,6 @@
 /target
 /.telora/
+.telora-cache/
 /.labs/
 /experiments/
 __pycache__/

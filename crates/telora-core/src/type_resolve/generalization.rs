@@ -201,7 +201,6 @@ impl Solver<'_> {
                 _ => {}
             }
             let slots = match task {
-                Task::Interpreter { node, .. } => vec![node.ty()],
                 Task::Numeric { node, operand }
                 | Task::Not { node, operand }
                 | Task::Ordered { node, operand } => vec![node.ty(), *operand],

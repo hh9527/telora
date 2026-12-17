@@ -1,3 +1,0 @@
-def equal: Fn(Dyn) -> Bool = fn(value) { True };
-def invalid: for(A) Fn(TypeOf(A)) -> Fn(Array(A)) -> Bool = interpreter!(equal);
-pub use self::{invalid};

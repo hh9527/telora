@@ -4,6 +4,7 @@ use telora_core::{
     static_sources, symbol_resolve, type_resolve,
 };
 
+mod auto_impl;
 mod content;
 mod data;
 mod debug;
@@ -13,7 +14,6 @@ mod expression_locals;
 mod format;
 mod host_memory;
 mod inline_aggregates;
-mod interpreters;
 mod json;
 mod linked_encoding;
 mod pipeline;

@@ -81,6 +81,61 @@ impl Inventory {
         self.runtime
     }
 
+    pub fn append_generated_source(
+        &mut self,
+        module_name: &str,
+        snippet: &str,
+    ) -> Result<(), String> {
+        if let Some(entry) = self.entries.get_mut(module_name) {
+            let mut text = match &entry.source {
+                Source::Embedded(s) => (*s).to_owned(),
+                Source::Generated(s) => s.clone(),
+                Source::File(path) => fs::read_to_string(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?,
+            };
+            if self.normalize_eol {
+                text = normalize_lf(text);
+            }
+            text.push_str(snippet);
+            entry.source = Source::Generated(text);
+            return Ok(());
+        }
+        let target_owner = module_name
+            .split_once('/')
+            .map_or(module_name, |(owner, _)| owner);
+        let declaration = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.discover_module(target_owner, module_name).ok().flatten())
+            .ok_or_else(|| format!("missing target module {module_name:?}"))?;
+        let mut text = fs::read_to_string(&declaration.physical_path)
+            .map_err(|e| format!("{}: {e}", declaration.physical_path.display()))?;
+        if self.normalize_eol {
+            text = normalize_lf(text);
+        }
+        text.push_str(snippet);
+        self.entries.insert(
+            module_name.to_owned(),
+            Entry {
+                name: module_name.to_owned(),
+                origin: if target_owner == self.owner {
+                    "crate"
+                } else {
+                    "dependency"
+                },
+                visibility: if private(module_name) {
+                    "private"
+                } else {
+                    "public"
+                },
+                format: declaration.format,
+                source: Source::Generated(text),
+                test: false,
+            },
+        );
+        Ok(())
+    }
+
     /// Editor roots may be private modules. Identity still comes exclusively
     /// from the workspace catalog (or its normal test-module inventory).
     pub fn document_name(&mut self, path: &Path) -> Result<String, String> {
@@ -483,6 +538,14 @@ impl Inventory {
         self.solve_with_entry(root, None)
     }
 
+    pub fn solve_with_expanded(
+        &mut self,
+        root: &str,
+        expanded: &std::collections::BTreeSet<(String, String)>,
+    ) -> Mir {
+        self.solve_inputs_expanded(&[root.to_owned()], None, &BTreeMap::new(), expanded)
+    }
+
     /// Batch roots belong to the current crate; dependencies join through imports.
     pub fn check_roots(&mut self, lib: bool, tests: bool) -> Result<Vec<String>, String> {
         self.check_all_crate_modules = lib;
@@ -511,21 +574,44 @@ impl Inventory {
         self.solve_inputs(roots, None, &BTreeMap::new())
     }
 
+    pub fn solve_roots_with_expanded(
+        &mut self,
+        roots: &[String],
+        expanded: &std::collections::BTreeSet<(String, String)>,
+    ) -> Mir {
+        self.solve_inputs_expanded(roots, None, &BTreeMap::new(), expanded)
+    }
+
     /// Compiler-owned entry sources share the application's graph and passes.
     pub fn solve_transform(&mut self, application: &str) -> Result<Mir, String> {
+        self.solve_transform_with_expanded(application, &std::collections::BTreeSet::new())
+    }
+
+    pub fn solve_transform_with_expanded(
+        &mut self,
+        application: &str,
+        expanded: &std::collections::BTreeSet<(String, String)>,
+    ) -> Result<Mir, String> {
         let name = "std/_entry/adapter";
-        self.entries.insert(
-            name.into(),
-            Entry {
-                name: name.into(),
-                origin: "builtin",
-                visibility: "private",
-                format: ModuleFormat::Telora,
-                source: Source::Generated(telora_core::entry_plan::transform_adapter(application)?),
-                test: false,
-            },
-        );
-        Ok(self.solve_with_entry(name, Some(application)))
+        if !self.entries.contains_key(name) {
+            self.entries.insert(
+                name.into(),
+                Entry {
+                    name: name.into(),
+                    origin: "builtin",
+                    visibility: "private",
+                    format: ModuleFormat::Telora,
+                    source: Source::Generated(telora_core::entry_plan::transform_adapter(application)?),
+                    test: false,
+                },
+            );
+        }
+        Ok(self.solve_inputs_expanded(
+            &[name.to_owned()],
+            Some(application),
+            &BTreeMap::new(),
+            expanded,
+        ))
     }
 
     fn solve_with_entry(&mut self, root: &str, application: Option<&str>) -> Mir {
@@ -538,8 +624,29 @@ impl Inventory {
         application: Option<&str>,
         overlays: &BTreeMap<String, telora_core::DocumentText>,
     ) -> Mir {
-        self.solve_inputs_cancellable(roots, application, overlays, &mut || false)
-            .expect("uncancelled compilation")
+        self.solve_inputs_expanded(
+            roots,
+            application,
+            overlays,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    fn solve_inputs_expanded(
+        &mut self,
+        roots: &[String],
+        application: Option<&str>,
+        overlays: &BTreeMap<String, telora_core::DocumentText>,
+        expanded: &std::collections::BTreeSet<(String, String)>,
+    ) -> Mir {
+        self.solve_inputs_cancellable_with_expanded(
+            roots,
+            application,
+            overlays,
+            expanded,
+            &mut || false,
+        )
+        .expect("uncancelled compilation")
     }
 
     fn solve_inputs_cancellable(
@@ -547,6 +654,23 @@ impl Inventory {
         roots: &[String],
         application: Option<&str>,
         overlays: &BTreeMap<String, telora_core::DocumentText>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Mir> {
+        self.solve_inputs_cancellable_with_expanded(
+            roots,
+            application,
+            overlays,
+            &std::collections::BTreeSet::new(),
+            cancelled,
+        )
+    }
+
+    fn solve_inputs_cancellable_with_expanded(
+        &mut self,
+        roots: &[String],
+        application: Option<&str>,
+        overlays: &BTreeMap<String, telora_core::DocumentText>,
+        expanded: &std::collections::BTreeSet<(String, String)>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Mir> {
         if cancelled() {
@@ -729,7 +853,7 @@ impl Inventory {
         if cancelled() {
             return None;
         }
-        telora_core::type_resolve::resolve_with_options(&mut mir, self.compiler);
+        telora_core::type_resolve::resolve_with_expanded(&mut mir, self.compiler, expanded);
         if cancelled() { None } else { Some(mir) }
     }
 }

@@ -28,6 +28,7 @@ pub struct SealedExecutable<'a> {
     instances: BTreeSet<GenericInstanceId>,
     properties: Vec<usize>,
     checks: Vec<usize>,
+    auto_impls: Vec<AutoImplId>,
     closure: ExecutionClosure,
     function_dependencies: FunctionBodyDependencyGraph,
 }
@@ -50,6 +51,9 @@ impl<'a> SealedExecutable<'a> {
     }
     pub fn checks(&self) -> &[usize] {
         &self.checks
+    }
+    pub fn auto_impls(&self) -> &[AutoImplId] {
+        &self.auto_impls
     }
     pub fn closure(&self) -> &ExecutionClosure {
         &self.closure
@@ -326,6 +330,7 @@ impl<'a> SealedMir<'a> {
                 globals.insert(symbol);
             }
         }
+        let auto_impls = collect_reachable_auto_impls(mir, &closure, &instances);
         let function_dependencies =
             FunctionBodyDependencyGraph::build(mir, &closure, &globals, &properties);
         Ok(SealedExecutable {
@@ -335,10 +340,65 @@ impl<'a> SealedMir<'a> {
             instances,
             properties,
             checks,
+            auto_impls,
             closure,
             function_dependencies,
         })
     }
+}
+
+fn collect_reachable_auto_impls(
+    mir: &Mir,
+    closure: &ExecutionClosure,
+    instances: &BTreeSet<GenericInstanceId>,
+) -> Vec<AutoImplId> {
+    if mir.auto_impls.is_empty() {
+        return Vec::new();
+    }
+    let mut pending = Vec::new();
+    for requirement in &mir.bound_requirements {
+        if let Some(evidence) = requirement.evidence
+            && closure
+                .nodes()
+                .binary_search(&ExecutionRoot {
+                    node: requirement.reference,
+                    instance: None,
+                })
+                .is_ok()
+        {
+            pending.push(evidence);
+        }
+    }
+    for instance_id in instances {
+        for (_, evs) in &mir.generic_instances[instance_id.index()].evidence {
+            pending.extend(evs.iter().copied());
+        }
+    }
+    // Also follow references whose generic instance wasn't collected into `instances`
+    // (e.g. generic function invocations referenced inside closures).
+    for root in closure.nodes() {
+        let instance = root.instance.or_else(|| {
+            mir.generic_references[root.node.index()].and_then(GenericReference::instance)
+        });
+        if let Some(instance_id) = instance {
+            for (_, evs) in &mir.generic_instances[instance_id.index()].evidence {
+                pending.extend(evs.iter().copied());
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut auto_impls = BTreeSet::new();
+    while let Some(index) = pending.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let node = &mir.evidence[index];
+        if let Some(id) = node.auto_impl {
+            auto_impls.insert(id);
+        }
+        pending.extend(node.dependencies.iter().copied());
+    }
+    auto_impls.into_iter().collect()
 }
 
 fn parse_adapter_roots(mir: &Mir, properties: &[usize], roots: &mut Vec<ExecutionRoot>) {
@@ -558,6 +618,15 @@ impl SealedMir<'_> {
             ) {
                 continue;
             }
+            if matches!(mir.hir[root.node.index()].kind, HirKind::Quote) {
+                for splice in mir.quote_runtime_splices(root.node) {
+                    pending.push(ExecutionRoot {
+                        node: splice,
+                        instance: root.instance,
+                    });
+                }
+                continue;
+            }
             for edge in &node.children {
                 if matches!(
                     edge.role,
@@ -568,6 +637,8 @@ impl SealedMir<'_> {
                         | Role::Decorator
                         | Role::Name
                         | Role::Target
+                        | Role::Attribute
+                        | Role::Template
                 ) || matches!(node.kind, HirKind::TypeApply) && edge.role != Role::Callee
                 {
                     continue;

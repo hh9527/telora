@@ -1,2 +1,0 @@
-def equal: Fn(Dyn, Dyn) -> Bool = fn(left, right) { True };
-pub def invalid = interpreter!(equal);

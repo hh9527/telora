@@ -14,7 +14,7 @@ pub(crate) fn execute(
     }
     let mut inventory = Inventory::new(&context, arguments.module.starts_with("std/"))?;
     let module = inventory.select(&arguments.module)?;
-    let mut mir = inventory.solve_transform(&module)?;
+    let mut mir = solve_and_expand_export(&mut inventory, &module, "main", true)?;
     if mir
         .diagnostics
         .iter()
