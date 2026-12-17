@@ -1,4 +1,0 @@
-use std::regex as regex;
-@regex::parse_by(regex::compile("(?P<y>a)"))
-type Invalid = struct { x: Int };
-pub def answer: Int = 42;

@@ -1,3 +1,0 @@
-mod entry;
-data input = import(json) "input.json";
-pub use self::{ entry, input };

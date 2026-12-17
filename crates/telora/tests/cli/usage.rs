@@ -15,7 +15,7 @@ fn config(cwd: &Path, compiler: Value, runtime: Value) {
 fn workspace_runtime_defaults_and_explicit_cli_overrides() {
     let cwd = fixture();
     fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../telora-wasm/tests/fixtures/format.telora"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm/format.telora"),
         cwd.join("src/main.telora"),
     )
     .unwrap();
@@ -160,7 +160,7 @@ fn workspace_compiler_options_apply_without_cli_switches() {
 fn execution_usage_reports_fuel_and_page_aligned_mib_limits() {
     let cwd = fixture();
     fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../telora-wasm/tests/fixtures/format.telora"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm/format.telora"),
         cwd.join("src/main.telora"),
     )
     .unwrap();

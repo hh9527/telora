@@ -7,7 +7,7 @@ fn wasm_formatting_and_interpolation_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/format.telora"
+            "/tests/fixtures/wasm/format.telora"
         ))
         .expect("read test source"),
     )
@@ -37,7 +37,7 @@ fn wasm_equality_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/equality.telora"
+            "/tests/fixtures/wasm/equality.telora"
         ))
         .expect("read test source"),
     )
@@ -62,7 +62,7 @@ fn wasm_equality_produce_expected_values() {
             "nonfinite",
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../crates/telora-wasm/tests/fixtures/nonfinite.telora"
+                "/tests/fixtures/wasm/nonfinite.telora"
             ))
             .expect("read test source"),
         ),
@@ -70,7 +70,7 @@ fn wasm_equality_produce_expected_values() {
             "overflow",
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../crates/telora-wasm/tests/fixtures/float-overflow.telora"
+                "/tests/fixtures/wasm/float-overflow.telora"
             ))
             .expect("read test source"),
         ),
@@ -100,7 +100,7 @@ fn wasm_record_updates_and_dictionary_spreads_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/records.telora"
+            "/tests/fixtures/wasm/records.telora"
         ))
         .expect("read test source"),
     )
@@ -137,7 +137,7 @@ fn wasm_sequence_spreads_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/sequences.telora"
+            "/tests/fixtures/wasm/sequences.telora"
         ))
         .expect("read test source"),
     )
@@ -173,7 +173,7 @@ fn wasm_string_operations_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/string-value.telora"
+            "/tests/fixtures/wasm/string-value.telora"
         ))
         .expect("read test source"),
     )
@@ -204,7 +204,7 @@ fn wasm_dict_operations_produce_expected_values() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/dict-value.telora"
+            "/tests/fixtures/wasm/dict-value.telora"
         ))
         .expect("read test source"),
     )
@@ -240,7 +240,7 @@ fn wasm_check_preserves_warning_error_and_subject_labels() {
         cwd.join("src/main.telora"),
         &std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/telora-wasm/tests/fixtures/check-rejection.telora"
+            "/tests/fixtures/wasm/check-rejection.telora"
         ))
         .expect("read test source"),
     )

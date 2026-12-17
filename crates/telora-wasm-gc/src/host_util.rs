@@ -2,7 +2,7 @@
 use crate::host_abi::*;
 use std::fmt::Write;
 use telora_data::source::{LineIndex, SourceCoordinates};
-use telora_wasm_shared::json_text::quoted;
+use crate::json_text::quoted;
 
 #[derive(Clone, Debug)]
 pub enum FmtNode {

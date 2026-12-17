@@ -1,2 +1,0 @@
-use super::model::{ A as Make, B as Empty, Yes, Absent, Present, disabled, saved, wrap };
-pub use self::{ Make, Empty, Yes, Absent, Present, disabled, saved, wrap };

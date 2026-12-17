@@ -1,5 +1,0 @@
-use std::value::{Value};
-pub def answer: Fn(Value) -> Fn() -> Never = fn(value: Value) {
-    let error = blame!("retained input", value);
-    fn() { raise!(error) }
-};

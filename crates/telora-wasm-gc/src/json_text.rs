@@ -1,6 +1,5 @@
 //! JSON text primitives, independent of Telora types and heap layout.
-use alloc::string::String;
-use core::fmt::{self, Write};
+use std::fmt::{self, Write};
 
 /// Per-call output state. Generated code owns traversal and collection identity.
 pub struct Writer {
@@ -94,7 +93,6 @@ pub fn quoted(output: &mut dyn Write, input: &str) -> fmt::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{vec, vec::Vec};
 
     #[test]
     fn compact_and_pretty_collections() {

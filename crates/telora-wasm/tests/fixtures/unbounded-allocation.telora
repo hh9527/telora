@@ -1,2 +1,0 @@
-def grow: Fn(Array(Int)) -> Int = fn(values) { grow([...values, ...values]) };
-pub def answer: Fn() -> Int = fn() { grow([0]) };

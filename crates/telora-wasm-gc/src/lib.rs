@@ -19,6 +19,7 @@ pub mod host_abi;
 pub mod host_encode;
 pub mod host_json;
 mod host_util;
+pub mod json_text;
 pub mod loc;
 pub mod output;
 pub mod plan;

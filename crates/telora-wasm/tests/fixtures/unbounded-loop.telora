@@ -1,2 +1,0 @@
-def spin: Fn(Int) -> Int = fn(value) { spin(value) };
-pub def answer: Fn() -> Int = fn() { spin(0) };

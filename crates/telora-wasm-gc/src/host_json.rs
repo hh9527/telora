@@ -13,7 +13,7 @@ use telora_data::{
     json::{self, JsonKind},
     source::SourceDatabase,
 };
-use telora_wasm_shared::json_text::Writer;
+use crate::json_text::Writer;
 use wasmtime::{
     ArrayRef, ArrayRefPre, AsContextMut, Caller, HeapType, Rooted, StructRef, StructRefPre, Val,
     ValType,

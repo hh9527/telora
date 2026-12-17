@@ -1,4 +1,0 @@
-use std::regex as regex;
-@regex::parse_by(regex::compile("a"))
-type Invalid = struct(Int);
-pub def answer: Int = 42;
