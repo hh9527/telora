@@ -2100,7 +2100,12 @@ name = "telora-wasm-gc"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "serde",
+ "serde_json",
+ "telora-core",
  "telora-data",
+ "telora-sha256",
+ "telora-wasm-shared",
  "wasm-encoder 0.259.0",
  "wasmtime",
 ]

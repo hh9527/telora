@@ -450,12 +450,13 @@ pub fn build_host_interop_module() -> Vec<u8> {
     types.ty().array(&StorageType::I8, true);
     // 1: Int = (struct (field i64) (field i64)) -- final standalone rec group matches StructType::new!
     types.ty().struct_([f_const(ValType::I64), f_const(ValType::I64)]);
-    // 2: ((ref array), i32, i32) -> i32
+    // 2: ((ref array), i32, i32, i64) -> i32
     types.ty().function(
         [
             ref_abstract(false, AbstractHeapType::Array),
             ValType::I32,
             ValType::I32,
+            ValType::I64,
         ],
         [ValType::I32],
     );
@@ -495,7 +496,7 @@ pub fn build_host_interop_module() -> Vec<u8> {
     );
     imports.import(
         "telora_host",
-        "json_parse_int",
+        "parse_int",
         wasm_encoder::EntityType::Function(TY_JSON_PARSE_INT),
     );
 
@@ -520,6 +521,7 @@ pub fn build_host_interop_module() -> Vec<u8> {
     let mut f = Function::new([(1, ValType::I32), (1, ref_abstract(true, AbstractHeapType::Struct)), (1, ValType::I64)]);
     // 1. Compile regex "^code-[0-9]+$" -> local 0
     push_bytes(&mut f, b"^code-[0-9]+$");
+    f.instruction(&I::I64Const(0));
     f.instruction(&I::Call(0));
     f.instruction(&I::LocalSet(0));
 

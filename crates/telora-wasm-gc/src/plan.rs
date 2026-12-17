@@ -1,0 +1,759 @@
+//! Execution closure planner for WasmGC code generation.
+use crate::{host_abi::HOST_IMPORT_COUNT, types::TypeRegistry};
+use std::collections::{BTreeMap, BTreeSet};
+use telora_core::mir::{
+    EvidenceNode, GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ResolveState, Role,
+    SealedExecutable, SymbolId, TypeConstructor as T, TypeId, TypeState, ValueMaterialization,
+};
+use telora_core::syntax::kinds::{BinaryOperator as B, BindingKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    pub node: HirId,
+    pub instance: Option<GenericInstanceId>,
+    pub callable: bool,
+    pub special: Special,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Special {
+    Normal,
+    Configured,
+    RegexParser(usize),
+    Equal(TypeId),
+    Parse(TypeId),
+    Encode(TypeId, TypeId),
+    Decode(TypeId, TypeId),
+    DecodeVariant(TypeId, TypeId, u32),
+}
+
+impl Key {
+    pub fn effective_ty(self, mir: &Mir, node: HirId) -> Result<TypeId, String> {
+        if let Some(slot) = mir.value_adjustments[node.index()] {
+            return match self.instance {
+                Some(id) => mir.generic_instances[id.index()]
+                    .adjustment(node)
+                    .ok_or_else(|| "WasmGC: missing sealed adjustment".into()),
+                None => match mir.ty_slots[slot.index()] {
+                    TypeState::Known(ty) => Ok(ty),
+                    _ => Err("WasmGC: unsealed adjustment".into()),
+                },
+            };
+        }
+        self.ty(mir, node)
+    }
+
+    pub fn ty(self, mir: &Mir, node: HirId) -> Result<TypeId, String> {
+        if self.special == Special::Configured && node == self.node {
+            let original = Self {
+                special: Special::Normal,
+                ..self
+            }
+            .ty(mir, node)?;
+            return mir.types[original.index()]
+                .arguments
+                .last()
+                .copied()
+                .ok_or_else(|| "WasmGC: missing configured signature".into());
+        }
+        if let Some(instance) = self.instance {
+            return mir.generic_instances[instance.index()]
+                .ty(node)
+                .ok_or_else(|| format!("WasmGC: instance lacks sealed type for {node:?}"));
+        }
+        match mir.ty_slots[node.index()] {
+            TypeState::Known(ty) => Ok(ty),
+            _ => Err(format!("WasmGC: node {node:?} has no sealed type")),
+        }
+    }
+
+    pub fn result_type(self, mir: &Mir) -> Result<TypeId, String> {
+        Ok(match self.special {
+            Special::Equal(_) => unreachable!("Equal returns i32"),
+            Special::Parse(target)
+            | Special::Encode(_, target)
+            | Special::Decode(_, target)
+            | Special::DecodeVariant(_, target, _) => target,
+            Special::RegexParser(index) => self.ty(mir, mir.regex_parsers[index].regex_expr)?,
+            Special::Normal | Special::Configured if self.callable => {
+                let signature = self.ty(mir, self.node)?;
+                *mir.types[signature.index()]
+                    .arguments
+                    .last()
+                    .ok_or("WasmGC: missing sealed function result")?
+            }
+            Special::Normal | Special::Configured => self.effective_ty(mir, self.node)?,
+        })
+    }
+
+    pub fn reference(self, mir: &Mir, node: HirId) -> Option<GenericInstanceId> {
+        match self.instance {
+            Some(instance) => mir.generic_instances[instance.index()].reference(node),
+            None => mir.generic_references[node.index()].and_then(|r| r.instance()),
+        }
+    }
+}
+
+pub fn native_identity(mir: &Mir, node: HirId) -> Option<(u32, &str)> {
+    if !matches!(
+        mir.hir[node.index()].kind,
+        HirKind::Binding {
+            kind: BindingKind::Native,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let symbol = &mir.symbols[mir.hir_symbols[node.index()]?.index()];
+    Some((
+        mir.modules[symbol.module?.index()].native.as_ref()?.id,
+        &symbol.name,
+    ))
+}
+
+pub fn enum_selection(mir: &Mir, node: HirId) -> Option<MemberSelection> {
+    mir.value_materializations[node.index()].map(|fact| match fact {
+        ValueMaterialization::Boolean(v) => MemberSelection::Boolean(v),
+        ValueMaterialization::EnumVariant { index } => MemberSelection::EnumVariant { index },
+        ValueMaterialization::NewtypeConstructor => MemberSelection::NewtypeConstructor,
+    })
+}
+
+pub fn child(mir: &Mir, node: HirId, role: Role) -> Result<HirId, String> {
+    mir.hir[node.index()]
+        .children
+        .iter()
+        .find(|e| e.role == role)
+        .map(|e| e.node)
+        .ok_or_else(|| format!("WasmGC: missing {role:?} child at {node:?}"))
+}
+
+pub fn symbol(mir: &Mir, node: HirId) -> Result<SymbolId, String> {
+    let slot = mir.hir[node.index()]
+        .resolution
+        .ok_or("WasmGC: missing reference slot")?;
+    match mir.resolve_slots[slot.index()] {
+        ResolveState::Bound(symbol) => Ok(symbol),
+        _ => Err("WasmGC: executable reference is not resolved".into()),
+    }
+}
+
+pub struct Plan {
+    pub root: Key,
+    pub functions: BTreeMap<Key, u32>,
+    pub constructor_aliases: BTreeMap<Key, Key>,
+    pub globals: BTreeMap<SymbolId, Key>,
+    pub instances: BTreeMap<GenericInstanceId, Key>,
+    pub local_instances: BTreeSet<GenericInstanceId>,
+    pub demands: BTreeMap<Key, u32>,
+    pub captures: BTreeMap<Key, Vec<SymbolId>>,
+    pub capture_types: BTreeMap<Key, Vec<TypeId>>,
+    pub instance_captures: BTreeMap<Key, Vec<GenericInstanceId>>,
+    pub env_types: BTreeMap<Key, u32>,
+    pub regex_parsers: BTreeMap<usize, Key>,
+    pub checks: BTreeMap<usize, Key>,
+    pub comparisons: BTreeMap<TypeId, Key>,
+    pub parsers: BTreeMap<TypeId, Key>,
+    pub parser_evidence: BTreeMap<TypeId, usize>,
+    pub display_evidence: BTreeMap<TypeId, usize>,
+    pub parse_codecs: BTreeSet<TypeId>,
+    pub display_codecs: BTreeSet<TypeId>,
+    pub string_type: Option<TypeId>,
+    pub declared_funcs: BTreeSet<u32>,
+}
+
+impl Plan {
+    pub fn new(executable: &SealedExecutable<'_>, types: &mut TypeRegistry) -> Result<Self, String> {
+        let mir = executable.sealed_mir().mir();
+        let root = Key {
+            node: executable.root(),
+            instance: None,
+            callable: false,
+            special: Special::Normal,
+        };
+        let mut plan = Self {
+            root,
+            functions: BTreeMap::new(),
+            constructor_aliases: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            local_instances: BTreeSet::new(),
+            demands: BTreeMap::new(),
+            captures: BTreeMap::new(),
+            capture_types: BTreeMap::new(),
+            instance_captures: BTreeMap::new(),
+            env_types: BTreeMap::new(),
+            regex_parsers: BTreeMap::new(),
+            checks: BTreeMap::new(),
+            comparisons: BTreeMap::new(),
+            parsers: BTreeMap::new(),
+            parser_evidence: BTreeMap::new(),
+            display_evidence: BTreeMap::new(),
+            parse_codecs: BTreeSet::new(),
+            display_codecs: BTreeSet::new(),
+            string_type: types.string_type,
+            declared_funcs: BTreeSet::new(),
+        };
+
+        for &sym in executable.globals() {
+            if !mir.symbol_generics[sym.index()].is_empty() {
+                continue;
+            }
+            let node = *mir.symbols[sym.index()]
+                .declarations
+                .last()
+                .ok_or("WasmGC: missing global declaration")?;
+            if executable
+                .closure()
+                .nodes()
+                .binary_search(&telora_core::mir::ExecutionRoot {
+                    node,
+                    instance: None,
+                })
+                .is_err()
+            {
+                continue;
+            }
+            let key = Key {
+                node,
+                instance: None,
+                callable: false,
+                special: Special::Normal,
+            };
+            plan.globals.insert(sym, key);
+            plan.functions.insert(key, 0);
+            plan.demands.insert(key, 0);
+        }
+
+        for &instance in executable.instances() {
+            let sym = mir.generic_instances[instance.index()].symbol;
+            let node = *mir.symbols[sym.index()]
+                .declarations
+                .last()
+                .ok_or("WasmGC: missing instance declaration")?;
+            let key = Key {
+                node,
+                instance: Some(instance),
+                callable: false,
+                special: Special::Normal,
+            };
+            plan.instances.insert(instance, key);
+            if !executable.globals().contains(&sym) {
+                plan.local_instances.insert(instance);
+                continue;
+            }
+            plan.functions.insert(key, 0);
+            plan.demands.insert(key, 0);
+        }
+
+        for r in executable.closure().nodes() {
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            let is_ctor = enum_selection(mir, r.node).is_some_and(|s| {
+                matches!(
+                    s,
+                    MemberSelection::EnumVariant { .. } | MemberSelection::NewtypeConstructor
+                )
+            }) && mir.required_types[r.node.index()]
+                && key.ty(mir, r.node).is_ok_and(|ty| mir.types[ty.index()].constructor == T::Function);
+            if matches!(
+                mir.hir[r.node.index()].kind,
+                HirKind::Closure
+                    | HirKind::Binding {
+                        kind: BindingKind::Native,
+                        ..
+                    }
+            ) || is_ctor
+            {
+                plan.functions.insert(key, 0);
+                if matches!(native_identity(mir, r.node), Some((17, "stringify_pretty"))) {
+                    plan.functions.insert(
+                        Key {
+                            special: Special::Configured,
+                            ..key
+                        },
+                        0,
+                    );
+                }
+            }
+        }
+
+        for &index in executable.regex_parsers() {
+            let parser = &mir.regex_parsers[index];
+            let key = Key {
+                node: parser.regex_expr,
+                instance: parser.instance,
+                callable: false,
+                special: Special::RegexParser(index),
+            };
+            plan.regex_parsers.insert(index, key);
+            plan.functions.insert(key, 0);
+            plan.demands.insert(key, 0);
+        }
+
+        for &index in executable.checks() {
+            let check = &mir.construction_checks[index];
+            let key = Key {
+                node: check.checker,
+                instance: check.instance,
+                callable: false,
+                special: Special::Normal,
+            };
+            if !check.concrete || key.ty(mir, key.node)? != check.signature {
+                return Err("WasmGC: checker signature is not sealed".into());
+            }
+            plan.checks.insert(index, key);
+            plan.functions.insert(key, 0);
+            plan.demands.insert(key, 0);
+        }
+
+        plan.functions.insert(plan.root, 0);
+        plan.demands.insert(plan.root, 0);
+
+        plan.plan_comparisons(executable, types)?;
+        plan.plan_encoders(executable, types)?;
+        plan.plan_decoders(executable, types)?;
+        plan.plan_parsers(executable, types)?;
+
+        // Canonicalize constructor aliases.
+        let mut constructors = BTreeMap::new();
+        for key in plan.functions.keys().copied().collect::<Vec<_>>() {
+            if !key.callable || key.special != Special::Normal {
+                continue;
+            }
+            let Some(fact @ ValueMaterialization::EnumVariant { .. }) =
+                mir.value_materializations[key.node.index()]
+            else {
+                continue;
+            };
+            let identity = (key.ty(mir, key.node)?, fact);
+            let canonical = *constructors.entry(identity).or_insert(key);
+            plan.constructor_aliases.insert(key, canonical);
+            if canonical != key {
+                plan.functions.remove(&key);
+            }
+        }
+
+        for (index, function) in plan.functions.values_mut().enumerate() {
+            *function = HOST_IMPORT_COUNT + index as u32;
+        }
+        for (index, slot) in plan.demands.values_mut().enumerate() {
+            *slot = index as u32;
+        }
+
+        // Compute closure captures and register closure env structs inside `types` rec group.
+        for &key in plan.functions.keys().filter(|k| k.callable) {
+            if matches!(
+                key.special,
+                Special::Equal(_)
+                    | Special::Parse(_)
+                    | Special::Encode(_, _)
+                    | Special::Decode(_, _)
+                    | Special::DecodeVariant(_, _, _)
+            ) {
+                continue;
+            }
+            let mut pending = vec![key.node];
+            let mut declared = BTreeSet::new();
+            let mut referenced = BTreeMap::new();
+            let mut instances = BTreeSet::new();
+            while let Some(node) = pending.pop() {
+                let syntax = &mir.hir[node.index()];
+                if matches!(
+                    syntax.kind,
+                    HirKind::Binding { .. } | HirKind::Parameter | HirKind::PatternName(_)
+                ) && let Some(sym) = mir.hir_symbols[node.index()]
+                {
+                    declared.insert(sym);
+                }
+                if let Some(slot) = syntax.resolution
+                    && let ResolveState::Bound(sym) = mir.resolve_slots[slot.index()]
+                    && !executable.globals().contains(&sym)
+                    && !(matches!(syntax.kind, HirKind::ConstructorPattern | HirKind::PatternName(_))
+                        && matches!(
+                            mir.member_selections[node.index()],
+                            Some(
+                                MemberSelection::Boolean(_)
+                                    | MemberSelection::EnumVariant { .. }
+                                    | MemberSelection::NewtypePattern
+                            )
+                        ))
+                    && !matches!(
+                        enum_selection(mir, node),
+                        Some(
+                            MemberSelection::Boolean(_)
+                                | MemberSelection::EnumVariant { .. }
+                                | MemberSelection::NewtypeConstructor
+                                | MemberSelection::NewtypePattern
+                        )
+                    )
+                    && matches!(
+                        mir.symbols[sym.index()].kind,
+                        telora_core::mir::SymbolKind::Parameter
+                            | telora_core::mir::SymbolKind::Pattern
+                            | telora_core::mir::SymbolKind::Declaration(
+                                BindingKind::Let | BindingKind::Def | BindingKind::Decl
+                            )
+                    )
+                {
+                    if let Some(inst) = key.reference(mir, node)
+                        && plan.local_instances.contains(&inst)
+                    {
+                        instances.insert(inst);
+                    } else if mir.symbol_generics[sym.index()].is_empty() {
+                        referenced.insert(sym, key.effective_ty(mir, node)?);
+                    }
+                }
+                if matches!(syntax.kind, HirKind::Quote) {
+                    pending.extend(mir.quote_runtime_splices(node));
+                } else {
+                    pending.extend(syntax.children.iter().map(|e| e.node));
+                }
+            }
+            let captures: Vec<_> = referenced
+                .into_iter()
+                .filter(|(s, _)| !declared.contains(s))
+                .collect();
+            let inst_caps: Vec<_> = instances
+                .into_iter()
+                .filter(|id| !declared.contains(&mir.generic_instances[id.index()].symbol))
+                .collect();
+            let mut env_fields: Vec<TypeId> = captures.iter().map(|(_, ty)| *ty).collect();
+            for inst in &inst_caps {
+                env_fields.push(mir.generic_instances[inst.index()].signature);
+            }
+            if !env_fields.is_empty() {
+                let env_ty = types.alloc_env_struct(&env_fields);
+                plan.env_types.insert(key, env_ty);
+            }
+            plan.captures
+                .insert(key, captures.iter().map(|(s, _)| *s).collect());
+            plan.capture_types
+                .insert(key, captures.into_iter().map(|(_, t)| t).collect());
+            plan.instance_captures.insert(key, inst_caps);
+        }
+
+        // Collect all functions potentially referenced by ref.func (all callable keys in functions).
+        for (&key, &fidx) in &plan.functions {
+            if key.callable {
+                plan.declared_funcs.insert(fidx);
+            }
+        }
+
+        Ok(plan)
+    }
+
+    fn plan_comparisons(
+        &mut self,
+        executable: &SealedExecutable<'_>,
+        types: &TypeRegistry,
+    ) -> Result<(), String> {
+        let mir = executable.sealed_mir().mir();
+        let mut pending = Vec::new();
+        for r in executable.closure().nodes() {
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            if matches!(
+                mir.hir[r.node.index()].kind,
+                HirKind::Binary(B::Equal | B::NotEqual)
+            ) {
+                let left = key.effective_ty(mir, child(mir, r.node, Role::Left)?)?;
+                let right = key.effective_ty(mir, child(mir, r.node, Role::Right)?)?;
+                if left == right {
+                    pending.push(left);
+                }
+            } else if native_identity(mir, r.node) == Some((1, "equal")) {
+                let sig = &mir.types[key.ty(mir, r.node)?.index()];
+                pending.push(sig.arguments[0]);
+            }
+        }
+        while let Some(ty) = pending.pop() {
+            if self.comparisons.contains_key(&ty) {
+                continue;
+            }
+            let key = Key {
+                callable: true,
+                special: Special::Equal(ty),
+                ..self.root
+            };
+            self.comparisons.insert(ty, key);
+            self.functions.insert(key, 0);
+            if mir.types[ty.index()].constructor == T::Never {
+                continue;
+            }
+            if matches!(mir.types[ty.index()].constructor, T::Array | T::Dict) {
+                pending.extend(mir.types[ty.index()].arguments.iter().copied());
+            } else {
+                let lay = &types.layouts[ty.index()];
+                pending.extend(lay.field_types.iter().copied());
+                pending.extend(lay.variant_payloads.iter().flatten().copied());
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_encoders(
+        &mut self,
+        executable: &SealedExecutable<'_>,
+        types: &TypeRegistry,
+    ) -> Result<(), String> {
+        let mir = executable.sealed_mir().mir();
+        self.display_codecs.extend(bridge_subjects(mir, 20));
+        if let Some(sym) = find_trait_symbol(mir, "Display", 20) {
+            for (idx, ev) in mir.evidence.iter().enumerate() {
+                if is_trait_evidence(mir, sym, ev) {
+                    self.display_evidence.insert(ev.subject, idx);
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        for r in executable.closure().nodes() {
+            if native_identity(mir, r.node) != Some((13, "encode_with")) {
+                continue;
+            }
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            let args = &mir.types[key.ty(mir, r.node)?.index()].arguments;
+            pending.push((args[1], args[2]));
+        }
+        while let Some((src, dst)) = pending.pop() {
+            let key = Key {
+                special: Special::Encode(src, dst),
+                callable: true,
+                ..self.root
+            };
+            if self.functions.contains_key(&key) {
+                continue;
+            }
+            self.functions.insert(key, 0);
+            if src == dst {
+                continue;
+            }
+            if matches!(
+                mir.types[src.index()].constructor,
+                T::Array | T::Dict | T::Tuple | T::Option
+            ) {
+                pending.extend(mir.types[src.index()].arguments.iter().map(|&c| (c, dst)));
+            }
+            let lay = &types.layouts[src.index()];
+            pending.extend(lay.field_types.iter().map(|&t| (t, dst)));
+            pending.extend(lay.variant_payloads.iter().flatten().map(|&t| (t, dst)));
+        }
+        Ok(())
+    }
+
+    fn plan_decoders(
+        &mut self,
+        executable: &SealedExecutable<'_>,
+        types: &TypeRegistry,
+    ) -> Result<(), String> {
+        let mir = executable.sealed_mir().mir();
+        self.parse_codecs.extend(bridge_subjects(mir, 27));
+        let mut pending = Vec::new();
+        for r in executable.closure().nodes() {
+            if native_identity(mir, r.node) != Some((13, "decode_with")) {
+                continue;
+            }
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            let args = &mir.types[key.ty(mir, r.node)?.index()].arguments;
+            pending.push((args[1], mir.types[args[0].index()].arguments[0]));
+        }
+        while let Some((src, dst)) = pending.pop() {
+            let key = Key {
+                special: Special::Decode(src, dst),
+                callable: true,
+                ..self.root
+            };
+            if self.functions.contains_key(&key) {
+                continue;
+            }
+            self.functions.insert(key, 0);
+            if src == dst {
+                continue;
+            }
+            let lay = &types.layouts[dst.index()];
+            for (vi, vp) in lay.variant_payloads.iter().enumerate() {
+                if vp.is_some() {
+                    self.functions.insert(
+                        Key {
+                            special: Special::DecodeVariant(src, dst, vi as u32),
+                            callable: true,
+                            ..self.root
+                        },
+                        0,
+                    );
+                }
+            }
+            if matches!(
+                mir.types[dst.index()].constructor,
+                T::Array | T::Dict | T::Tuple | T::Option
+            ) {
+                pending.extend(mir.types[dst.index()].arguments.iter().map(|&c| (src, c)));
+            }
+            pending.extend(lay.field_types.iter().map(|&t| (src, t)));
+            pending.extend(lay.variant_payloads.iter().flatten().map(|&t| (src, t)));
+        }
+        Ok(())
+    }
+
+    fn plan_parsers(
+        &mut self,
+        executable: &SealedExecutable<'_>,
+        types: &TypeRegistry,
+    ) -> Result<(), String> {
+        let mir = executable.sealed_mir().mir();
+        if let Some(sym) = find_trait_symbol(mir, "FromStr", 27) {
+            for (idx, ev) in mir.evidence.iter().enumerate() {
+                if is_trait_evidence(mir, sym, ev) {
+                    self.parser_evidence.insert(ev.subject, idx);
+                }
+            }
+        }
+        let mut pending: Vec<TypeId> = self
+            .functions
+            .keys()
+            .filter_map(|k| match k.special {
+                Special::Decode(_, target)
+                    if matches!(mir.types[target.index()].constructor, T::Nominal(_) | T::Record(_))
+                        && self.parse_codecs.contains(&target) =>
+                {
+                    Some(target)
+                }
+                _ => None,
+            })
+            .collect();
+        for r in executable.closure().nodes() {
+            if native_identity(mir, r.node) != Some((27, "parse_with")) {
+                continue;
+            }
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            let sig = &mir.types[key.ty(mir, r.node)?.index()];
+            let target = mir.types[sig.arguments[0].index()].arguments[0];
+            pending.push(target);
+        }
+        while let Some(ty) = pending.pop() {
+            if self.parsers.contains_key(&ty) {
+                continue;
+            }
+            let key = Key {
+                special: Special::Parse(ty),
+                callable: true,
+                ..self.root
+            };
+            self.parsers.insert(ty, key);
+            self.functions.insert(key, 0);
+            if mir.types[ty.index()].constructor == T::Option {
+                pending.extend(&mir.types[ty.index()].arguments);
+            } else if self
+                .parser_evidence
+                .get(&ty)
+                .is_some_and(|&ev| regex_fallback(mir, ev))
+            {
+                pending.extend(types.layouts[ty.index()].field_types.iter().copied());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bridge_subjects(mir: &Mir, capability_module: u32) -> Vec<TypeId> {
+    mir.evidence
+        .iter()
+        .filter_map(|evidence| {
+            let implementation = evidence.implementation?;
+            let definition = &mir.symbols[implementation.index()];
+            if !definition.module.is_some_and(|module| {
+                mir.modules[module.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| native.id == 13)
+            }) {
+                return None;
+            }
+            let impl_def = mir
+                .trait_implementations
+                .iter()
+                .find(|candidate| candidate.symbol == implementation)?;
+            impl_def
+                .requirements
+                .iter()
+                .any(|(_, bound)| {
+                    let bound = &mir.types[bound.index()];
+                    if bound.constructor != T::Meta || bound.arguments.len() != 1 {
+                        return false;
+                    }
+                    let raw = &mir.types[bound.arguments[0].index()];
+                    let T::Nominal(symbol) = raw.constructor else {
+                        return false;
+                    };
+                    mir.symbols[symbol.index()].module.is_some_and(|module| {
+                        mir.modules[module.index()]
+                            .native
+                            .as_ref()
+                            .is_some_and(|native| native.id == capability_module)
+                    })
+                })
+                .then_some(evidence.subject)
+        })
+        .collect()
+}
+
+fn find_trait_symbol(mir: &Mir, name: &str, module_id: u32) -> Option<SymbolId> {
+    mir.types.iter().find_map(|ty| {
+        let T::Nominal(sym) = ty.constructor else {
+            return None;
+        };
+        let def = &mir.symbols[sym.index()];
+        (def.name == name
+            && def.module.is_some_and(|m| {
+                mir.modules[m.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.id == module_id)
+            }))
+        .then_some(sym)
+    })
+}
+
+fn is_trait_evidence(mir: &Mir, sym: SymbolId, ev: &EvidenceNode) -> bool {
+    let bound = &mir.types[ev.bound.index()];
+    if bound.constructor != T::Meta || bound.arguments.len() != 1 {
+        return false;
+    }
+    let raw = &mir.types[bound.arguments[0].index()];
+    raw.constructor == T::Nominal(sym) && raw.arguments == [ev.subject]
+}
+
+pub fn regex_fallback(mir: &Mir, evidence: usize) -> bool {
+    let Some(sym) = mir.evidence[evidence].implementation else {
+        return false;
+    };
+    mir.symbols[sym.index()].module.is_some_and(|m| {
+        mir.modules[m.index()]
+            .native
+            .as_ref()
+            .is_some_and(|n| n.id == 19)
+    })
+}

@@ -1,0 +1,752 @@
+//! Closed Telora TypeId -> WasmGC TypeSection mapping and Host Manifest.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use telora_core::mir::{Mir, TypeConstructor as T, TypeId, TypeOperation};
+use wasm_encoder::{
+    AbstractHeapType, ArrayType, CompositeInnerType, CompositeType, FieldType, FuncType, HeapType,
+    RefType, StorageType, StructType, SubType, TypeSection, ValType,
+};
+
+/// Fixed standalone `final` WasmGC types shared directly with Host `StructRefPre` / `ArrayRefPre`.
+pub const TY_BYTES: u32 = 0; // (array (mut i8))
+pub const TY_INT: u32 = 1; // (struct i64 i64)
+pub const TY_FLOAT: u32 = 2; // (struct i64 f64)
+pub const TY_BOOL: u32 = 3; // (struct i64 i32)
+pub const TY_UNIT: u32 = 4; // (struct i64)
+pub const TY_STR: u32 = 5; // (struct i64 (ref $Bytes) i32 i32)
+pub const TY_BYTES_VAL: u32 = 6; // (struct i64 (ref $Bytes) i32 i32)
+pub const TY_META: u32 = 7; // (struct i64 i32)
+pub const TY_HANDLE: u32 = 8; // (struct i64 i32)
+pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
+pub const REC_BASE: u32 = 10;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub root_type: u32,
+    pub value_type: Option<u32>,
+    pub types: Vec<TypeInfo>,
+    pub sources: Vec<SourceInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub id: u32,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeKind {
+    Int,
+    Float,
+    Bool,
+    Unit,
+    String,
+    Bytes,
+    Meta,
+    Handle,
+    Function,
+    Never,
+    Record,
+    Tuple,
+    Newtype,
+    Enum,
+    Array,
+    Dict,
+    CompileTime,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FieldInfo {
+    pub name: String,
+    pub ty: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VariantInfo {
+    pub name: String,
+    pub payload: Option<u32>,
+    pub wasm_type: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TypeInfo {
+    pub kind: TypeKind,
+    pub wasm_type: Option<u32>,
+    pub backing_type: Option<u32>,
+    pub backing_val_type: Option<u32>,
+    pub fields: Vec<FieldInfo>,
+    pub variants: Vec<VariantInfo>,
+    pub elem: Option<u32>,
+    pub key: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeLayoutGc {
+    pub wasm_type: Option<u32>,
+    pub sig_type: Option<u32>,
+    pub backing_arr: Option<u32>,
+    pub backing_val_arr: Option<u32>,
+    pub variant_types: Vec<u32>,
+    pub variant_payloads: Vec<Option<TypeId>>,
+    pub variant_names: Vec<String>,
+    pub field_types: Vec<TypeId>,
+    pub field_names: Vec<String>,
+}
+
+pub struct TypeRegistry {
+    pub infos: Vec<TypeInfo>,
+    pub layouts: Vec<TypeLayoutGc>,
+    pub rec_types: Vec<SubType>,
+    pub fn_types: Vec<(Vec<ValType>, Vec<ValType>)>,
+    pub value_type: Option<u32>,
+    pub string_type: Option<TypeId>,
+}
+
+pub fn ref_concrete(nullable: bool, index: u32) -> ValType {
+    ValType::Ref(RefType {
+        nullable,
+        heap_type: HeapType::Concrete(index),
+    })
+}
+
+pub fn ref_abstract(nullable: bool, ty: AbstractHeapType) -> ValType {
+    ValType::Ref(RefType {
+        nullable,
+        heap_type: HeapType::Abstract { shared: false, ty },
+    })
+}
+
+fn f_const(val: ValType) -> FieldType {
+    FieldType {
+        element_type: StorageType::Val(val),
+        mutable: false,
+    }
+}
+
+fn f_mut(val: ValType) -> FieldType {
+    FieldType {
+        element_type: StorageType::Val(val),
+        mutable: true,
+    }
+}
+
+fn final_struct(fields: Vec<FieldType>) -> SubType {
+    SubType {
+        is_final: true,
+        supertype_idx: None,
+        composite_type: CompositeType {
+            inner: CompositeInnerType::Struct(StructType {
+                fields: fields.into_boxed_slice(),
+            }),
+            shared: false,
+            descriptor: None,
+            describes: None,
+        },
+    }
+}
+
+fn final_array(elem: FieldType) -> SubType {
+    SubType {
+        is_final: true,
+        supertype_idx: None,
+        composite_type: CompositeType {
+            inner: CompositeInnerType::Array(ArrayType(elem)),
+            shared: false,
+            descriptor: None,
+            describes: None,
+        },
+    }
+}
+
+pub fn builtin_variant(c: &T, index: u32) -> Option<(&'static str, Option<usize>)> {
+    Some(match (c, index) {
+        (T::Option, 0) => ("None", None),
+        (T::Option, 1) => ("Some", Some(0)),
+        (T::Result, 0) => ("Err", Some(1)),
+        (T::Result, 1) => ("Ok", Some(0)),
+        (T::FoldControl, 0) => ("Break", Some(1)),
+        (T::FoldControl, 1) => ("Continue", Some(0)),
+        _ => return None,
+    })
+}
+
+fn find_value_type(mir: &Mir) -> Option<u32> {
+    mir.types.iter().enumerate().find_map(|(i, ty)| {
+        let T::Nominal(sym) = ty.constructor else {
+            return None;
+        };
+        let s = &mir.symbols[sym.index()];
+        let is_std_value = s.name == "Value"
+            && s.module.is_some_and(|m| mir.modules[m.index()].name.as_str() == "std/value");
+        if is_std_value {
+            Some(i as u32)
+        } else {
+            None
+        }
+    })
+}
+
+fn find_string_type_id(mir: &Mir) -> Option<TypeId> {
+    for slot in &mir.ty_slots {
+        if let telora_core::mir::TypeState::Known(ty) = slot
+            && mir.types[ty.index()].constructor == T::String
+        {
+            return Some(*ty);
+        }
+    }
+    for ty in &mir.types {
+        for &arg in &ty.arguments {
+            if mir.types[arg.index()].constructor == T::String {
+                return Some(arg);
+            }
+        }
+    }
+    for inst in &mir.generic_instances {
+        if mir.types[inst.signature.index()].constructor == T::String {
+            return Some(inst.signature);
+        }
+        for &(_, ty) in &inst.types {
+            if mir.types[ty.index()].constructor == T::String {
+                return Some(ty);
+            }
+        }
+    }
+    None
+}
+
+impl TypeRegistry {
+    pub fn build(mir: &Mir) -> Result<Self, String> {
+        let n = mir.types.len();
+        let mut reg = Self {
+            infos: Vec::with_capacity(n),
+            layouts: vec![
+                TypeLayoutGc {
+                    wasm_type: None,
+                    sig_type: None,
+                    backing_arr: None,
+                    backing_val_arr: None,
+                    variant_types: Vec::new(),
+                    variant_payloads: Vec::new(),
+                    variant_names: Vec::new(),
+                    field_types: Vec::new(),
+                    field_names: Vec::new(),
+                };
+                n
+            ],
+            rec_types: Vec::new(),
+            fn_types: Vec::new(),
+            value_type: find_value_type(mir),
+            string_type: find_string_type_id(mir),
+        };
+
+        let def_by_sym: BTreeMap<_, _> = mir
+            .type_definitions
+            .iter()
+            .enumerate()
+            .map(|(idx, d)| (d.symbol, idx))
+            .collect();
+
+        // Pass 1: assign fixed types, fields, variants, and rec-group Wasm type indices.
+        for (i, ty) in mir.types.iter().enumerate() {
+            let mut info = TypeInfo {
+                kind: TypeKind::CompileTime,
+                wasm_type: None,
+                backing_type: None,
+                backing_val_type: None,
+                fields: Vec::new(),
+                variants: Vec::new(),
+                elem: None,
+                key: None,
+            };
+            let lay = &mut reg.layouts[i];
+            match &ty.constructor {
+                T::Int => {
+                    info.kind = TypeKind::Int;
+                    info.wasm_type = Some(TY_INT);
+                    lay.wasm_type = Some(TY_INT);
+                }
+                T::Float => {
+                    info.kind = TypeKind::Float;
+                    info.wasm_type = Some(TY_FLOAT);
+                    lay.wasm_type = Some(TY_FLOAT);
+                }
+                T::Bool => {
+                    info.kind = TypeKind::Bool;
+                    info.wasm_type = Some(TY_BOOL);
+                    lay.wasm_type = Some(TY_BOOL);
+                }
+                T::String => {
+                    info.kind = TypeKind::String;
+                    info.wasm_type = Some(TY_STR);
+                    lay.wasm_type = Some(TY_STR);
+                }
+                T::Bytes => {
+                    info.kind = TypeKind::Bytes;
+                    info.wasm_type = Some(TY_BYTES_VAL);
+                    lay.wasm_type = Some(TY_BYTES_VAL);
+                }
+                T::Type | T::TypeOf => {
+                    info.kind = TypeKind::Meta;
+                    info.wasm_type = Some(TY_META);
+                    lay.wasm_type = Some(TY_META);
+                }
+                T::Native(_) => {
+                    info.kind = TypeKind::Handle;
+                    info.wasm_type = Some(TY_HANDLE);
+                    lay.wasm_type = Some(TY_HANDLE);
+                }
+                T::Never => {
+                    info.kind = TypeKind::Never;
+                }
+                T::Tuple if ty.arguments.is_empty() => {
+                    info.kind = TypeKind::Unit;
+                    info.wasm_type = Some(TY_UNIT);
+                    lay.wasm_type = Some(TY_UNIT);
+                }
+                T::Tuple => {
+                    info.kind = TypeKind::Tuple;
+                    let idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![])); // placeholder
+                    lay.wasm_type = Some(idx);
+                    info.wasm_type = Some(idx);
+                    for (k, &arg) in ty.arguments.iter().enumerate() {
+                        lay.field_names.push(k.to_string());
+                        lay.field_types.push(arg);
+                        info.fields.push(FieldInfo {
+                            name: k.to_string(),
+                            ty: arg.index() as u32,
+                        });
+                    }
+                }
+                T::Newtype => {
+                    info.kind = TypeKind::Newtype;
+                    let idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.wasm_type = Some(idx);
+                    info.wasm_type = Some(idx);
+                    let arg = ty.arguments[0];
+                    lay.field_names.push("0".into());
+                    lay.field_types.push(arg);
+                    info.fields.push(FieldInfo {
+                        name: "0".into(),
+                        ty: arg.index() as u32,
+                    });
+                }
+                T::Record(names) => {
+                    info.kind = TypeKind::Record;
+                    let idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.wasm_type = Some(idx);
+                    info.wasm_type = Some(idx);
+                    for (name, &arg) in names.iter().zip(&ty.arguments) {
+                        lay.field_names.push(name.clone());
+                        lay.field_types.push(arg);
+                        info.fields.push(FieldInfo {
+                            name: name.clone(),
+                            ty: arg.index() as u32,
+                        });
+                    }
+                }
+                T::Enum(variants) => {
+                    info.kind = TypeKind::Enum;
+                    let base_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.wasm_type = Some(base_idx);
+                    info.wasm_type = Some(base_idx);
+                    let mut args = ty.arguments.iter().copied();
+                    for (name, has_payload) in variants {
+                        let p = if *has_payload {
+                            Some(args.next().ok_or("WasmGC: enum variant missing payload")?)
+                        } else {
+                            None
+                        };
+                        let v_idx = REC_BASE + reg.rec_types.len() as u32;
+                        reg.rec_types.push(final_struct(vec![]));
+                        lay.variant_names.push(name.clone());
+                        lay.variant_payloads.push(p);
+                        lay.variant_types.push(v_idx);
+                        info.variants.push(VariantInfo {
+                            name: name.clone(),
+                            payload: p.map(|t| t.index() as u32),
+                            wasm_type: v_idx,
+                        });
+                    }
+                }
+                T::Option | T::Result | T::FoldControl => {
+                    info.kind = TypeKind::Enum;
+                    let base_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.wasm_type = Some(base_idx);
+                    info.wasm_type = Some(base_idx);
+                    let mut v = 0;
+                    while let Some((name, arg_i)) = builtin_variant(&ty.constructor, v) {
+                        let p = arg_i.map(|a| ty.arguments[a]);
+                        let v_idx = REC_BASE + reg.rec_types.len() as u32;
+                        reg.rec_types.push(final_struct(vec![]));
+                        lay.variant_names.push(name.into());
+                        lay.variant_payloads.push(p);
+                        lay.variant_types.push(v_idx);
+                        info.variants.push(VariantInfo {
+                            name: name.into(),
+                            payload: p.map(|t| t.index() as u32),
+                            wasm_type: v_idx,
+                        });
+                        v += 1;
+                    }
+                }
+                T::Nominal(sym) => {
+                    if let (Some(&def_idx), Some(nlay)) =
+                        (def_by_sym.get(sym), &mir.type_layouts[i])
+                    {
+                        let def = &mir.type_definitions[def_idx];
+                        match def.operation {
+                            TypeOperation::Struct | TypeOperation::Newtype => {
+                                info.kind = if def.operation == TypeOperation::Newtype {
+                                    TypeKind::Newtype
+                                } else {
+                                    TypeKind::Record
+                                };
+                                let idx = REC_BASE + reg.rec_types.len() as u32;
+                                reg.rec_types.push(final_struct(vec![]));
+                                lay.wasm_type = Some(idx);
+                                info.wasm_type = Some(idx);
+                                for (m, &mt) in def.members.iter().zip(&nlay.members) {
+                                    let fty = mt.ok_or("WasmGC: missing nominal field type")?;
+                                    lay.field_names.push(m.name.clone());
+                                    lay.field_types.push(fty);
+                                    info.fields.push(FieldInfo {
+                                        name: m.name.clone(),
+                                        ty: fty.index() as u32,
+                                    });
+                                }
+                            }
+                            TypeOperation::Enum => {
+                                info.kind = TypeKind::Enum;
+                                let base_idx = REC_BASE + reg.rec_types.len() as u32;
+                                reg.rec_types.push(final_struct(vec![]));
+                                lay.wasm_type = Some(base_idx);
+                                info.wasm_type = Some(base_idx);
+                                for (m, &mt) in def.members.iter().zip(&nlay.members) {
+                                    let v_idx = REC_BASE + reg.rec_types.len() as u32;
+                                    reg.rec_types.push(final_struct(vec![]));
+                                    lay.variant_names.push(m.name.clone());
+                                    lay.variant_payloads.push(mt);
+                                    lay.variant_types.push(v_idx);
+                                    info.variants.push(VariantInfo {
+                                        name: m.name.clone(),
+                                        payload: mt.map(|t| t.index() as u32),
+                                        wasm_type: v_idx,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                T::Array => {
+                    info.kind = TypeKind::Array;
+                    let elem = ty.arguments[0];
+                    let arr_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    let view_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.backing_arr = Some(arr_idx);
+                    lay.wasm_type = Some(view_idx);
+                    info.backing_type = Some(arr_idx);
+                    info.wasm_type = Some(view_idx);
+                    info.elem = Some(elem.index() as u32);
+                }
+                T::Dict => {
+                    info.kind = TypeKind::Dict;
+                    let val_ty = ty.arguments[0];
+                    let key_ty = ty.arguments[1];
+                    let k_arr_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    let v_arr_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    let dict_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.backing_arr = Some(k_arr_idx);
+                    lay.backing_val_arr = Some(v_arr_idx);
+                    lay.wasm_type = Some(dict_idx);
+                    info.backing_type = Some(k_arr_idx);
+                    info.backing_val_type = Some(v_arr_idx);
+                    info.wasm_type = Some(dict_idx);
+                    info.elem = Some(val_ty.index() as u32);
+                    info.key = Some(key_ty.index() as u32);
+                }
+                T::Function => {
+                    info.kind = TypeKind::Function;
+                    let sig_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    let clo_idx = REC_BASE + reg.rec_types.len() as u32;
+                    reg.rec_types.push(final_struct(vec![]));
+                    lay.sig_type = Some(sig_idx);
+                    lay.wasm_type = Some(clo_idx);
+                    info.wasm_type = Some(clo_idx);
+                }
+                T::Unchecked | T::Meta | T::Namespace(_) | T::Parameter(_) | T::Bound(_)
+                | T::Quantified(_) | T::TypeFunction(_) | T::TypeList | T::ArrayLiteral
+                | T::TupleLiteral => {}
+            }
+            reg.infos.push(info);
+        }
+
+        // Resolve Unchecked(Owner) aliases now that all owner types are assigned.
+        for (i, ty) in mir.types.iter().enumerate() {
+            if ty.constructor == T::Unchecked
+                && let Some(&owner) = ty.arguments.first()
+            {
+                reg.infos[i] = reg.infos[owner.index()].clone();
+                reg.layouts[i] = reg.layouts[owner.index()].clone();
+            }
+        }
+
+        // Pass 2: materialize concrete SubType definitions inside rec_types.
+        for i in 0..n {
+            let ty = &mir.types[i];
+            if ty.constructor == T::Unchecked {
+                continue;
+            }
+            let lay = reg.layouts[i].clone();
+            match &ty.constructor {
+                T::Tuple | T::Newtype | T::Record(_) | T::Nominal(_)
+                    if !lay.field_types.is_empty()
+                        || (matches!(reg.infos[i].kind, TypeKind::Record | TypeKind::Tuple)
+                            && lay.variant_types.is_empty()
+                            && lay.wasm_type.is_some()) =>
+                {
+                    if let Some(w_idx) = lay.wasm_type
+                        && w_idx >= REC_BASE
+                    {
+                        let mut fields = vec![f_const(ValType::I64)];
+                        for &ft in &lay.field_types {
+                            fields.push(f_const(reg.valtype(ft, false)));
+                        }
+                        reg.rec_types[(w_idx - REC_BASE) as usize] = final_struct(fields);
+                    }
+                }
+                T::Enum(_) | T::Option | T::Result | T::FoldControl | T::Nominal(_)
+                    if !lay.variant_types.is_empty() =>
+                {
+                    let base_idx = lay.wasm_type.unwrap();
+                    reg.rec_types[(base_idx - REC_BASE) as usize] = SubType {
+                        is_final: false,
+                        supertype_idx: None,
+                        composite_type: CompositeType {
+                            inner: CompositeInnerType::Struct(StructType {
+                                fields: vec![f_const(ValType::I64), f_const(ValType::I32)]
+                                    .into_boxed_slice(),
+                            }),
+                            shared: false,
+                            descriptor: None,
+                            describes: None,
+                        },
+                    };
+                    for (&v_idx, &p_opt) in
+                        lay.variant_types.iter().zip(&lay.variant_payloads)
+                    {
+                        let mut fields = vec![f_const(ValType::I64), f_const(ValType::I32)];
+                        if let Some(pt) = p_opt {
+                            fields.push(f_const(reg.valtype(pt, false)));
+                        }
+                        reg.rec_types[(v_idx - REC_BASE) as usize] = SubType {
+                            is_final: true,
+                            supertype_idx: Some(base_idx),
+                            composite_type: CompositeType {
+                                inner: CompositeInnerType::Struct(StructType {
+                                    fields: fields.into_boxed_slice(),
+                                }),
+                                shared: false,
+                                descriptor: None,
+                                describes: None,
+                            },
+                        };
+                    }
+                }
+                T::Array => {
+                    let elem = ty.arguments[0];
+                    let arr_idx = lay.backing_arr.unwrap();
+                    let view_idx = lay.wasm_type.unwrap();
+                    reg.rec_types[(arr_idx - REC_BASE) as usize] =
+                        final_array(f_mut(reg.valtype(elem, true)));
+                    reg.rec_types[(view_idx - REC_BASE) as usize] = final_struct(vec![
+                        f_const(ValType::I64),
+                        f_const(ref_concrete(false, arr_idx)),
+                        f_const(ValType::I32),
+                        f_const(ValType::I32),
+                        f_mut(ValType::I32),
+                    ]);
+                }
+                T::Dict => {
+                    let val_ty = ty.arguments[0];
+                    let key_ty = ty.arguments[1];
+                    let k_arr_idx = lay.backing_arr.unwrap();
+                    let v_arr_idx = lay.backing_val_arr.unwrap();
+                    let dict_idx = lay.wasm_type.unwrap();
+                    reg.rec_types[(k_arr_idx - REC_BASE) as usize] =
+                        final_array(f_mut(reg.valtype(key_ty, true)));
+                    reg.rec_types[(v_arr_idx - REC_BASE) as usize] =
+                        final_array(f_mut(reg.valtype(val_ty, true)));
+                    reg.rec_types[(dict_idx - REC_BASE) as usize] = final_struct(vec![
+                        f_const(ValType::I64),
+                        f_const(ref_concrete(false, k_arr_idx)),
+                        f_const(ref_concrete(false, v_arr_idx)),
+                        f_const(ValType::I32),
+                    ]);
+                }
+                T::Function => {
+                    let sig_idx = lay.sig_type.unwrap();
+                    let clo_idx = lay.wasm_type.unwrap();
+                    let (&ret, args) = ty.arguments.split_last().ok_or("WasmGC: fn missing ret")?;
+                    let mut params = Vec::with_capacity(args.len() + 2);
+                    params.push(ref_abstract(true, AbstractHeapType::Any));
+                    for &arg in args {
+                        params.push(reg.valtype(arg, false));
+                    }
+                    params.push(ValType::I64); // call_loc
+                    let res = reg.valtype(ret, true);
+                    reg.rec_types[(sig_idx - REC_BASE) as usize] = SubType {
+                        is_final: true,
+                        supertype_idx: None,
+                        composite_type: CompositeType {
+                            inner: CompositeInnerType::Func(FuncType::new(params, [res])),
+                            shared: false,
+                            descriptor: None,
+                            describes: None,
+                        },
+                    };
+                    reg.rec_types[(clo_idx - REC_BASE) as usize] = final_struct(vec![
+                        f_const(ValType::I64),
+                        f_mut(ref_concrete(true, sig_idx)),
+                        f_mut(ref_abstract(true, AbstractHeapType::Any)),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+
+        Ok(reg)
+    }
+
+    pub fn alloc_env_struct(&mut self, fields: &[TypeId]) -> u32 {
+        assert!(
+            self.fn_types.is_empty(),
+            "alloc_env_struct must run before alloc_fn_type"
+        );
+        let idx = REC_BASE + self.rec_types.len() as u32;
+        let defs = fields
+            .iter()
+            .map(|&t| f_const(self.valtype(t, false)))
+            .collect();
+        self.rec_types.push(final_struct(defs));
+        idx
+    }
+
+    pub fn alloc_fn_type(&mut self, params: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        if let Some(pos) = self
+            .fn_types
+            .iter()
+            .position(|(p, r)| p == &params && r == &results)
+        {
+            return REC_BASE + self.rec_types.len() as u32 + pos as u32;
+        }
+        let idx = REC_BASE + self.rec_types.len() as u32 + self.fn_types.len() as u32;
+        self.fn_types.push((params, results));
+        idx
+    }
+
+    pub fn valtype(&self, ty: TypeId, nullable: bool) -> ValType {
+        match self.layouts[ty.index()].wasm_type {
+            Some(idx) => ref_concrete(nullable, idx),
+            None => ref_abstract(true, AbstractHeapType::Any),
+        }
+    }
+
+    pub fn wasm_type(&self, ty: TypeId) -> Option<u32> {
+        self.layouts[ty.index()].wasm_type
+    }
+
+    pub fn encode_type_section(&self) -> TypeSection {
+        let mut types = TypeSection::new();
+        // 0: $Bytes = (array (mut i8))
+        types.ty().array(&StorageType::I8, true);
+        // 1: $Int = (struct i64 i64)
+        types
+            .ty()
+            .struct_([f_const(ValType::I64), f_const(ValType::I64)]);
+        // 2: $Float = (struct i64 f64)
+        types
+            .ty()
+            .struct_([f_const(ValType::I64), f_const(ValType::F64)]);
+        // 3: $Bool = (struct i64 i32)
+        types
+            .ty()
+            .struct_([f_const(ValType::I64), f_const(ValType::I32)]);
+        // 4: $Unit = (struct i64)
+        types.ty().struct_([f_const(ValType::I64)]);
+        // 5: $Str = (struct i64 (ref $Bytes) i32 i32)
+        types.ty().struct_([
+            f_const(ValType::I64),
+            f_const(ref_concrete(false, TY_BYTES)),
+            f_const(ValType::I32),
+            f_const(ValType::I32),
+        ]);
+        // 6: $BytesVal = (struct i64 (ref $Bytes) i32 i32)
+        types.ty().struct_([
+            f_const(ValType::I64),
+            f_const(ref_concrete(false, TY_BYTES)),
+            f_const(ValType::I32),
+            f_const(ValType::I32),
+        ]);
+        // 7: $Meta = (struct i64 i32)
+        types
+            .ty()
+            .struct_([f_const(ValType::I64), f_const(ValType::I32)]);
+        // 8: $Handle = (struct i64 i32)
+        types
+            .ty()
+            .struct_([f_const(ValType::I64), f_const(ValType::I32)]);
+        // 9: $AnyArr = (array (mut (ref null any)))
+        types
+            .ty()
+            .array(&StorageType::Val(ref_abstract(true, AbstractHeapType::Any)), true);
+
+        if !self.rec_types.is_empty() {
+            types.ty().rec(self.rec_types.iter().cloned());
+        }
+        for (params, results) in &self.fn_types {
+            types
+                .ty()
+                .function(params.iter().copied(), results.iter().copied());
+        }
+        types
+    }
+
+    pub fn build_manifest(&self, mir: &Mir, root_type: TypeId) -> Manifest {
+        let sources = mir
+            .sources
+            .files()
+            .map(|f| {
+                let len = f.text().byte_len() as u32;
+                let text = f
+                    .text()
+                    .slice(telora_core::source::TextRange::new(0, len).unwrap())
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                SourceInfo {
+                    id: f.id().get(),
+                    name: f.name.to_string(),
+                    text,
+                }
+            })
+            .collect();
+        Manifest {
+            root_type: root_type.index() as u32,
+            value_type: self.value_type,
+            types: self.infos.clone(),
+            sources,
+        }
+    }
+}

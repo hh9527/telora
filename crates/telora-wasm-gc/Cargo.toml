@@ -6,5 +6,10 @@ edition.workspace = true
 [dependencies]
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "gc", "gc-copying", "runtime", "std"] }
 wasm-encoder = "0.259"
+telora-core = { path = "../telora-core" }
 telora-data = { path = "../telora-data" }
+telora-sha256 = { path = "../telora-sha256" }
+telora-wasm-shared = { path = "../telora-wasm-shared" }
 regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

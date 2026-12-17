@@ -1,0 +1,381 @@
+//! Core Telora language runtime tests executed on WasmGC.
+use super::{compile_export_cfg, eval_main, eval_val};
+use crate::{GcRuntimeConfig, GcSession, GcValue};
+
+#[test]
+fn scalars_arithmetic_errors_and_short_circuit() {
+    assert_eq!(
+        eval_val("pub def answer: Int = (10 + 32) * 2 - 42 / 2 + 7 % 4;"),
+        GcValue::Int(66)
+    );
+    assert_eq!(
+        eval_val("pub def answer: Float = 1.5 + 2.5 * 3.0 - 1.0 / 2.0;"),
+        GcValue::Float(8.5)
+    );
+    // Short-circuit && prevents division by zero on RHS
+    assert_eq!(
+        eval_val("pub def answer: Bool = False && (1 / 0 == 0);"),
+        GcValue::Bool(false)
+    );
+    assert_eq!(
+        eval_val("pub def answer: Bool = True || (1 / 0 == 0);"),
+        GcValue::Bool(true)
+    );
+    // Overflow & division by zero report clean language failures
+    let ov = eval_main("pub def answer: Int = 9223372036854775807 + 1;");
+    assert!(ov.value.is_none());
+    assert!(!ov.diagnostics.is_empty());
+
+    let dz = eval_main("pub def answer: Int = 10 / 0;");
+    assert!(dz.value.is_none());
+    assert!(!dz.diagnostics.is_empty());
+
+    let nf = eval_main("pub def answer: Float = 1.0 / 0.0;");
+    assert!(nf.value.is_none());
+    assert!(nf.diagnostics.iter().any(|d| d.message.contains("NonFiniteFloat")));
+}
+
+#[test]
+fn strings_and_interpolation_work() {
+    assert_eq!(
+        eval_val(
+            r#"
+use std::string as string;
+def parts: Array(String) = string::split("hello,telora,gc", ",");
+def joined: String = string::join(parts, "-");
+def chars_n: Int = string::length("中文🙂");
+pub def answer: String = `\{joined}#\{chars_n}`;
+"#
+        ),
+        GcValue::String("hello-telora-gc#3".into())
+    );
+    assert_eq!(
+        eval_val(
+            r#"
+use std::string as string;
+pub def answer: Bool =
+    string::starts_with("abcdef", "abc")
+    && string::ends_with("abcdef", "def")
+    && string::contains("abcdef", "cd")
+    && string::replace("foo bar foo", "foo", "baz") == "baz bar baz";
+"#
+        ),
+        GcValue::Bool(true)
+    );
+}
+
+#[test]
+fn arrays_spread_hofs_and_persistent_push() {
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+def base: Array(Int) = [1, 2];
+def xs: Array(Int) = [0, ...base, 3];
+def doubled: Array(Int) = array::map(xs, fn(x) { x * 2 });
+def evens: Array(Int) = array::filter(doubled, fn(x) { x > 2 });
+pub def answer: Int = array::fold(evens, 0, fn(acc, x) { acc + x });
+"#
+        ),
+        GcValue::Int(10)
+    );
+
+    // Persistent O(1) push must never corrupt older forked array versions!
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+def a: Array(Int) = array::push([], 1);
+def b: Array(Int) = array::push(a, 2);
+def c: Array(Int) = array::push(b, 3);
+def branch: Array(Int) = array::push(a, 9);
+def d: Array(Int) = array::push(c, 4);
+pub def answer: Array(Array(Int)) = [a, b, c, branch, d];
+"#
+        ),
+        GcValue::Array(vec![
+            GcValue::Array(vec![GcValue::Int(1)]),
+            GcValue::Array(vec![GcValue::Int(1), GcValue::Int(2)]),
+            GcValue::Array(vec![GcValue::Int(1), GcValue::Int(2), GcValue::Int(3)]),
+            GcValue::Array(vec![GcValue::Int(1), GcValue::Int(9)]),
+            GcValue::Array(vec![
+                GcValue::Int(1),
+                GcValue::Int(2),
+                GcValue::Int(3),
+                GcValue::Int(4),
+            ]),
+        ])
+    );
+
+    // fold_control, zip, enumerate, flat_map, concat, any, all, find
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+def fc: FoldControl(Int, String) = array::fold_control([1, 2, 3, 4], 0, fn(acc, x) {
+    if acc + x > 4 { FoldControl::Break("stopped") } else { FoldControl::Continue(acc + x) }
+});
+def z: Array((Int, String)) = match array::zip([1, 2], ["a", "b"]) {
+    Some(v) => v,
+    None => [],
+};
+def fm: Array(Int) = array::flat_map(z, fn(p) { [p.0, p.0 * 10] });
+pub def answer: Bool =
+    fc == FoldControl::Break("stopped")
+    && array::concat([[1], [2, 3]]) == [1, 2, 3]
+    && fm == [1, 10, 2, 20]
+    && array::any(fm, fn(x) { x == 20 })
+    && array::all(fm, fn(x) { x > 0 })
+    && array::find(fm, fn(x) { x > 10 }) == Some(20);
+"#
+        ),
+        GcValue::Bool(true)
+    );
+}
+
+#[test]
+fn dicts_and_maps_work() {
+    let dict_res = super::eval_main(
+        r#"
+use std::dict as dict;
+def d1: Dict(Int) = {b: 2, a: 1};
+def d2: Dict(Int) = {...d1, b: 20, c: 30};
+def d3: Dict(Int) = dict::from_pairs([("x", 5), ("y", 6)]);
+pub def answer: Int =
+    d2.a + d2["b"] + d2.c + dict::fold(d3, 0, fn(acc, _k, v) { acc + v });
+"#,
+    );
+    assert_eq!(dict_res.value, Some(GcValue::Int(62)), "dict_res={dict_res:?}");
+
+    assert_eq!(eval_val(
+        r#"use std::map as map; pub def answer: Int = map::length(map::from_pairs([(2, "two"), (1, "one")]));"#
+    ), GcValue::Int(2));
+    assert_eq!(eval_val(
+        r#"use std::map as map; def m1: Map(Int, String) = map::from_pairs([(2, "two"), (1, "one")]); pub def answer: Option(String) = map::get(map::remove(map::insert(m1, 3, "three"), 2), 2);"#
+    ), GcValue::Enum("None".into(), None));
+
+    let (eng, comp) = compile_export_cfg(
+        r#"
+use std::map as map;
+def m1: Map(Int, String) = map::from_pairs([(2, "two"), (1, "one")]);
+def m2: Map(Int, String) = map::insert(m1, 3, "three");
+def m3: Map(Int, String) = map::remove(m2, 2);
+pub def answer: Bool =
+    map::length(m3) == 2
+    && map::get(m3, 1) == Some("one")
+    && map::get(m3, 2) == None
+    && map::get(m3, 3) == Some("three");
+"#,
+        "answer",
+        GcRuntimeConfig::default(),
+    )
+    .expect("compile map");
+    let map_res = GcSession::eval(&eng, &comp).expect("eval map");
+    assert_eq!(map_res.value, Some(GcValue::Bool(true)), "map_res={map_res:?}");
+}
+
+#[test]
+fn records_updates_projections_enums_and_patterns() {
+    assert_eq!(
+        eval_val(
+            r#"
+type ProjA = struct {a: Int};
+type Inner = struct {x: Int, y: Int};
+type Expr = enum { Num(Int), Pair(Inner), Empty };
+
+def describe: Fn(Expr) -> Option(Int) = fn(e) {
+    match e {
+        Expr::Num(n) if n > 10 => Some(n),
+        Expr::Num(n) => Some(n + 1),
+        Expr::Pair({x, y: yy}) => Some(x + yy),
+        Expr::Empty => None,
+    }
+};
+
+def combine: Fn(Expr, Expr) -> Option(Int) = fn(a, b) {
+    let va = describe(a)?;
+    let vb = describe(b)?;
+    Some(va + vb)
+};
+
+pub def answer: Int = {
+    let p: Inner = {x: 3, y: 4};
+    let p2: Inner = p <~ {x: 10};
+    let proj: ProjA = p2.{x as a};
+    let opt = combine(Expr::Num(5), Expr::Pair(p2));
+    let res = if let Some(v) = opt { v } else { 0 };
+    res + proj.a
+};
+"#
+        ),
+        GcValue::Int(30)
+    );
+}
+
+#[test]
+fn recursive_closures_local_generics_and_tail_calls_in_2mb_heap() {
+    let cfg = GcRuntimeConfig {
+        fuel_budget: 200_000_000,
+        gc_heap_initial_bytes: 256 << 10,
+        gc_heap_limit_bytes: 2 << 20,
+        linear_memory_limit_bytes: 2 << 20,
+    };
+    let src = r#"
+def mutual: Fn(Int) -> Int = fn(n) {
+    def even: Fn(Int, Int) -> Int = fn(k, acc) {
+        if k == 0 { acc } else { odd(k - 1, acc + 1) }
+    };
+    def odd: Fn(Int, Int) -> Int = fn(k, acc) {
+        if k == 0 { acc } else { even(k - 1, acc + 1) }
+    };
+    even(n, 0)
+};
+
+def id_wrap: for(T) Fn(T) -> (T, Int) = fn(x) {
+    def inner: for(U) Fn(U) -> U = fn(u) { u };
+    (inner(x), 1)
+};
+
+pub def answer: Int = mutual(50000) + id_wrap(41).0 + id_wrap("hi").1;
+"#;
+    let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval tail/mutual");
+    assert_eq!(outcome.value, Some(GcValue::Int(50042)));
+}
+
+#[test]
+fn construction_checks_diagnostics_and_warnings() {
+    let ok_src = r#"
+@check(fn(value) {
+    if value.x > 0 {
+        let ignored: Option(Int) = warn!(blame!("non-zero check", value.x));
+        Ok(())
+    } else {
+        Err(blame!("must be positive", value.x))
+    }
+})
+type Pos = struct {x: Int};
+pub def answer: Pos = {x: 42};
+"#;
+    let outcome = eval_main(ok_src);
+    assert!(matches!(outcome.value, Some(GcValue::Record(_))));
+    assert_eq!(outcome.diagnostics.len(), 1);
+    assert_eq!(outcome.diagnostics[0].severity, 1);
+    assert_eq!(outcome.diagnostics[0].message, "non-zero check");
+
+    let diag_src = r#"
+use std::_rt as rt;
+@check(fn(v) {
+    if v.x > 0 { Ok(()) } else { Err(blame!("must be positive", v.x)) }
+})
+type Pos = struct {x: Int};
+def build_pos: Fn(Int) -> Pos = fn(x) { {x: x} };
+pub def answer: Int = {
+    let wrap = rt::with_diagnostics(build_pos);
+    let r1 = match wrap(10) { Ok((p, _)) => p.x, Err(_) => 0 };
+    let r2 = match wrap(-5) {
+        Ok(_) => 0,
+        Err(ds) => match ds[0].severity {
+            rt::Severity::Error => 100,
+            rt::Severity::Warning => 1,
+            rt::Severity::Info => 2,
+        },
+    };
+    r1 + r2
+};
+"#;
+    assert_eq!(eval_val(diag_src), GcValue::Int(110));
+}
+
+#[test]
+fn json_codec_rename_untagged_and_regex_parse() {
+    let src = r#"
+use std::codec as codec;
+use std::json as json;
+use std::regex as regex;
+use std::string as string;
+use std::value::{Value};
+
+@json::rename_all(json::RenameCase::CamelCase)
+type Config = struct {
+    server_host: String,
+    port_num: Int,
+    opt_tag: Option(String),
+};
+
+@json::untagged
+type Flex = enum {
+    Num(Int),
+    Text(String),
+    NoneUnit,
+};
+
+@regex::parse_by(regex::compile("^(?P<left>[0-9]+):(?P<right>[a-z]+)$"))
+type Pair = struct {
+    left: Int,
+    right: String,
+};
+
+pub def answer: Bool = {
+    let cfg: Config = {server_host: "localhost", port_num: 8080, opt_tag: None};
+    let s: String = json::stringify(codec::encode(cfg));
+    let dec: Config = match json::decode@[Config](s) {
+        Ok(c) => c,
+        Err(_) => fail!("bad config decode"),
+    };
+    let u1: Flex = match json::decode@[Flex]("42") { Ok(v) => v, Err(_) => fail!("u1") };
+    let u2: Flex = match json::decode@[Flex]("\"ok\"") { Ok(v) => v, Err(_) => fail!("u2") };
+    let u3: Flex = match json::decode@[Flex]("null") { Ok(v) => v, Err(_) => fail!("u3") };
+    let p: Pair = match string::parse@[Pair]("12:abc") {
+        Ok(v) => v,
+        Err(_) => fail!("parse pair"),
+    };
+    dec == cfg
+        && u1 == Flex::Num(42)
+        && u2 == Flex::Text("ok")
+        && u3 == Flex::NoneUnit
+        && p.left == 12
+        && p.right == "abc"
+        && codec::encode(u1) == Value::Int(42)
+};
+"#;
+    assert_eq!(eval_val(src), GcValue::Bool(true));
+}
+
+#[test]
+fn hash_path_uri_and_deterministic_fuel_cap() {
+    let src = r#"
+use std::hash as hash;
+use std::path as path;
+use std::uri as uri;
+
+pub def answer: Bool = {
+    let h1 = hash::sha256("abc");
+    let st = hash::finish(hash::update_string(hash::new(), "abc"));
+    let p = path::normalize("/a/b/../c/./d");
+    let fnm = path::file_name(p);
+    let par = path::parent(p);
+    let u = uri::encode_component("a b/c");
+    h1 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        && p == "/a/c/d"
+        && fnm == Some("d")
+        && par == Some("/a/c")
+        && u == "a%20b%2Fc"
+        && uri::decode_component(u) == Some("a b/c")
+        && hash::finish(hash::update_string(hash::new(), "abc")) == st
+};
+"#;
+    assert_eq!(eval_val(src), GcValue::Bool(true));
+
+    let tight = GcRuntimeConfig {
+        fuel_budget: 2_000,
+        ..GcRuntimeConfig::default()
+    };
+    let (engine, compiled) = compile_export_cfg(
+        "def spin: Fn(Int) -> Int = fn(n) { spin(n + 1) }; pub def answer: Int = spin(0);",
+        "answer",
+        tight,
+    )
+    .expect("compile loop");
+    let outcome = GcSession::eval(&engine, &compiled).expect("eval returns trap");
+    assert!(outcome.trap.is_some());
+}
