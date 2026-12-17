@@ -12,10 +12,6 @@ pub(super) fn diagnostic(message: impl Into<String>, origin: Option<Loc>) -> Dia
     )
 }
 
-pub(super) fn location(sources: &SourceDatabase, words: [u32; 5]) -> Option<Loc> {
-    super::diagnostics::location(sources, words)
-}
-
 pub(super) struct Fixtures<'a, 'b> {
     pub context: &'a mut TestContext<'b>,
     pub limits: DataLimits,

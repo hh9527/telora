@@ -12,16 +12,14 @@ use telora_core::{
 };
 use wasmtime::{Module, Trap};
 
+mod auto_impl;
 mod bench_type_structure;
 mod core_lang;
+mod testing;
+mod transform;
 
 fn empty_manifest() -> Manifest {
-    Manifest {
-        root_type: 0,
-        value_type: None,
-        types: Vec::new(),
-        sources: Vec::new(),
-    }
+    Manifest::default()
 }
 
 pub(crate) fn solve_mir(source: &str) -> Result<Mir, String> {

@@ -1,13 +1,19 @@
-//! One static service entry, driven once or through the shared serving transports.
+//! One static service entry, driven in one-shot stdin->stdout mode on WasmGC.
 use super::*;
 use std::io::Write;
-use telora_wasm::transform_service::TransformSession;
+use telora_wasm_gc::transform::{GcTransformSession, service_failure_bytes};
 
 pub(crate) fn execute(
     context: PathBuf,
     arguments: crate::ApplicationArgs,
     bind: Option<telora_run::transport::Bind>,
 ) -> Result<i32, String> {
+    if bind.is_some() {
+        return Err(
+            "http/stdio serving is deferred in WasmGC runtime; use one-shot transform via stdin"
+                .into(),
+        );
+    }
     let frontend = PhaseTimer::new("frontend");
     if arguments.module.contains(':') {
         return Err("service entry expects MODULE, exporting MainService".into());
@@ -47,17 +53,38 @@ pub(crate) fn execute(
             .join("\n")
     })?;
     drop(frontend);
-    let bytes = {
+
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    let compiled = {
         let _timer = PhaseTimer::new("codegen_link");
-        telora_wasm::compile_service(&executable)?
+        telora_wasm_gc::compile_service(&executable)?
     };
-    let mut session = {
+    timing::artifact_size(compiled.wasm_bytes.len());
+
+    let mut service = {
         let _timer = PhaseTimer::new("engine_load");
-        load_session(&bytes, inventory.runtime_options())?
+        GcTransformSession::load(
+            &compiled.wasm_bytes,
+            config.initialization_fuel,
+            config.request_fuel,
+            config.memory_limit,
+        )?
     };
-    initialize(&mut session, &inventory, &mut mir.sources)?;
+
+    {
+        let _timer = PhaseTimer::new("data_input");
+        let data_owned = prepare_data_inputs(service.manifest(), &inventory, &mut mir.sources)
+            .map_err(|ds| {
+                ds.iter()
+                    .map(|d| mir.sources.render(d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+        let data_refs = data_inputs_as_gc(&data_owned);
+        service.inject_data(&data_refs)?;
+    }
+
     let service_init = PhaseTimer::new("service_initialize");
-    let mut service = TransformSession::new(session)?;
     let names = crate::source_arg::service_source_names(&arguments.sources)?;
     if names != service.sources() {
         return Err(format!(
@@ -66,52 +93,52 @@ pub(crate) fn execute(
         ));
     }
     crate::source_arg::reject_stdin_sources(&arguments.sources)?;
-    let limits = crate::execution_config_for(inventory.runtime_options())?.data_limits;
-    let sources = crate::source_arg::service_source_readers(arguments.sources);
-    let initialization = service.initialize_readers(sources, limits.file_size)?;
-    for diagnostic in initialization.diagnostics.as_array().into_iter().flatten() {
+    let limits = config.data_limits;
+    let mut source_bufs: Vec<(String, Vec<u8>)> = Vec::new();
+    for reader in crate::source_arg::service_source_readers(arguments.sources) {
+        let reader = reader?;
+        if !matches!(reader.format, Format::Json) {
+            return Err(format!(
+                "YAML/TOML service source {:?} is not supported in WasmGC runtime (JSON only)",
+                reader.name
+            ));
+        }
+        let bytes =
+            crate::source_arg::read_limited(reader.reader, limits.file_size, &reader.name)?;
+        source_bufs.push((reader.name, bytes));
+    }
+    let source_refs: Vec<(&str, &[u8])> = source_bufs
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let initialization = service.initialize(&source_refs)?;
+    for diagnostic in &initialization.diagnostics {
         emit_diagnostic(diagnostic)?;
     }
-    for event in service.session().take_debug_events()? {
-        crate::emit_stderr(serde_json::to_value(event).map_err(|e| e.to_string())?)?;
-    }
+    diagnostics::emit_debug_events(&service.take_debug_events())?;
     if !initialization.success {
         return Ok(1);
     }
-    service.seal_initialization()?;
-    timing::initialization_heap(service.session_mut())?;
     drop(service_init);
-    let usage_reporter = service.session_mut().usage_reporter.take();
+
     let stdin = std::io::stdin();
-    if bind.is_none() {
-        let input = crate::source_arg::read_limited(stdin.lock(), limits.file_size, "query input")?;
-        let response = transform(&mut service, &input, false);
-        if let Some(report) = usage_reporter {
-            report(service.usage());
-        }
-        let reply: Reply<'_> = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
-        if reply.schema != "telora.service/v1" {
-            return Err("invalid service response schema".into());
-        }
-        for diagnostic in &reply.diagnostics {
-            emit_diagnostic(diagnostic)?;
-        }
-        if reply.error {
-            return Ok(1);
-        }
-        write_json(reply.ok.get().as_bytes())?;
-        return Ok(0);
+    let input = crate::source_arg::read_limited(stdin.lock(), limits.file_size, "query input")?;
+    let response = transform(&mut service, &input);
+    if config.report_usage {
+        let u = service.usage();
+        emit_usage(u.fuel_limit, u.fuel_consumed, u.memory_limit_bytes);
     }
-    let bind = bind.unwrap();
-    let located = matches!(bind, telora_run::transport::Bind::LocatedStdio);
-    telora_run::transport::serve(bind, limits.file_size, |input| {
-        let response = transform(&mut service, input, located);
-        if let Some(report) = usage_reporter {
-            report(service.usage());
-        }
-        Ok(response)
-    })
-    .map_err(|e| e.to_string())?;
+    let reply: Reply<'_> = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
+    if reply.schema != "telora.service/v1" {
+        return Err("invalid service response schema".into());
+    }
+    for diagnostic in &reply.diagnostics {
+        emit_diagnostic(diagnostic)?;
+    }
+    if reply.error {
+        return Ok(1);
+    }
+    write_json(reply.ok.get().as_bytes())?;
     Ok(0)
 }
 
@@ -131,42 +158,29 @@ fn write_json(bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn transform(service: &mut TransformSession, input: &[u8], located: bool) -> Vec<u8> {
+fn transform(service: &mut GcTransformSession, input: &[u8]) -> Vec<u8> {
     let result = (|| {
         {
             let _timer = PhaseTimer::new("request_reset");
             service.reset()?;
         }
         let _timer = PhaseTimer::new("request_transform");
-        let result = if located {
-            service.transform_located(input)
-        } else {
-            service.transform(input)
-        };
-        for event in service.session().take_debug_events()? {
-            crate::emit_stderr(serde_json::to_value(event).map_err(|e| e.to_string())?)?;
-        }
+        let result = service.transform(input);
+        diagnostics::emit_debug_events(&service.take_debug_events())?;
         result
     })();
     match result {
         Ok(response) => response,
-        Err(error) => failure_bytes(&error),
+        Err(error) => service_failure_bytes(&error),
     }
 }
 
-fn failure_bytes(message: &str) -> Vec<u8> {
-    serde_json::to_vec(
-        &serde_json::json!({"schema":"telora.service/v1","ok":null,"error":true,"diagnostics":[{
-            "severity":"Error", "message":message, "locs":[]
-        }]}),
-    )
-    .expect("serializable service failure")
-}
-
 fn emit_diagnostic(diagnostic: &serde_json::Value) -> Result<(), String> {
-    crate::emit_stderr(
-        serde_json::json!({"schema":"telora.execution/v1", "record":"diagnostic",
-        "severity":diagnostic["severity"], "message":diagnostic["message"],
-        "locs":diagnostic["locs"]}),
-    )
+    crate::emit_stderr(serde_json::json!({
+        "schema": "telora.execution/v1",
+        "record": "diagnostic",
+        "severity": diagnostic["severity"],
+        "message": diagnostic["message"],
+        "locs": diagnostic["locs"]
+    }))
 }

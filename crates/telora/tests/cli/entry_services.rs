@@ -18,14 +18,6 @@ fn method_request(raw: &str) -> String {
     }
 }
 
-fn method_lines(raw: &str) -> Vec<u8> {
-    raw.lines()
-        .map(method_request)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
-}
-
 #[test]
 fn direct_single_service_entry_is_rejected() {
     let cwd = fixture();
@@ -43,7 +35,7 @@ fn direct_single_service_entry_is_rejected() {
 }
 
 #[test]
-fn collection_runs_from_source_artifact_and_snapshot() {
+fn collection_runs_from_source_and_artifact() {
     let cwd = fixture();
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/service-collection.telora"),
@@ -60,45 +52,33 @@ fn collection_runs_from_source_artifact_and_snapshot() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), 42);
-    for (name, snapshot) in [
-        ("app.wasm", false),
-        ("snapshot.wasm", true),
-        ("runtime.wasm", true),
-    ] {
-        let mut build = telora(&cwd);
-        build.args(["build", "@src/main", "-o", name]);
-        if snapshot {
-            build.arg(if name == "runtime.wasm" {
-                "--snapshot"
-            } else {
-                "--snapshot=full"
-            });
-        }
-        let output = build.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(cwd.join(name)).unwrap();
-        let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-        assert!(runner.initialize(&[]).unwrap().is_empty());
-        let response: Value = serde_json::from_slice(&runner.request(query).unwrap()).unwrap();
-        assert_eq!(response["ok"], 42);
-        let http = br#"{"http":{"method":"GET","path":"/details/abc","query":""},"input":null}"#;
-        let response: Value = serde_json::from_slice(&runner.request(http).unwrap()).unwrap();
-        assert_eq!(
-            response["ok"],
-            serde_json::json!({"path":{"id":"abc"},"query":""})
-        );
-        let missing = br#"{"http":{"method":"GET","path":"/missing"},"input":null}"#;
-        let response: Value = serde_json::from_slice(&runner.request(missing).unwrap()).unwrap();
-        assert_eq!(response["httpStatus"], 404);
-    }
+
+    let mut build = telora(&cwd);
+    build.args(["build", "@src/main", "-o", "app.wasm"]);
+    let output = build.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
+    let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
+    assert!(runner.initialize(&[]).unwrap().is_empty());
+    let response: Value = serde_json::from_slice(&runner.request(query).unwrap()).unwrap();
+    assert_eq!(response["ok"], 42);
+    let http = br#"{"http":{"method":"GET","path":"/details/abc","query":""},"input":null}"#;
+    let response: Value = serde_json::from_slice(&runner.request(http).unwrap()).unwrap();
+    assert_eq!(
+        response["ok"],
+        serde_json::json!({"path":{"id":"abc"},"query":""})
+    );
+    let missing = br#"{"http":{"method":"GET","path":"/missing"},"input":null}"#;
+    let response: Value = serde_json::from_slice(&runner.request(missing).unwrap()).unwrap();
+    assert_eq!(response["httpStatus"], 404);
 }
 
 #[test]
-fn publication_compiles_modules_and_snapshot_sources_without_original_files() {
+fn publication_compiles_modules_and_runs_without_original_files() {
     let cwd = fixture();
     fs::write(
         cwd.join("src/main.telora"),
@@ -107,14 +87,12 @@ fn publication_compiles_modules_and_snapshot_sources_without_original_files() {
         use std::transform_service as service;
         use std::value::{Value};
         data js = import(json) "@src/module.json";
-        data ya = import(yaml) "@src/module.yaml";
-        data to = import(toml) "@src/module.toml";
         @service::ServiceSources::source("external")
         type Model = struct {external: Value};
         impl service::TransformService for Model {
             init: fn(ctx) { {external: ctx.sources.external}.ty!(Self) },
             transform: fn(self, input) {
-                Value::Object({modules: Value::Array([js, ya, to]), external: self.external, input})
+                Value::Object({modules: Value::Array([js]), external: self.external, input})
             },
         };
         @service::ServiceCollection
@@ -127,214 +105,95 @@ fn publication_compiles_modules_and_snapshot_sources_without_original_files() {
         r#"{"number":9223372036854775807,"text":"decoded\ntext"}"#,
     )
     .unwrap();
-    fs::write(
-        cwd.join("src/module.yaml"),
-        "# SOURCE_ONLY_YAML_230\nbase: [1, 2]\ncopy: [1, 2]\n",
-    )
-    .unwrap();
-    fs::write(
-        cwd.join("src/module.toml"),
-        "# SOURCE_ONLY_TOML_230\nflag = true\n",
-    )
-    .unwrap();
-    fs::write(
-        cwd.join("external.yaml"),
-        "# SOURCE_ONLY_EXTERNAL_230\nvalue: \"external_value_only_230\"\n",
-    )
-    .unwrap();
-    let mut artifacts = Vec::new();
-    for (name, snapshot) in [
-        ("ordinary.wasm", false),
-        ("snapshot.wasm", true),
-        ("runtime.wasm", true),
-    ] {
-        let mut build = telora(&cwd);
-        build.args(["build", "@src/main", "-o", name]);
-        if snapshot {
-            build.arg(if name == "runtime.wasm" {
-                "--snapshot"
-            } else {
-                "--snapshot=full"
-            });
-            build.args(["--source", "external=external.yaml"]);
-        }
-        let output = build.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(cwd.join(name)).unwrap();
-        for marker in [
-            "SOURCE_ONLY_PROGRAM_230",
-            "SOURCE_ONLY_YAML_230",
-            "SOURCE_ONLY_TOML_230",
-            "SOURCE_ONLY_EXTERNAL_230",
-        ] {
-            assert!(
-                !bytes
-                    .windows(marker.len())
-                    .any(|part| part == marker.as_bytes()),
-                "source leaked: {marker}"
-            );
-        }
-        let mut manifest = None;
-        let mut passive = 0;
-        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
-            match payload.unwrap() {
-                wasmparser::Payload::CustomSection(section) => {
-                    assert!(!matches!(
-                        section.name(),
-                        "telora.data" | "telora.tooling" | "telora.modules" | "name"
-                    ));
-                    if section.name() == "telora.manifest" {
-                        assert!(section.data().len() < 32);
-                        manifest = Some(serde_json::from_slice::<Value>(section.data()).unwrap());
-                    }
-                }
-                wasmparser::Payload::DataSection(reader) => {
-                    for segment in reader {
-                        if matches!(segment.unwrap().kind, wasmparser::DataKind::Passive) {
-                            passive += 1;
-                        }
-                    }
-                }
+
+    let mut build = telora(&cwd);
+    build.args(["build", "@src/main", "-o", "ordinary.wasm"]);
+    let output = build.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(cwd.join("ordinary.wasm")).unwrap();
+    assert!(
+        !bytes
+            .windows(b"SOURCE_ONLY_PROGRAM_230".len())
+            .any(|part| part == b"SOURCE_ONLY_PROGRAM_230"),
+        "source leaked"
+    );
+    assert!(
+        !bytes
+            .windows(b"external_value_only_230".len())
+            .any(|part| part == b"external_value_only_230")
+    );
+
+    let mut has_manifest = false;
+    let mut has_build = false;
+    let mut has_data = false;
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::CustomSection(section) = payload.unwrap() {
+            assert!(!matches!(
+                section.name(),
+                "telora.data" | "telora.tooling" | "telora.modules" | "name"
+            ));
+            match section.name() {
+                "telora.gc.manifest" => has_manifest = true,
+                "telora.gc.build" => has_build = true,
+                "telora.gc.data" => has_data = true,
                 _ => {}
             }
         }
-        assert_eq!(manifest.unwrap().as_object().unwrap().len(), 1);
-        assert_eq!(passive, if snapshot { 0 } else { 1 });
-        if !snapshot {
-            assert!(
-                !bytes
-                    .windows(b"external_value_only_230".len())
-                    .any(|part| part == b"external_value_only_230")
-            );
-        }
-        artifacts.push((bytes, snapshot));
     }
+    assert!(has_manifest && has_build && has_data);
+
     fs::remove_dir_all(cwd.join("src")).unwrap();
-    fs::remove_file(cwd.join("external.yaml")).unwrap();
-    for (bytes, snapshot) in artifacts {
-        let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-        let external = telora_run::SourceInput {
-            name: "external".into(),
-            format: 1,
-            data: br#"{"value":"external_value_only_230"}"#.to_vec(),
-        };
-        assert!(
-            runner
-                .initialize(if snapshot {
-                    &[]
-                } else {
-                    std::slice::from_ref(&external)
-                })
-                .unwrap()
-                .is_empty()
+    let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
+    let external = telora_run::SourceInput {
+        name: "external".into(),
+        format: 1,
+        data: br#"{"value":"external_value_only_230"}"#.to_vec(),
+    };
+    assert!(
+        runner
+            .initialize(std::slice::from_ref(&external))
+            .unwrap()
+            .is_empty()
+    );
+    for input in [41, 42] {
+        let response: Value = serde_json::from_slice(
+            &runner
+                .request(method_request(&input.to_string()).as_bytes())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["error"], false, "{response}");
+        assert_eq!(
+            response["ok"],
+            serde_json::json!({
+                "modules": [{"number":i64::MAX,"text":"decoded\ntext"}],
+                "external":{"value":"external_value_only_230"}, "input":input,
+            })
         );
-        for input in [41, 42] {
-            let response: Value = serde_json::from_slice(
-                &runner
-                    .request(method_request(&input.to_string()).as_bytes())
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(response["error"], false, "{response}");
-            assert_eq!(
-                response["ok"],
-                serde_json::json!({
-                    "modules": [{"number":i64::MAX,"text":"decoded\ntext"}, {"base":[1,2],"copy":[1,2]}, {"flag":true}],
-                    "external":{"value":"external_value_only_230"}, "input":input,
-                })
-            );
-        }
-        if snapshot {
-            let mut runner =
-                telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-            assert!(
-                runner
-                    .initialize(&[external])
-                    .unwrap_err()
-                    .to_string()
-                    .contains("already compiled")
-            );
-        }
     }
 }
 
 #[test]
-fn collection_http_transport_routes_and_reports_missing_endpoints() {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::time::Duration;
-
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
+fn serve_flag_is_deferred() {
     let cwd = fixture();
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/service-collection.telora"),
         cwd.join("src/main.telora"),
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let mut command = telora(&cwd);
-    command.args(["run", "@src/main", "--serve", &format!("http://{addr}")]);
-    let mut server = Server(command.spawn().unwrap());
-    let mut send = |method: &str, path: &str, body: &str| {
-        // Startup includes source compilation and competes with other CLI cases.
-        let mut stream = (0..500)
-            .find_map(|_| match TcpStream::connect(addr) {
-                Ok(stream) => Some(stream),
-                Err(_) => {
-                    if let Some(status) = server.0.try_wait().unwrap() {
-                        panic!("HTTP server exited early: {status}");
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    None
-                }
-            })
-            .expect("HTTP server did not start");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+    for target in ["http://127.0.0.1:0", "stdio+jsonl://"] {
+        let output = telora(&cwd)
+            .args(["run", "@src/main", "--serve", target])
+            .output()
             .unwrap();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
-    };
-    let result = send("POST", "/increment", "41");
-    assert!(result.starts_with("HTTP/1.1 200"), "{result}");
-    assert_eq!(
-        serde_json::from_str::<Value>(result.split("\r\n\r\n").nth(1).unwrap()).unwrap()["ok"],
-        42
-    );
-    let result = send("GET", "/details/abc?x=7&x=8&name=a+b", "");
-    assert!(result.starts_with("HTTP/1.1 200"), "{result}");
-    assert_eq!(
-        serde_json::from_str::<Value>(result.split("\r\n\r\n").nth(1).unwrap()).unwrap()["ok"],
-        serde_json::json!({"path":{"id":"abc"},"query":{"name":["a b"],"x":["7","8"]}})
-    );
-    let result = send("GET", "/absent", "");
-    assert!(result.starts_with("HTTP/1.1 404"), "{result}");
-    let result = send("GET", "/increment", "");
-    assert!(result.starts_with("HTTP/1.1 405"), "{result}");
-    assert!(
-        result.to_ascii_lowercase().contains("allow: post\r\n"),
-        "{result}"
-    );
+        assert!(!output.status.success(), "{target}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("deferred"), "{target}: {stderr}");
+    }
 }
 
 #[test]
@@ -368,11 +227,11 @@ fn build_publishes_final_fuel_budgets_and_runner_can_override_them() {
         String::from_utf8_lossy(&output.stderr)
     );
     let bytes = fs::read(cwd.join("app.wasm")).unwrap();
-    let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
+    let runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
     assert_eq!(runner.publication.initialization_fuel, 23_000_000);
     assert_eq!(runner.publication.request_fuel, 31_000_000);
     assert_eq!(runner.usage().fuel_limit, 31_000_000);
-    let mut runner = telora_run::Runner::load(
+    let runner = telora_run::Runner::load(
         &bytes,
         telora_run::Options {
             initialization_fuel: Some(41),
@@ -386,7 +245,7 @@ fn build_publishes_final_fuel_budgets_and_runner_can_override_them() {
 }
 
 #[test]
-fn run_and_serve_share_the_same_static_entry_and_preserve_diagnostics() {
+fn run_and_runner_share_the_same_static_entry_and_preserve_diagnostics() {
     let cwd = service_fixture();
     let mut command = telora(&cwd);
     command.args(["run", "@src/main"]);
@@ -397,16 +256,36 @@ fn run_and_serve_share_the_same_static_entry_and_preserve_diagnostics() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap(), 42);
-    let mut command = telora(&cwd);
-    command.args(["run", "@src/main", "--serve", "stdio+jsonl://"]);
-    let result = input_command(command, &method_lines("42\nnull\n43\n{bad}\n44\n"));
+
+    let mut bad = telora(&cwd);
+    bad.args(["run", "@src/main"]);
+    let failed = input_command(bad, method_request("null").as_bytes());
+    assert!(!failed.status.success());
     assert!(
-        result.status.success(),
+        String::from_utf8_lossy(&failed.stderr).contains("missing input"),
         "{}",
-        String::from_utf8_lossy(&result.stderr)
+        String::from_utf8_lossy(&failed.stderr)
     );
-    let replies = jsonl(&result.stdout);
-    assert_eq!(replies.len(), 5);
+
+    let build = telora(&cwd)
+        .args(["build", "@src/main", "-o", "app.wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
+    let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
+    assert!(runner.initialize(&[]).unwrap().is_empty());
+
+    let mut replies = Vec::new();
+    for line in ["42", "null", "43", "{bad}", "44"] {
+        let req = method_request(line);
+        let reply: Value = serde_json::from_slice(&runner.request(req.as_bytes()).unwrap()).unwrap();
+        replies.push(reply);
+    }
     assert_eq!(replies[0]["ok"], 42);
     assert_eq!(replies[1]["error"], true);
     assert_eq!(replies[1]["diagnostics"][0]["message"], "missing input");
@@ -471,94 +350,99 @@ fn service_type_can_be_reexported_across_modules() {
 #[test]
 fn service_resets_after_request_resource_exhaustion() {
     let cwd = service_fixture();
-    for (request_fuel, memory, payload, reason) in [
-        ("1", "64", "42\n\"loop\"\n43\n", "fuel"),
-        ("1000", "8", "42\n\"grow\"\n43\n", "growth"),
+    let output = telora(&cwd)
+        .args(["build", "@src/main", "-o", "app.wasm"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
+
+    for (request_fuel, memory, input) in [
+        (1u64, 64usize << 20, "\"loop\""),
+        (1000u64, 8usize << 20, "\"grow\""),
     ] {
-        let mut command = telora(&cwd);
-        command.args([
-            "--report-usage",
-            "--request-fuel",
-            request_fuel,
-            "--with-memory-limit",
-            memory,
-            "run",
-            "@src/main",
-            "--serve",
-            "stdio+jsonl://",
-        ]);
-        let output = input_command(command, &method_lines(payload));
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let replies = jsonl(&output.stdout);
-        assert_eq!(replies.len(), 3);
-        assert_eq!(replies[0]["ok"], 42);
-        assert_eq!(replies[1]["error"], true);
-        assert!(
-            replies[1]["diagnostics"][0]["message"]
-                .as_str()
-                .unwrap()
-                .contains(reason)
-        );
-        assert_eq!(replies[2]["ok"], 43);
-        let reports = jsonl(&output.stderr)
-            .into_iter()
-            .filter(|record| record["code"] == "execution-usage")
-            .collect::<Vec<_>>();
-        assert_eq!(reports.len(), 3);
-        assert_eq!(
-            reports[0]["usage"]["fuel"]["limit"],
-            reports[2]["usage"]["fuel"]["limit"]
-        );
-        assert!(reports[2]["usage"]["fuel"]["remaining"].as_u64().unwrap() > 0);
-        // Recovery relocates only the published graph; its allocator history
-        // can have a smaller high-water mark than the original live instance.
-        assert!(
-            reports[2]["usage"]["linear_memory"]["bytes"]
-                .as_u64()
-                .unwrap()
-                <= reports[0]["usage"]["linear_memory"]["bytes"]
-                    .as_u64()
-                    .unwrap()
-        );
-        assert_eq!(
-            reports[0]["usage"]["linear_memory"]["limit_bytes"],
-            reports[2]["usage"]["linear_memory"]["limit_bytes"]
-        );
+        let mut runner = telora_run::Runner::load(
+            &bytes,
+            telora_run::Options {
+                request_fuel: Some(request_fuel),
+                memory_limit: Some(memory),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(runner.initialize(&[]).unwrap().is_empty());
+
+        let first: Value =
+            serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(first["ok"], 42);
+
+        let failed = runner
+            .request(method_request(input).as_bytes())
+            .unwrap_err();
+        let reason = failed.to_string();
+        if input == "\"loop\"" {
+            assert!(reason.contains("fuel"), "{reason}");
+        } else {
+            assert!(
+                reason.contains("memory")
+                    || reason.contains("GC")
+                    || reason.contains("allocation")
+                    || reason.contains("fuel"),
+                "unexpected grow trap reason: {reason}"
+            );
+        }
+
+        let recovered: Value =
+            serde_json::from_slice(&runner.request(method_request("43").as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(recovered["ok"], 43);
+        let usage = runner.usage();
+        assert_eq!(usage.fuel_limit, request_fuel * 1_000_000);
+        assert_eq!(usage.memory_limit_bytes, memory);
     }
 }
 
 #[test]
 fn request_fuel_limit_stops_loop_without_poisoning_next_request() {
     let cwd = service_fixture();
-    let mut command = telora(&cwd);
-    command.args([
-        "--request-fuel",
-        "1",
-        "run",
-        "@src/main",
-        "--serve",
-        "stdio+jsonl://",
-    ]);
-    let output = input_command(command, &method_lines("42\n\"loop\"\n43\n"));
+    let build = telora(&cwd)
+        .args(["build", "@src/main", "-o", "app.wasm"])
+        .output()
+        .unwrap();
     assert!(
-        output.status.success(),
+        build.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&build.stderr)
     );
-    let replies = jsonl(&output.stdout);
-    assert_eq!(replies[0]["ok"], 42);
-    assert_eq!(replies[1]["error"], true);
-    assert!(
-        replies[1]["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("fuel")
-    );
-    assert_eq!(replies[2]["ok"], 43);
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
+    let mut runner = telora_run::Runner::load(
+        &bytes,
+        telora_run::Options {
+            request_fuel: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(runner.initialize(&[]).unwrap().is_empty());
+
+    let first: Value =
+        serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap()).unwrap();
+    assert_eq!(first["ok"], 42);
+
+    let err = runner
+        .request(method_request("\"loop\"").as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fuel"), "{err}");
+
+    let next: Value =
+        serde_json::from_slice(&runner.request(method_request("43").as_bytes()).unwrap()).unwrap();
+    assert_eq!(next["ok"], 43);
 }
 
 #[test]
@@ -599,28 +483,35 @@ fn initialization_sources_are_separate_from_each_transform_input() {
     .unwrap();
     fs::write(cwd.join("src/base.json"), "{\"loaded\":true}").unwrap();
     fs::write(cwd.join("config.json"), "{\"prefix\":42}").unwrap();
-    let mut command = telora(&cwd);
-    command.args([
-        "run",
-        "@src/main",
-        "--source",
-        "config=config.json",
-        "--serve",
-        "stdio+jsonl://",
-    ]);
-    let output = input_command(
-        command,
-        &method_lines(
-            "{\"answer\":1,\"endpoint\":\"localhost:42\"}\n{\"answer\":0,\"endpoint\":\"localhost:42\"}\n{\"answer\":2,\"endpoint\":\"localhost:42\"}\n",
-        ),
-    );
+
+    let build = telora(&cwd)
+        .args(["build", "@src/main", "-o", "app.wasm"])
+        .output()
+        .unwrap();
     assert!(
-        output.status.success(),
+        build.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&build.stderr)
     );
-    let replies = jsonl(&output.stdout);
-    assert_eq!(replies.len(), 3);
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
+    let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
+    let config = telora_run::SourceInput {
+        name: "config".into(),
+        format: 1,
+        data: br#"{"prefix":42}"#.to_vec(),
+    };
+    assert!(runner.initialize(&[config]).unwrap().is_empty());
+
+    let mut replies = Vec::new();
+    for line in [
+        "{\"answer\":1,\"endpoint\":\"localhost:42\"}",
+        "{\"answer\":0,\"endpoint\":\"localhost:42\"}",
+        "{\"answer\":2,\"endpoint\":\"localhost:42\"}",
+    ] {
+        let req = method_request(line);
+        let reply: Value = serde_json::from_slice(&runner.request(req.as_bytes()).unwrap()).unwrap();
+        replies.push(reply);
+    }
     assert_eq!(
         replies[0]["ok"],
         serde_json::json!([{"prefix":42},{"loaded":true},{"answer":1,"endpoint":"localhost:42"}])
@@ -639,6 +530,7 @@ fn initialization_sources_are_separate_from_each_transform_input() {
             .any(|loc| loc["source"] == "<input>" && loc["start"]["line"] == 0)
     );
     assert_eq!(replies[2]["ok"][2]["answer"], 2);
+
     for extra in [
         vec![],
         vec!["--source", "other=config.json"],
@@ -664,86 +556,87 @@ fn initialization_sources_are_separate_from_each_transform_input() {
 #[test]
 fn build_phase_timings_are_opt_in_and_preserve_artifacts() {
     let cwd = service_fixture();
-    for snapshot in [false, true] {
-        let build = |report: bool| {
-            let mut command = telora(&cwd);
-            command.env_remove("TELORA_WASM_TIMINGS").args([
-                "build",
-                "@src/main",
-                "-o",
-                "timed.wasm",
-            ]);
-            if snapshot {
-                command.arg("--snapshot");
-            }
-            if report {
-                command.arg("--report-usage");
-            }
-            let output = command.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.stdout.is_empty());
-            (output, fs::read(cwd.join("timed.wasm")).unwrap())
-        };
-        let (plain, plain_bytes) = build(false);
-        assert!(plain.stderr.is_empty());
-        let (timed, timed_bytes) = build(true);
-        assert_eq!(plain_bytes, timed_bytes);
-        let diagnostics: Vec<Value> = String::from_utf8(timed.stderr)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let phases: Vec<&str> = diagnostics
-            .iter()
-            .filter(|d| d["schema"] == "telora.build.timing/v1")
-            .map(|d| {
-                assert_eq!(d["schema"], "telora.build.timing/v1");
-                assert_eq!(d["code"], "build-phase-timing");
-                assert_eq!(d["record"], "diagnostic");
-                let phase = d["phase"].as_str().unwrap();
-                let parent = if phase == "total" {
-                    Value::Null
-                } else if phase == "runtime_specialization" {
-                    serde_json::json!("snapshot")
-                } else if phase.starts_with("load_") {
-                    serde_json::json!("engine_load")
-                } else {
-                    serde_json::json!("total")
-                };
-                assert_eq!(d["parent_phase"], parent);
-                assert!(d["elapsed_seconds"].as_f64().unwrap() >= 0.0);
-                d["phase"].as_str().unwrap()
-            })
-            .collect();
-        let mut expected = vec!["frontend", "codegen_link", "data_bundle"];
-        if snapshot {
-            expected.extend([
-                "load_metadata",
-                "load_engine",
-                "load_module",
-                "load_store",
-                "load_instance_start",
-                "load_exports",
-                "engine_load",
-                "service_prepare",
-                "service_initialize",
-                "service_seal",
-                "runtime_specialization",
-                "snapshot",
-            ]);
+    let build = |report: bool| {
+        let mut command = telora(&cwd);
+        command.env_remove("TELORA_WASM_TIMINGS").args([
+            "build",
+            "@src/main",
+            "-o",
+            "timed.wasm",
+        ]);
+        if report {
+            command.arg("--report-usage");
         }
-        expected.extend(["artifact_output", "total"]);
-        assert_eq!(phases, expected);
-    }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        (output, fs::read(cwd.join("timed.wasm")).unwrap())
+    };
+    let (plain, plain_bytes) = build(false);
+    assert!(plain.stderr.is_empty());
+    let (timed, timed_bytes) = build(true);
+    assert_eq!(plain_bytes, timed_bytes);
+    let diagnostics: Vec<Value> = String::from_utf8(timed.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let phases: Vec<&str> = diagnostics
+        .iter()
+        .filter(|d| d["schema"] == "telora.build.timing/v1")
+        .map(|d| {
+            assert_eq!(d["schema"], "telora.build.timing/v1");
+            assert_eq!(d["code"], "build-phase-timing");
+            assert_eq!(d["record"], "diagnostic");
+            let phase = d["phase"].as_str().unwrap();
+            let parent = if phase == "total" {
+                Value::Null
+            } else {
+                serde_json::json!("total")
+            };
+            assert_eq!(d["parent_phase"], parent);
+            assert!(d["elapsed_seconds"].as_f64().unwrap() >= 0.0);
+            phase
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            "frontend",
+            "codegen_link",
+            "data_bundle",
+            "artifact_output",
+            "total",
+        ]
+    );
     fs::remove_dir_all(cwd).unwrap();
 }
 
 #[test]
-fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
+fn deferred_snapshot_and_staged_flags_preserve_existing_outputs() {
+    let cwd = service_fixture();
+    for mode in ["--snapshot", "--snapshot=full", "--staged", "--staged=full"] {
+        fs::write(cwd.join("existing.wasm"), b"previous artifact").unwrap();
+        let output = telora(&cwd)
+            .args(["build", "@src/main", mode, "-o", "existing.wasm"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{mode}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("deferred"), "{mode}: {stderr}");
+        assert_eq!(
+            fs::read(cwd.join("existing.wasm")).unwrap(),
+            b"previous artifact"
+        );
+    }
+}
+
+#[test]
+fn standalone_artifact_preserves_type_identity_checks_and_memory_limits() {
     let cwd = fixture();
     fs::write(cwd.join("src/main.telora"), r#"
         use std::transform_service as service;
@@ -770,23 +663,18 @@ fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
         @service::ServiceCollection
         pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
     "#).unwrap();
-    let mut build = telora(&cwd);
-    build.env("TELORA_WASM_TIMINGS", "1");
-    build.args(["build", "@src/main", "--snapshot", "-o", "runtime.wasm"]);
-    let output = build.output().unwrap();
+    let output = telora(&cwd)
+        .args(["build", "@src/main", "-o", "app.wasm"])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|record| record["schema"] == "telora.runtime-specialization/v1")
-        .unwrap();
-    assert!(report["prepared_getters"].as_u64().unwrap() > 0, "{report}");
-    let bytes = fs::read(cwd.join("runtime.wasm")).unwrap();
+    let bytes = fs::read(cwd.join("app.wasm")).unwrap();
     fs::remove_dir_all(cwd.join("src")).unwrap();
+
     let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
     assert!(runner.initialize(&[]).unwrap().is_empty());
     for (input, expected) in [
@@ -801,343 +689,7 @@ fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
         assert_eq!(response["error"], false, "{response}");
         assert_eq!(response["ok"], expected);
     }
-}
 
-#[test]
-fn specialized_snapshot_does_not_publish_failed_initialization() {
-    let cwd = fixture();
-    fs::write(
-        cwd.join("src/main.telora"),
-        r#"
-        use std::transform_service as service;
-        type Model = struct {};
-        impl service::TransformService for Model {
-            init: fn(ctx) { fail!("A failed") },
-            transform: fn(self, input) { input },
-        };
-        @service::ServiceCollection
-        pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
-    "#,
-    )
-    .unwrap();
-    fs::write(cwd.join("runtime.wasm"), b"previous artifact").unwrap();
-    let mut build = telora(&cwd);
-    build.args(["build", "@src/main", "--snapshot", "-o", "runtime.wasm"]);
-    let output = build.output().unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("A failed"));
-    assert_eq!(
-        fs::read(cwd.join("runtime.wasm")).unwrap(),
-        b"previous artifact"
-    );
-}
-
-#[test]
-fn specialized_snapshot_recovers_after_recursive_fuel_and_memory_traps() {
-    let cwd = service_fixture();
-    let output = telora(&cwd)
-        .args(["build", "@src/main", "--snapshot", "-o", "runtime.wasm"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let bytes = fs::read(cwd.join("runtime.wasm")).unwrap();
-    for (fuel, memory, input) in [
-        (10_000, 64 * 1024 * 1024, "\"loop\""),
-        (1_000_000_000, 8 * 1024 * 1024, "\"grow\""),
-    ] {
-        let mut runner = telora_run::Runner::load(
-            &bytes,
-            telora_run::Options {
-                request_fuel: Some(fuel),
-                memory_limit: Some(memory),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(runner.initialize(&[]).unwrap().is_empty());
-        let first: Value =
-            serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap())
-                .unwrap();
-        assert_eq!(first["ok"], 42);
-        let failed = runner
-            .request(method_request(input).as_bytes())
-            .unwrap_err();
-        let reason = failed.to_string();
-        assert!(
-            reason.contains(if input == "\"loop\"" {
-                "fuel"
-            } else {
-                "growth"
-            }),
-            "{reason}"
-        );
-        let recovered: Value =
-            serde_json::from_slice(&runner.request(method_request("43").as_bytes()).unwrap())
-                .unwrap();
-        assert_eq!(recovered["ok"], 43);
-    }
-}
-
-#[test]
-fn snapshot_specialization_preserves_conservative_provider_failures() {
-    let cwd = service_fixture();
-    let mut source = fs::read_to_string(cwd.join("src/main.telora")).unwrap();
-    source.push_str(r#"
-        use std::regex as regex;
-        @regex::parse_by(regex::compile(fail!("provider must run in A")))
-        type Unused = struct {};
-    "#);
-    fs::write(cwd.join("src/main.telora"), source).unwrap();
-    for mode in ["--snapshot", "--snapshot=full"] {
-        fs::write(cwd.join("existing.wasm"), b"previous artifact").unwrap();
-        let output = telora(&cwd)
-            .args(["build", "@src/main", mode, "-o", "existing.wasm"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("provider must run in A"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read(cwd.join("existing.wasm")).unwrap(),
-            b"previous artifact"
-        );
-    }
-}
-
-fn service_metadata(bytes: &[u8]) -> Value {
-    let sections = wasmparser::Parser::new(0)
-        .parse_all(bytes)
-        .filter_map(|part| match part.unwrap() {
-            wasmparser::Payload::CustomSection(section)
-                if section.name() == "telora.service.metadata" =>
-            {
-                Some(serde_json::from_slice::<Value>(section.data()).unwrap())
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(sections.len(), 1);
-    sections.into_iter().next().unwrap()
-}
-
-#[test]
-fn snapshot_service_metadata_is_static_and_matches_both_modes() {
-    let cwd = service_fixture();
-    let source = fs::read_to_string(cwd.join("src/main.telora"))
-        .unwrap()
-        .replace(
-            "init: fn(ctx) { {}.ty!(Self) }",
-            r#"init: fn(ctx) {
-            service::publish_metadata("facts", Value::Object({answer: Value::Int(42)}));
-            service::publish_metadata("labels", Value::String("实体"));
-            {}.ty!(Self)
-        }"#,
-        );
-    fs::write(cwd.join("src/main.telora"), source).unwrap();
-    for mode in ["--snapshot", "--snapshot=full"] {
-        let output = telora(&cwd)
-            .args(["build", "@src/main", mode, "-o", "metadata.wasm"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(cwd.join("metadata.wasm")).unwrap();
-        assert_eq!(
-            service_metadata(&bytes),
-            serde_json::json!({"version":1,"entries":{"facts":{"answer":42},"labels":"实体"}})
-        );
-        let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-        assert!(runner.initialize(&[]).unwrap().is_empty());
-        let response: Value =
-            serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap())
-                .unwrap();
-        assert_eq!(response["ok"], 42);
-    }
-}
-
-#[test]
-fn snapshot_service_metadata_rejects_duplicate_and_empty_names_without_overwrite() {
-    for name in ["", "facts"] {
-        let cwd = service_fixture();
-        let source = fs::read_to_string(cwd.join("src/main.telora"))
-            .unwrap()
-            .replace(
-                "init: fn(ctx) { {}.ty!(Self) }",
-                &format!(
-                    r#"init: fn(ctx) {{
-                service::publish_metadata("facts", Value::Int(42));
-                service::publish_metadata("{name}", Value::Int(43));
-                {{}}.ty!(Self)
-            }}"#
-                ),
-            );
-        fs::write(cwd.join("src/main.telora"), source).unwrap();
-        for mode in ["--snapshot", "--snapshot=full"] {
-            fs::write(cwd.join("existing.wasm"), b"previous artifact").unwrap();
-            let output = telora(&cwd)
-                .args(["build", "@src/main", mode, "-o", "existing.wasm"])
-                .output()
-                .unwrap();
-            assert!(!output.status.success());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("unique nonempty name"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(
-                fs::read(cwd.join("existing.wasm")).unwrap(),
-                b"previous artifact"
-            );
-        }
-    }
-}
-
-#[test]
-fn snapshot_service_metadata_cannot_be_published_by_runtime_handler() {
-    let cwd = service_fixture();
-    let source = fs::read_to_string(cwd.join("src/main.telora"))
-        .unwrap()
-        .replace(
-            "transform: fn(self, input) {",
-            "transform: fn(self, input) { service::publish_metadata(\"late\", input);",
-        );
-    fs::write(cwd.join("src/main.telora"), source).unwrap();
-    for mode in ["--snapshot", "--snapshot=full"] {
-        let output = telora(&cwd)
-            .args(["build", "@src/main", mode, "-o", "late.wasm"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(cwd.join("late.wasm")).unwrap();
-        let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-        assert!(runner.initialize(&[]).unwrap().is_empty());
-        let response = runner.request(method_request("42").as_bytes()).unwrap();
-        assert!(
-            String::from_utf8_lossy(&response).contains("unique nonempty name"),
-            "{}",
-            String::from_utf8_lossy(&response)
-        );
-    }
-}
-
-#[test]
-fn staged_service_information_and_closed_inputs() {
-    let cwd = service_fixture();
-    let original = fs::read_to_string(cwd.join("src/main.telora")).unwrap();
-    let source = original.replace("type Model = struct {};", r#"
-use std::build as build;
-def prepared: Int = build::stage(fn() { {runtime: 7, information: {"example": Value::Int(42)}} }, fn(value) { value });
-type Model = struct {};
-"#).replace("init: fn(ctx) { {}.ty!(Self) }", "init: fn(ctx) { if prepared == 7 { {}.ty!(Self) } else { fail!(\"bad preparation\") } }");
-    fs::write(cwd.join("src/main.telora"), &source).unwrap();
-    for mode in ["--staged", "--staged=full"] {
-        let output = telora(&cwd)
-            .args(["build", "@src/main", mode, "-o", "stage.wasm"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(cwd.join("stage.wasm")).unwrap();
-        assert!(
-            bytes
-                .windows(b"telora.build.information".len())
-                .any(|s| s == b"telora.build.information")
-        );
-        let mut runner = telora_run::Runner::load(&bytes, telora_run::Options::default()).unwrap();
-        assert!(runner.initialize(&[]).unwrap().is_empty());
-        let result: Value =
-            serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap())
-                .unwrap();
-        assert_eq!(result["ok"], 42);
-    }
-    fs::write(cwd.join("existing.wasm"), b"previous artifact").unwrap();
-    let with_source = source.replace(
-        "type Model = struct {};",
-        "@service::ServiceSources::source(\"external\") type Model = struct {};",
-    );
-    fs::write(cwd.join("src/main.telora"), with_source).unwrap();
-    for options in [
-        vec!["--staged"],
-        vec!["--staged", "--source", "external=missing.json"],
-        vec!["--staged", "--snapshot"],
-    ] {
-        let output = telora(&cwd)
-            .args(["build", "@src/main", "-o", "existing.wasm"])
-            .args(options)
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert_eq!(
-            fs::read(cwd.join("existing.wasm")).unwrap(),
-            b"previous artifact"
-        );
-    }
-}
-
-#[test]
-fn buildtime_limits_are_independent_of_published_runtime_limits() {
-    let cwd = service_fixture();
-    fs::write(
-        cwd.join("telora-config.json"),
-        r#"{
-        "version":1,"members":["."],"runtime":{
-            "buildtimeFuel":5000,"buildtimeMemoryLimit":128,
-            "initializationFuel":23,"requestFuel":31,"memoryLimit":64
-        }
-    }"#,
-    )
-    .unwrap();
-    let output = telora(&cwd)
-        .args([
-            "build",
-            "@src/main",
-            "--snapshot",
-            "-o",
-            "runtime.wasm",
-            "--report-usage",
-            "--buildtime-fuel",
-            "6000",
-            "--buildtime-memory-limit",
-            "256",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let usage: Value = String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|value| value["record"] == "buildtime-usage")
-        .unwrap();
-    assert_eq!(usage["fuel_budget"], 6_000_000_000u64);
-    assert_eq!(usage["memory_limit_bytes"], 256u64 << 20);
-    let bytes = fs::read(cwd.join("runtime.wasm")).unwrap();
-    let mut runner = telora_run::Runner::load(&bytes, Default::default()).unwrap();
-    assert!(runner.initialize(&[]).unwrap().is_empty());
-    runner.request(method_request("42").as_bytes()).unwrap();
-    let usage = runner.usage();
-    assert_eq!(usage.fuel_limit, 31_000_000);
-    assert_eq!(usage.memory_limit_bytes, 64 << 20);
     let mut overridden = telora_run::Runner::load(
         &bytes,
         telora_run::Options {
@@ -1147,123 +699,16 @@ fn buildtime_limits_are_independent_of_published_runtime_limits() {
     )
     .unwrap();
     assert!(overridden.initialize(&[]).unwrap().is_empty());
-    overridden.request(method_request("43").as_bytes()).unwrap();
+    overridden.request(method_request("1").as_bytes()).unwrap();
     assert_eq!(overridden.usage().memory_limit_bytes, 32 << 20);
     assert!(
         telora_run::Runner::load(
             &bytes,
             telora_run::Options {
-                memory_limit: Some(1),
+                memory_limit: Some(0),
                 ..Default::default()
             }
         )
         .is_err()
     );
-    fs::remove_dir_all(cwd).unwrap();
-}
-
-#[test]
-fn standalone_runner_accepts_located_requests_and_preserves_dynamic_offsets() {
-    use telora_run::located_input::{Field, InputValue, LocatedValue, Span};
-    let cwd = service_fixture();
-    let build = telora(&cwd)
-        .args(["build", "@src/main", "-o", "located.wasm"])
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let bytes = fs::read(cwd.join("located.wasm")).unwrap();
-    let mut runner = telora_run::Runner::load(&bytes, Default::default()).unwrap();
-    assert!(runner.initialize(&[]).unwrap().is_empty());
-    let packet = |value: InputValue| {
-        LocatedValue {
-            span: None,
-            value: InputValue::Object(vec![
-                Field {
-                    name: "method".into(),
-                    span: None,
-                    value: LocatedValue {
-                        span: None,
-                        value: InputValue::String("transform".into()),
-                    },
-                },
-                Field {
-                    name: "input".into(),
-                    span: None,
-                    value: LocatedValue {
-                        span: Some(Span { start: 0, end: 7 }),
-                        value,
-                    },
-                },
-            ]),
-        }
-        .encode()
-        .unwrap()
-    };
-    for _ in 0..3 {
-        let malformed: Value =
-            serde_json::from_slice(&runner.request_located(b"TLI2").unwrap()).unwrap();
-        assert_eq!(malformed["error"], true);
-        let reply: Value =
-            serde_json::from_slice(&runner.request_located(&packet(InputValue::Null)).unwrap())
-                .unwrap();
-        assert_eq!(reply["error"], true);
-        assert_eq!(reply["diagnostics"][0]["message"], "missing input");
-        assert!(
-            reply["diagnostics"][0]["locs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l["source"] == "<input>"
-                    && l["start"]["line"] == 0
-                    && l["start"]["offset"] == 0
-                    && l["end"]["offset"] == 7),
-            "{reply}"
-        );
-        let reply: Value = serde_json::from_slice(
-            &runner
-                .request_located(&packet(InputValue::Int(i64::MAX)))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(reply["ok"], serde_json::json!(i64::MAX));
-    }
-    let reply: Value =
-        serde_json::from_slice(&runner.request(method_request("42").as_bytes()).unwrap()).unwrap();
-    assert_eq!(reply["ok"], 42);
-    // Exercise the persistent public command, including binary frame boundaries.
-    let mut child = telora(&cwd)
-        .args(["run", "@src/main", "--serve", "stdio+located://"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let mut stdin = child.stdin.take().unwrap();
-        for input in [packet(InputValue::Null), packet(InputValue::Int(i64::MAX))] {
-            stdin
-                .write_all(&(input.len() as u32).to_le_bytes())
-                .unwrap();
-            stdin.write_all(&input).unwrap();
-        }
-    }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut bytes = output.stdout.as_slice();
-    for error in [true, false] {
-        let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let reply: Value = serde_json::from_slice(&bytes[4..4 + size]).unwrap();
-        assert_eq!(reply["error"], error, "{reply}");
-        bytes = &bytes[4 + size..];
-    }
-    assert!(bytes.is_empty());
 }

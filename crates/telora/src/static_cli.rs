@@ -144,7 +144,6 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
     }
     let execution_started = Instant::now();
     let mut execution_diagnostics = vec![];
-    let mut initialization_roots = vec![];
     let has_execution = match &sealed {
         Some(sealed) if !types_only && !roots.is_empty() => {
             let modules = sealed
@@ -159,29 +158,25 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
         }
         _ => false,
     };
-    if let (Some(sealed), true) = (sealed, has_execution) {
-        {
-            match crate::wasm_cli::compile_check(sealed, inventory.runtime_options()) {
-                Ok(mut session) => {
-                    execution_diagnostics = match crate::wasm_cli::initialize_diagnostics(
-                        &mut session,
-                        &inventory,
-                        &mut mir.sources,
-                    ) {
-                        Ok(()) => {
-                            crate::wasm_cli::check_diagnostics(&session, &mir.sources, Ok(()))
-                        }
-                        Err(diagnostics) => diagnostics,
-                    };
-                    initialization_roots = session
-                        .diagnostics()?
-                        .into_iter()
-                        .map(|event| event.initialization)
-                        .collect();
-                }
-                Err(message) => execution_diagnostics.push(crate::wasm_cli::error(message)),
-            }
-        }
+    let prepared = if let (Some(sealed), true) = (sealed, has_execution) {
+        Some(crate::wasm_cli::prepare_check(
+            sealed,
+            inventory.runtime_options(),
+        ))
+    } else {
+        None
+    };
+    if let Some(prepared) = prepared {
+        execution_diagnostics = match prepared {
+            Ok((engine, compiled, config)) => crate::wasm_cli::execute_check(
+                engine,
+                compiled,
+                config,
+                &inventory,
+                &mut mir.sources,
+            ),
+            Err(ds) => ds.into_iter().map(|d| (d, None)).collect(),
+        };
     }
     let execution_seconds = if !has_execution {
         0.0
@@ -191,13 +186,13 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
     let failed = static_failed
         || execution_diagnostics
             .iter()
-            .any(|d| d.severity == Severity::Error);
+            .any(|(d, _)| d.severity == Severity::Error);
     for d in mir.diagnostics.iter().chain(&seal_diagnostics) {
         emit(diagnostic(&mir, schema, &root, d))?;
     }
-    for (index, d) in execution_diagnostics.iter().enumerate() {
+    for (d, init) in &execution_diagnostics {
         let mut record = diagnostic(&mir, schema, &root, d);
-        if let Some(Some(origin)) = initialization_roots.get(index) {
+        if let Some(origin) = init {
             record["initialization"] = serde_json::to_value(origin).map_err(|e| e.to_string())?;
         }
         emit(record)?;

@@ -15,7 +15,8 @@ use telora_data::{
 };
 use telora_wasm_shared::json_text::Writer;
 use wasmtime::{
-    ArrayRef, ArrayRefPre, Caller, HeapType, Rooted, StructRef, StructRefPre, Val, ValType,
+    ArrayRef, ArrayRefPre, AsContextMut, Caller, HeapType, Rooted, StructRef, StructRefPre, Val,
+    ValType,
 };
 
 #[derive(Clone)]
@@ -93,24 +94,19 @@ fn tag_for(manifest: &Manifest, name: &str) -> wasmtime::Result<i32> {
     Ok(idx as i32)
 }
 
-pub fn json_parse_impl(
-    mut caller: Caller<'_, StoreState>,
-    arr: Rooted<ArrayRef>,
-    start: i32,
-    end: i32,
-    call_loc: i64,
-) -> wasmtime::Result<Option<Rooted<StructRef>>> {
-    let bytes = read_bytes_slice(&mut caller, &arr, start, end)?;
-    charge_fuel(&mut caller, (bytes.len() as u64).max(16))?;
-    let input = match core::str::from_utf8(&bytes) {
+pub fn parse_json_bytes_to_value_ref(
+    mut store: impl AsContextMut<Data = StoreState>,
+    bytes: &[u8],
+    source_name: &str,
+    src_id: Option<u32>,
+    fallback_loc: i64,
+) -> wasmtime::Result<Result<Rooted<StructRef>, String>> {
+    let input = match core::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(err) => {
-            caller.data_mut().record_json_blame(err.to_string(), call_loc, call_loc);
-            return Ok(None);
-        }
+        Err(err) => return Ok(Err(err.to_string())),
     };
     let mut db = SourceDatabase::default();
-    let sid = db.add("<json>", input);
+    let sid = db.add(source_name, input);
     let parsed = json::parse_structure(sid, input, DataLimits::default())
         .and_then(|s| s.validate());
     let (plan, ctx) = match parsed {
@@ -121,17 +117,17 @@ pub fn json_parse_impl(
                 .map(|d| d.message)
                 .collect::<Vec<_>>()
                 .join("; ");
-            caller.data_mut().record_json_blame(msg, call_loc, call_loc);
-            return Ok(None);
+            return Ok(Err(msg));
         }
     };
 
-    let manifest = caller.data().manifest.clone();
-    let pres = caller
+    let manifest = store.as_context().data().manifest.clone();
+    let pres = store
+        .as_context()
         .data()
         .value_pres
         .clone()
-        .ok_or_else(|| wasmtime::format_err!("ValuePres not bound for json_parse"))?;
+        .ok_or_else(|| wasmtime::format_err!("ValuePres not bound for JSON value construction"))?;
     let tag_none = tag_for(&manifest, "None")?;
     let tag_true = tag_for(&manifest, "True")?;
     let tag_false = tag_for(&manifest, "False")?;
@@ -143,43 +139,45 @@ pub fn json_parse_impl(
 
     let mut built: Vec<Option<Rooted<StructRef>>> = vec![None; plan.nodes.len()];
     for (idx, node) in plan.nodes.iter().enumerate() {
-        let node_loc = call_loc;
+        let node_loc = src_id.map_or(fallback_loc, |id| {
+            loc::pack(id, node.location.start, node.location.end).unwrap_or(fallback_loc)
+        });
         let built_ref = match &node.kind {
             JsonKind::Null => StructRef::new(
-                &mut caller,
+                &mut store,
                 &pres.v_none,
                 &[Val::I64(node_loc), Val::I32(tag_none)],
             )?,
             JsonKind::Bool(true) => StructRef::new(
-                &mut caller,
+                &mut store,
                 &pres.v_true,
                 &[Val::I64(node_loc), Val::I32(tag_true)],
             )?,
             JsonKind::Bool(false) => StructRef::new(
-                &mut caller,
+                &mut store,
                 &pres.v_false,
                 &[Val::I64(node_loc), Val::I32(tag_false)],
             )?,
             JsonKind::Int(n) => {
-                let inner = alloc_int_ref(&mut caller, node_loc, *n)?;
+                let inner = alloc_int_ref(&mut store, node_loc, *n)?;
                 StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.v_int,
                     &[Val::I64(node_loc), Val::I32(tag_int), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
             }
             JsonKind::Float(f) => {
-                let inner = alloc_float_ref(&mut caller, node_loc, *f)?;
+                let inner = alloc_float_ref(&mut store, node_loc, *f)?;
                 StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.v_float,
                     &[Val::I64(node_loc), Val::I32(tag_float), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
             }
             JsonKind::String(span) => {
-                let inner = alloc_str_ref(&mut caller, node_loc, ctx.text(span).as_bytes())?;
+                let inner = alloc_str_ref(&mut store, node_loc, ctx.text(span).as_bytes())?;
                 StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.v_string,
                     &[Val::I64(node_loc), Val::I32(tag_string), Val::AnyRef(Some(inner.to_anyref()))],
                 )?
@@ -190,9 +188,9 @@ pub fn json_parse_impl(
                     .iter()
                     .map(|id| Val::AnyRef(Some(built[id.index()].unwrap().to_anyref())))
                     .collect();
-                let backing = ArrayRef::new_fixed(&mut caller, &pres.arr_val_backing, &vals)?;
+                let backing = ArrayRef::new_fixed(&mut store, &pres.arr_val_backing, &vals)?;
                 let view = StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.arr_val_view,
                     &[
                         Val::I64(node_loc),
@@ -203,7 +201,7 @@ pub fn json_parse_impl(
                     ],
                 )?;
                 StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.v_array,
                     &[Val::I64(node_loc), Val::I32(tag_array), Val::AnyRef(Some(view.to_anyref()))],
                 )?
@@ -218,14 +216,14 @@ pub fn json_parse_impl(
                 let mut k_vals = Vec::with_capacity(sorted.len());
                 let mut v_vals = Vec::with_capacity(sorted.len());
                 for (ktext, val_idx) in sorted {
-                    let ks = alloc_str_ref(&mut caller, node_loc, ktext.as_bytes())?;
+                    let ks = alloc_str_ref(&mut store, node_loc, ktext.as_bytes())?;
                     k_vals.push(Val::AnyRef(Some(ks.to_anyref())));
                     v_vals.push(Val::AnyRef(Some(built[val_idx].unwrap().to_anyref())));
                 }
-                let k_arr = ArrayRef::new_fixed(&mut caller, &pres.dict_keys_backing, &k_vals)?;
-                let v_arr = ArrayRef::new_fixed(&mut caller, &pres.dict_vals_backing, &v_vals)?;
+                let k_arr = ArrayRef::new_fixed(&mut store, &pres.dict_keys_backing, &k_vals)?;
+                let v_arr = ArrayRef::new_fixed(&mut store, &pres.dict_vals_backing, &v_vals)?;
                 let dict = StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.dict_val,
                     &[
                         Val::I64(node_loc),
@@ -235,7 +233,7 @@ pub fn json_parse_impl(
                     ],
                 )?;
                 StructRef::new(
-                    &mut caller,
+                    &mut store,
                     &pres.v_object,
                     &[Val::I64(node_loc), Val::I32(tag_object), Val::AnyRef(Some(dict.to_anyref()))],
                 )?
@@ -243,9 +241,29 @@ pub fn json_parse_impl(
         };
         built[idx] = Some(built_ref);
     }
-    let root = built[plan.root.index()];
-    let _ = loc::unpack(call_loc);
-    Ok(root)
+    Ok(Ok(built[plan.root.index()].unwrap()))
+}
+
+pub fn json_parse_impl(
+    mut caller: Caller<'_, StoreState>,
+    arr: Rooted<ArrayRef>,
+    start: i32,
+    end: i32,
+    call_loc: i64,
+    subj_loc: i64,
+) -> wasmtime::Result<Option<Rooted<StructRef>>> {
+    let bytes = read_bytes_slice(&mut caller, &arr, start, end)?;
+    charge_fuel(&mut caller, (bytes.len() as u64).max(16))?;
+    let fallback = if subj_loc != 0 { subj_loc } else { call_loc };
+    match parse_json_bytes_to_value_ref(&mut caller, &bytes, "<json>", None, fallback)? {
+        Ok(root) => Ok(Some(root)),
+        Err(msg) => {
+            caller
+                .data_mut()
+                .record_json_blame(format!("<json string>: {msg}"), call_loc, fallback);
+            Ok(None)
+        }
+    }
 }
 
 pub fn json_stringify_impl(

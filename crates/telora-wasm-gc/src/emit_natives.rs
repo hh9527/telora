@@ -4,7 +4,10 @@ use crate::{
     emit::Emitter,
     host_abi::*,
     plan::{Key, Special},
-    types::{TY_ANY_ARR, TY_FLOAT, TY_HANDLE, TY_INT, TY_STR, ref_abstract, ref_concrete},
+    types::{
+        TY_ANY_ARR, TY_BOOL, TY_FLOAT, TY_HANDLE, TY_INT, TY_STR, TY_TEST, ref_abstract,
+        ref_concrete,
+    },
 };
 use telora_core::mir::{TypeConstructor as T, TypeId};
 use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
@@ -28,8 +31,9 @@ impl Emitter<'_> {
             I::LocalGet(bid),
         ]);
         self.push_struct_loc(self.key.node, subj_val, subj_ty)?;
+        self.emit(I::Call(IMP_BLAME_ADD_SUBJECT));
+        self.push_call_loc();
         self.extend([
-            I::Call(IMP_BLAME_ADD_SUBJECT),
             I::LocalGet(bid),
             I::Call(IMP_BLAME_RAISE),
         ]);
@@ -52,13 +56,20 @@ impl Emitter<'_> {
             (16, _) => self.native_hash(&name),
             (17, "stringify" | "stringify_pretty") => self.native_json_stringify(&name),
             (17, "parse_raw") => self.native_json_parse_raw(),
+            (9, "parse_raw") => self.native_unsupported_data_parse("TOML"),
+            (24, "parse_raw") => self.native_unsupported_data_parse("YAML"),
             (19, _) => self.native_regex(&name),
             (20, _) => self.native_fmt(&name),
             (26, "call_with_diagnostics") => self.native_call_with_diagnostics(),
             (26, "build_time_active") => self.scalar_bool(self.key.node, false),
+            (26, "publish_service_metadata") => self.native_publish_info(0),
+            (26, "publish_build_information") => self.native_publish_info(1),
+            (26, "service_reply") => self.native_service_reply(),
             (27, "parse_with") => self.native_parse_with(),
+            (33, _) => self.native_test(&name),
             (34, _) => self.native_blame(&name),
             (35, _) => self.native_uri(&name),
+            (36, "compute") => self.native_sequence_compute(),
             (41, _) => self.native_map(&name),
             other => Err(format!("WasmGC: native {other:?} not implemented")),
         }
@@ -242,12 +253,41 @@ impl Emitter<'_> {
                     "ensure_trailing_newline" => 1,
                     _ => 2,
                 };
-                self.push_str_slice(a);
-                self.emit(I::I32Const(op));
-                if name == "indent" {
+                let n_val = if name == "indent" {
+                    let nv = self.local(ValType::I64);
                     let n = self.param(1);
                     self.push_local(n);
-                    self.emit(I::StructGet { struct_type_index: TY_INT, field_index: 1 });
+                    self.extend([
+                        I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                        I::LocalTee(nv),
+                        I::I64Const(0),
+                        I::I64LtS,
+                        I::If(BlockType::Empty),
+                    ]);
+                    self.report_blame_str("indentation width must be non-negative", n, args[1])?;
+                    self.emit(I::End);
+                    Some(nv)
+                } else {
+                    None
+                };
+                if name == "trim_margin" {
+                    let m = self.param(1);
+                    self.push_local(m);
+                    self.emit(I::StructGet { struct_type_index: TY_STR, field_index: 3 });
+                    self.push_local(m);
+                    self.extend([
+                        I::StructGet { struct_type_index: TY_STR, field_index: 2 },
+                        I::I32Sub,
+                        I::I32Eqz,
+                        I::If(BlockType::Empty),
+                    ]);
+                    self.report_blame_str("margin marker must not be empty", m, args[1])?;
+                    self.emit(I::End);
+                }
+                self.push_str_slice(a);
+                self.emit(I::I32Const(op));
+                if let Some(nv) = n_val {
+                    self.emit(I::LocalGet(nv));
                 } else {
                     self.emit(I::I64Const(0));
                 }
@@ -562,15 +602,20 @@ impl Emitter<'_> {
                 let sa_ty = args[0];
                 let fa_ty = args[1];
                 let s_view = self.types.wasm_type(sa_ty).unwrap();
-                let s_back = self.types.layouts[sa_ty.index()].backing_arr.unwrap();
+                let s_arr_w = self.types.layouts[sa_ty.index()].backing_arr.unwrap();
                 let f_view = self.types.wasm_type(fa_ty).unwrap();
-                let f_back = self.types.layouts[fa_ty.index()].backing_arr.unwrap();
+                let f_arr_w = self.types.layouts[fa_ty.index()].backing_arr.unwrap();
                 let sa = self.param(0);
                 let fa = self.param(1);
+                let s_back = self.local(ref_concrete(true, s_arr_w));
+                let f_back = self.local(ref_concrete(true, f_arr_w));
                 let s_start = self.local(ValType::I32);
                 let s_len = self.local(ValType::I32);
                 let f_start = self.local(ValType::I32);
                 let f_len = self.local(ValType::I32);
+                self.push_local(sa);
+                self.emit(I::StructGet { struct_type_index: s_view, field_index: 1 });
+                self.emit(I::LocalSet(s_back));
                 self.push_local(sa);
                 self.emit(I::StructGet { struct_type_index: s_view, field_index: 2 });
                 self.emit(I::LocalSet(s_start));
@@ -578,73 +623,41 @@ impl Emitter<'_> {
                 self.emit(I::StructGet { struct_type_index: s_view, field_index: 3 });
                 self.extend([I::LocalGet(s_start), I::I32Sub, I::LocalSet(s_len)]);
                 self.push_local(fa);
+                self.emit(I::StructGet { struct_type_index: f_view, field_index: 1 });
+                self.emit(I::LocalSet(f_back));
+                self.push_local(fa);
                 self.emit(I::StructGet { struct_type_index: f_view, field_index: 2 });
                 self.emit(I::LocalSet(f_start));
                 self.push_local(fa);
                 self.emit(I::StructGet { struct_type_index: f_view, field_index: 3 });
                 self.extend([I::LocalGet(f_start), I::I32Sub, I::LocalSet(f_len)]);
 
-                let acc = self.local(ValType::I32);
-                let i = self.local(ValType::I32);
-                let s_item = self.local(ref_concrete(true, TY_STR));
-                let f_item = self.local(ref_concrete(true, TY_HANDLE));
                 self.extend([
-                    I::Call(IMP_FMT_EMPTY),
-                    I::LocalSet(acc),
-                    I::I32Const(0),
-                    I::LocalSet(i),
-                    I::Block(BlockType::Empty),
-                    I::Loop(BlockType::Empty),
-                    I::LocalGet(i),
                     I::LocalGet(s_len),
-                    I::I32GeU,
-                    I::BrIf(1),
-                ]);
-                self.push_local(sa);
-                self.extend([
-                    I::StructGet { struct_type_index: s_view, field_index: 1 },
-                    I::LocalGet(s_start),
-                    I::LocalGet(i),
-                    I::I32Add,
-                    I::ArrayGet(s_back),
-                    I::RefAsNonNull,
-                    I::LocalSet(s_item),
-                    I::LocalGet(acc),
-                ]);
-                self.push_str_slice(s_item);
-                self.extend([I::Call(IMP_FMT_WRITE_STR), I::LocalSet(acc)]);
-                self.extend([
-                    I::LocalGet(i),
                     I::LocalGet(f_len),
-                    I::I32LtU,
-                    I::If(BlockType::Empty),
-                ]);
-                self.push_local(fa);
-                self.extend([
-                    I::StructGet { struct_type_index: f_view, field_index: 1 },
-                    I::LocalGet(f_start),
-                    I::LocalGet(i),
-                    I::I32Add,
-                    I::ArrayGet(f_back),
-                    I::RefAsNonNull,
-                    I::LocalSet(f_item),
-                    I::LocalGet(acc),
-                ]);
-                self.push_local(f_item);
-                self.extend([
-                    I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 },
-                    I::Call(IMP_FMT_WRITE_FMT),
-                    I::LocalSet(acc),
-                    I::End,
-                    I::LocalGet(i),
                     I::I32Const(1),
                     I::I32Add,
-                    I::LocalSet(i),
-                    I::Br(0),
-                    I::End,
-                    I::End,
+                    I::I32Ne,
+                    I::If(BlockType::Empty),
                 ]);
-                self.scalar_handle_from(node, acc)
+                let arity_msg = b"strings.len == items.len + 1";
+                self.push_call_loc();
+                self.emit_bytes_array(arity_msg);
+                self.extend([
+                    I::I32Const(0),
+                    I::I32Const(arity_msg.len() as i32),
+                    I::Call(IMP_FAIL),
+                ]);
+                self.return_failure()?;
+                self.emit(I::End);
+
+                self.push_local(s_back);
+                self.extend([I::LocalGet(s_start), I::LocalGet(s_len)]);
+                self.push_local(f_back);
+                self.extend([I::LocalGet(f_start), I::LocalGet(f_len)]);
+                let id = self.local(ValType::I32);
+                self.extend([I::Call(IMP_FMT_CONCAT), I::LocalSet(id)]);
+                self.scalar_handle_from(node, id)
             }
             "prepare" => {
                 // prepare(String) -> (Array(String), Array(String))
@@ -761,6 +774,7 @@ impl Emitter<'_> {
         let raw = self.local(ref_abstract(true, AbstractHeapType::Struct));
         self.push_str_slice(input);
         self.push_call_loc();
+        self.push_struct_loc(node, input, args[1])?;
         self.extend([I::Call(IMP_JSON_PARSE), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
         let bid = self.local(ValType::I32);
         self.extend([I::Call(IMP_BLAME_FROM_LAST_JSON), I::LocalSet(bid)]);
@@ -897,6 +911,17 @@ impl Emitter<'_> {
         self.push_local(err_v);
         self.extend([I::Return, I::End]);
 
+        let blame_id = self.local(ValType::I32);
+        self.extend([
+            I::GlobalGet(GLOBAL_DECODE_BLAME),
+            I::LocalTee(blame_id),
+            I::If(BlockType::Empty),
+        ]);
+        self.push_call_loc();
+        self.extend([I::LocalGet(blame_id), I::Call(IMP_BLAME_RAISE)]);
+        self.return_failure()?;
+        self.emit(I::End);
+
         let msg_l = self.local(ref_concrete(true, TY_STR));
         self.extend([
             I::GlobalGet(GLOBAL_DECODE_MSG),
@@ -947,6 +972,17 @@ impl Emitter<'_> {
         let ok_v = self.enum_value(node, res_ty, 1, Some(parsed))?;
         self.push_local(ok_v);
         self.extend([I::Return, I::End]);
+
+        let blame_id = self.local(ValType::I32);
+        self.extend([
+            I::GlobalGet(GLOBAL_DECODE_BLAME),
+            I::LocalTee(blame_id),
+            I::If(BlockType::Empty),
+        ]);
+        self.push_call_loc();
+        self.extend([I::LocalGet(blame_id), I::Call(IMP_BLAME_RAISE)]);
+        self.return_failure()?;
+        self.emit(I::End);
 
         let msg_l = self.local(ref_concrete(true, TY_STR));
         self.extend([
@@ -1230,6 +1266,154 @@ impl Emitter<'_> {
         let ok_v = self.enum_value(node, res_ty, 1, Some(pair))?;
         self.push_local(ok_v);
         self.extend([I::LocalSet(out), I::End]);
+        Ok(out)
+    }
+
+    fn native_unsupported_data_parse(&mut self, format_name: &str) -> Result<u32, String> {
+        let msg = format!("{format_name} parsing is not supported in WasmGC runtime (JSON only)");
+        let bytes = msg.as_bytes();
+        self.push_call_loc();
+        self.emit_bytes_array(bytes);
+        self.extend([
+            I::I32Const(0),
+            I::I32Const(bytes.len() as i32),
+            I::Call(IMP_FAIL),
+        ]);
+        self.return_failure()?;
+        let out_ty = *self.mir.types[self.ty(self.key.node)?.index()]
+            .arguments
+            .last()
+            .ok_or("WasmGC: missing parse_raw return type")?;
+        Ok(self.local_val(out_ty))
+    }
+
+    fn native_service_reply(&mut self) -> Result<u32, String> {
+        let args = self.mir.types[self.ty(self.key.node)?.index()]
+            .arguments
+            .clone();
+        if args.len() != 4
+            || self.mir.types[args[0].index()].constructor != T::String
+            || self.mir.types[args[1].index()].constructor != T::Bool
+            || self.mir.types[args[2].index()].constructor != T::Array
+            || args[3] != args[0]
+        {
+            return Err("WasmGC: invalid service_reply signature".into());
+        }
+        let payload = self.param(0);
+        let is_err = self.param(1);
+        let diags = self.param(2);
+        self.push_local(payload);
+        self.push_local(is_err);
+        self.emit(I::StructGet {
+            struct_type_index: TY_BOOL,
+            field_index: 1,
+        });
+        self.push_local_raw(diags);
+        self.emit(I::I32Const(args[2].index() as i32));
+        self.push_call_loc();
+        self.emit(I::Call(IMP_SERVICE_REPLY));
+        Ok(self.make_str_from_cast())
+    }
+
+    fn native_publish_info(&mut self, kind: i32) -> Result<u32, String> {
+        let node = self.key.node;
+        let args = self.mir.types[self.ty(node)?.index()].arguments.clone();
+        if args.len() != 3
+            || self.mir.types[args[0].index()].constructor != T::String
+            || self.mir.types[args[1].index()].constructor != T::String
+            || self.mir.types[args[2].index()].constructor != T::Bool
+        {
+            return Err("WasmGC: invalid Service metadata signature".into());
+        }
+        let res_i32 = self.local(ValType::I32);
+        self.emit(I::I32Const(kind));
+        self.push_local(self.param(0));
+        self.push_local(self.param(1));
+        self.extend([I::Call(IMP_PUBLISH_INFO), I::LocalSet(res_i32)]);
+        self.scalar_bool_from(node, res_i32)
+    }
+
+    fn native_test(&mut self, name: &str) -> Result<u32, String> {
+        let operation = [
+            "should_ok",
+            "should_fail",
+            "should_fail_with",
+            "with_fixtures",
+        ]
+        .iter()
+        .position(|candidate| *candidate == name)
+        .ok_or_else(|| format!("WasmGC: unknown test constructor {name:?}"))?;
+        let args = self.mir.types[self.ty(self.key.node)?.index()]
+            .arguments
+            .clone();
+        let arity = if operation < 2 { 1 } else { 2 };
+        if args.len() != arity + 1 {
+            return Err("WasmGC: test constructor arity mismatch".into());
+        }
+        let output = args[arity];
+        if !matches!(
+            self.mir.types[output.index()].constructor,
+            T::Native(id) if (id.module, id.slot) == (33, 0)
+        ) {
+            return Err("WasmGC: test constructor requires sealed Test identity".into());
+        }
+        let callback = &self.mir.types[args[usize::from(operation == 3)].index()];
+        if callback.constructor != T::Function
+            || callback.arguments.len() != if operation == 3 { 2 } else { 1 }
+        {
+            return Err("WasmGC: test callback signature mismatch".into());
+        }
+        if operation == 2 && self.mir.types[args[1].index()].constructor != T::String {
+            return Err("WasmGC: test expectation requires String".into());
+        }
+        if operation == 3 {
+            let fixtures = &self.mir.types[args[0].index()];
+            if fixtures.constructor != T::Array
+                || fixtures.arguments.len() != 1
+                || self.mir.types[fixtures.arguments[0].index()].constructor != T::String
+                || callback.arguments[1] != output
+                || Some(callback.arguments[0].index() as u32) != self.types.value_type
+            {
+                return Err(
+                    "WasmGC: test fixtures require Array(String) and Fn(Value) -> Test".into(),
+                );
+            }
+        }
+        if operation == 2 {
+            let exp = self.param(1);
+            self.push_local(exp);
+            self.emit(I::StructGet {
+                struct_type_index: TY_STR,
+                field_index: 3,
+            });
+            self.push_local(exp);
+            self.extend([
+                I::StructGet {
+                    struct_type_index: TY_STR,
+                    field_index: 2,
+                },
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            self.report_blame_str("should_fail_with requires a nonempty expectation", exp, args[1])?;
+            self.emit(I::End);
+        }
+        let out = self.local(ref_concrete(true, TY_TEST));
+        self.push_call_loc();
+        self.emit(I::I32Const(operation as i32));
+        self.push_local(self.param(0));
+        self.emit(I::I32Const(args[0].index() as i32));
+        if arity == 2 {
+            self.push_local(self.param(1));
+            self.emit(I::I32Const(args[1].index() as i32));
+        } else {
+            self.emit(I::RefNull(HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Any,
+            }));
+            self.emit(I::I32Const(0));
+        }
+        self.extend([I::StructNew(TY_TEST), I::LocalSet(out)]);
         Ok(out)
     }
 }

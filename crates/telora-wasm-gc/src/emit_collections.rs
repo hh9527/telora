@@ -642,7 +642,7 @@ impl Emitter<'_> {
             self.push_local_raw(found);
             self.extend([I::LocalTee(out), I::RefIsNull]);
             self.fail_if_i32(node, ERROR_KEY)?;
-            return Ok(out);
+            return self.adapt(node, val_ty, self.effective_ty(node)?, out);
         }
         if self.mir.types[ty.index()].constructor != T::Array {
             return Err("WasmGC: index receiver must be Array or Dict".into());
@@ -686,7 +686,7 @@ impl Emitter<'_> {
             I::ArrayGet(arr_w),
             I::LocalSet(out),
         ]);
-        Ok(out)
+        self.adapt(node, elem, self.effective_ty(node)?, out)
     }
 
     pub fn dict_binary_search_string(

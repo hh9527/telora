@@ -59,7 +59,15 @@ pub const IMP_PATH_JOIN: u32 = 53;
 pub const IMP_SOURCE_NAME: u32 = 54;
 pub const IMP_SOURCE_COORDS: u32 = 55;
 pub const IMP_BLAME_FROM_LAST_JSON: u32 = 56;
-pub const HOST_IMPORT_COUNT: u32 = 57;
+pub const IMP_SERVICE_REPLY: u32 = 57;
+pub const IMP_PUBLISH_INFO: u32 = 58;
+pub const IMP_BLAME_WARN: u32 = 59;
+pub const IMP_SET_INIT_ROOT: u32 = 60;
+pub const IMP_GLOBAL_ENTER: u32 = 61;
+pub const IMP_GLOBAL_LEAVE: u32 = 62;
+pub const IMP_REGEX_CHECK_FIELDS: u32 = 63;
+pub const IMP_FMT_CONCAT: u32 = 64;
+pub const HOST_IMPORT_COUNT: u32 = 65;
 
 pub const ERROR_OVERFLOW: i32 = 1;
 pub const ERROR_DIVISION: i32 = 2;
@@ -70,6 +78,7 @@ pub const ERROR_MATCH: i32 = 7;
 pub const ERROR_DATA: i32 = 8;
 pub const ERROR_UNINITIALIZED_CALL: i32 = 10;
 pub const ERROR_UNINITIALIZED_FUNCTION: i32 = 11;
+pub const ERROR_CALL_DEPTH: i32 = 12;
 
 pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection) {
     // `wasmtime::Func::wrap` exports `Rooted<ArrayRef>` as `(ref array)`, `Option<Rooted<ArrayRef>>`
@@ -86,6 +95,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
     let abs_arr = arr_r;
     let abs_struct_opt = int_opt;
     let abs_struct = str_r;
+    let any_opt = ref_abstract(true, AbstractHeapType::Any);
 
     let specs: [(&str, Vec<ValType>, Vec<ValType>); HOST_IMPORT_COUNT as usize] = [
         ("fail", vec![ValType::I64, arr_r, ValType::I32, ValType::I32], vec![]),
@@ -93,7 +103,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("warn", vec![ValType::I64, arr_r, ValType::I32, ValType::I32], vec![]),
         ("blame_new", vec![ValType::I64, arr_r, ValType::I32, ValType::I32], vec![ValType::I32]),
         ("blame_add_subject", vec![ValType::I32, ValType::I64], vec![]),
-        ("blame_raise", vec![ValType::I32], vec![]),
+        ("blame_raise", vec![ValType::I64, ValType::I32], vec![]),
         ("blame_message", vec![ValType::I32, ValType::I64], vec![str_r]),
         ("blame_with_message", vec![ValType::I32, arr_r, ValType::I32, ValType::I32, ValType::I64], vec![ValType::I32]),
         ("diag_enter", vec![], vec![]),
@@ -102,7 +112,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("diag_captured_msg", vec![ValType::I32], vec![str_r]),
         ("diag_captured_loc_count", vec![ValType::I32], vec![ValType::I32]),
         ("diag_captured_loc", vec![ValType::I32, ValType::I32], vec![ValType::I64]),
-        ("debug_emit", vec![ValType::I64, arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32, str_r], vec![]),
+        ("debug_emit", vec![ValType::I64, arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32, any_opt, ValType::I32], vec![]),
         ("bytes_eq", vec![arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32], vec![ValType::I32]),
         ("bytes_cmp", vec![arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32], vec![ValType::I32]),
         ("bytes_concat", vec![arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32], vec![arr_r]),
@@ -128,7 +138,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("fmt_render", vec![ValType::I32, ValType::I64], vec![str_r]),
         ("fmt_eq", vec![ValType::I32, ValType::I32], vec![ValType::I32]),
         ("fmt_prepare", vec![arr_r, ValType::I32, ValType::I32, ValType::I64], vec![arr_opt]),
-        ("json_parse", vec![arr_r, ValType::I32, ValType::I32, ValType::I64], vec![abs_struct_opt]),
+        ("json_parse", vec![arr_r, ValType::I32, ValType::I32, ValType::I64, ValType::I64], vec![abs_struct_opt]),
         ("json_stringify", vec![abs_struct, ValType::I32, ValType::I64], vec![abs_struct_opt]),
         ("regex_compile", vec![arr_r, ValType::I32, ValType::I32, ValType::I64], vec![ValType::I32]),
         ("regex_is_match", vec![ValType::I32, arr_r, ValType::I32, ValType::I32], vec![ValType::I32]),
@@ -145,6 +155,14 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("source_name", vec![ValType::I64], vec![str_r]),
         ("source_coords", vec![ValType::I64, ValType::I32], vec![ValType::I64]),
         ("blame_from_last_json", vec![], vec![ValType::I32]),
+        ("service_reply", vec![str_r, ValType::I32, any_opt, ValType::I32, ValType::I64], vec![str_r]),
+        ("publish_info", vec![ValType::I32, str_r, str_r], vec![ValType::I32]),
+        ("blame_warn", vec![ValType::I64, ValType::I32], vec![]),
+        ("set_init_root", vec![ValType::I32], vec![]),
+        ("global_enter", vec![ValType::I32], vec![]),
+        ("global_leave", vec![], vec![]),
+        ("regex_check_fields", vec![ValType::I64, ValType::I32, any_arr_r], vec![ValType::I32]),
+        ("fmt_concat", vec![abs_arr, ValType::I32, ValType::I32, abs_arr, ValType::I32, ValType::I32], vec![ValType::I32]),
     ];
 
     for (name, params, results) in specs {

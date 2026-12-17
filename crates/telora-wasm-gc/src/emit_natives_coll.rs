@@ -8,7 +8,7 @@ use telora_core::mir::{HirId, TypeId};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
 
 impl Emitter<'_> {
-    fn array_len_parts(&mut self, arr: u32, arr_ty: TypeId) -> (u32, u32, u32, u32) {
+    pub(crate) fn array_len_parts(&mut self, arr: u32, arr_ty: TypeId) -> (u32, u32, u32, u32) {
         let view_w = self.types.wasm_type(arr_ty).unwrap();
         let arr_w = self.types.layouts[arr_ty.index()].backing_arr.unwrap();
         let start = self.local(ValType::I32);
@@ -28,7 +28,7 @@ impl Emitter<'_> {
         (view_w, arr_w, start, len)
     }
 
-    fn finish_array_view(
+    pub(crate) fn finish_array_view(
         &mut self,
         node: HirId,
         arr_ty: TypeId,

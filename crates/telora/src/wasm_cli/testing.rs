@@ -1,56 +1,42 @@
-//! Test scheduling and reports are Host protocol; callbacks stay in Wasm.
-use super::test_fixtures::{Fixtures, Input, diagnostic, location};
+//! Test scheduling and reports are Host protocol; callbacks stay in WasmGC.
+use super::test_fixtures::{Fixtures, Input, diagnostic};
 use telora_core::{
-    DataLimits, Diagnostic, Loc, SourceDatabase, TestContext,
+    DataLimits, Diagnostic, Loc, SourceDatabase, TestContext, data_plan::Format,
     source::Severity,
     test_plan::{TestNotice, TestPlan, TestReport, TestResult},
 };
-use telora_wasm::{
-    pinned::PinnedValue,
-    session::Session,
-    testing::{Description, TestSession},
+use telora_wasm_gc::{
+    testing::{GcTestDescriptionKind, GcTestSession, GcTestValue},
 };
 
 enum Work {
     Value {
-        value: PinnedValue,
+        value: GcTestValue,
         result: TestResult,
         depth: usize,
         origin: Option<Loc>,
     },
     Fixture {
         plan: Result<Input, Vec<Diagnostic>>,
-        factory: PinnedValue,
+        factory: GcTestValue,
+        factory_ty: u32,
         result: TestResult,
         depth: usize,
         origin: Option<Loc>,
     },
 }
 
-impl Work {
-    fn root(&self) -> PinnedValue {
-        match self {
-            Self::Value { value, .. } => *value,
-            Self::Fixture { factory, .. } => *factory,
-        }
-    }
-}
-
 pub(crate) fn run(
-    session: Session,
+    mut testing: GcTestSession,
     plan: TestPlan,
     sources: &mut SourceDatabase,
     mut context: TestContext<'_>,
     limits: DataLimits,
 ) -> Result<TestReport, String> {
-    let mut testing = TestSession::new(session)?;
     let mut report = TestReport::default();
     let mut pending = vec![];
     for case in plan.exports.into_iter().rev() {
-        let value = testing
-            .session()
-            .initialized_global(case.target.index() as u32)?;
-        let value = testing.session_mut().pin_value(value)?;
+        let value = testing.global_value(case.target.index() as u32)?;
         pending.push(Work::Value {
             value,
             result: TestResult {
@@ -72,39 +58,27 @@ pub(crate) fn run(
         admitted_bytes: 0,
     };
     let mut expanded = 0;
-    let mut active = None;
     while !pending.is_empty() {
         if report.aborted {
             break;
         }
-        // Queue entries own pins across every callback, including sibling work.
-        // Nonmoving collection preserves every pending capability.
-        if let Some(pin) = active.take() {
-            testing.session_mut().unpin_value(pin)?;
-        }
-        testing.session_mut().release_feedback()?;
-        if let Err(message) = testing.session_mut().collect_garbage() {
+        if let Err(message) = testing.collect_garbage() {
             report.diagnostics.push(super::error(message));
             report.aborted = true;
             break;
         }
         let work = pending.pop().unwrap();
-        active = Some(work.root());
         let (value, mut result, depth, fallback) = match work {
             Work::Value {
                 value,
                 result,
                 depth,
                 origin,
-            } => (
-                testing.session_mut().pinned_value(value)?,
-                result,
-                depth,
-                origin,
-            ),
+            } => (value, result, depth, origin),
             Work::Fixture {
                 plan,
                 factory,
+                factory_ty,
                 mut result,
                 depth,
                 origin,
@@ -128,16 +102,32 @@ pub(crate) fn run(
                         continue;
                     }
                 };
-                let input = testing
-                    .session_mut()
-                    .parse_data_source(fixtures.sources.get(plan.source), plan.format);
+                if !matches!(plan.format, Format::Json) {
+                    expanded += 1;
+                    result.diagnostics.push(diagnostic(
+                        "YAML/TOML test fixtures are not supported in WasmGC runtime (JSON only)",
+                        origin,
+                    ));
+                    report.cases.push(result);
+                    continue;
+                }
+                let text = fixtures.sources.get(plan.source).text();
+                let len = text.byte_len() as u32;
+                let bytes = text
+                    .slice(telora_core::source::TextRange::new(0, len).unwrap())
+                    .map(|c| c.into_owned().into_bytes())
+                    .unwrap_or_default();
+                let src_name = fixtures.sources.get(plan.source).name.to_string();
+                let input = testing.parse_json_fixture(
+                    &src_name,
+                    Some(plan.source.get()),
+                    &bytes,
+                );
                 let input = match input {
                     Ok(Ok(input)) => input,
-                    Ok(Err(events)) => {
+                    Ok(Err(msg)) => {
                         expanded += 1;
-                        result
-                            .diagnostics
-                            .extend(super::diagnostics::parsed(events, fixtures.sources)?);
+                        result.diagnostics.push(diagnostic(msg, origin));
                         report.cases.push(result);
                         continue;
                     }
@@ -147,19 +137,16 @@ pub(crate) fn run(
                     }
                 };
                 result.phase = "factory";
-                let factory = testing.session_mut().pinned_value(factory)?;
-                let execution = testing.invoke(factory, &[input])?;
-                result.diagnostics.extend(super::diagnostics::convert(
-                    execution.diagnostics,
-                    fixtures.sources,
-                ));
-                flush_debug(testing.session())?;
+                let execution = testing.invoke(&factory, factory_ty, Some(&input))?;
+                result
+                    .diagnostics
+                    .extend(super::diagnostics::convert(execution.diagnostics, fixtures.sources));
+                flush_debug(&mut testing)?;
                 if let Some(message) = execution.terminal {
                     fail(&mut report, result, message, origin, true);
                 } else if let Some(value) = execution.value {
                     notice(&mut report, &mut result);
                     result.phase = "discovery";
-                    let value = testing.session_mut().pin_value(value)?;
                     pending.push(Work::Value {
                         value,
                         result,
@@ -184,9 +171,18 @@ pub(crate) fn run(
             );
             continue;
         }
-        let description = testing.describe(value)?;
-        let origin = location(fixtures.sources, description.origin).or(fallback);
-        if let Description::Fixtures { sources, factory } = description.kind {
+        let description = testing.describe(&value)?;
+        let origin = description
+            .origin
+            .as_ref()
+            .and_then(|l| super::diagnostics::source_loc(fixtures.sources, l))
+            .or(fallback);
+        if let GcTestDescriptionKind::Fixtures {
+            sources,
+            factory,
+            fn_ty,
+        } = description.kind
+        {
             result.phase = "discovery";
             if sources.is_empty() {
                 fail(&mut report, result, "no fixtures", origin, false);
@@ -203,7 +199,6 @@ pub(crate) fn run(
                 continue;
             }
             notice(&mut report, &mut result);
-            // Snapshot every immediate input before invoking any factory.
             let mut cache = std::collections::HashMap::new();
             let mut children = vec![];
             for (index, label) in sources.iter().enumerate() {
@@ -220,7 +215,8 @@ pub(crate) fn run(
                 }
                 children.push(Work::Fixture {
                     plan,
-                    factory: testing.session_mut().pin_value(factory)?,
+                    factory: factory.clone(),
+                    factory_ty: fn_ty,
                     result: child,
                     depth,
                     origin,
@@ -230,14 +226,20 @@ pub(crate) fn run(
             continue;
         }
         result.phase = "execution";
-        let (callback, expected) = match description.kind {
-            Description::ShouldOk(callback) => (callback, None),
-            Description::ShouldFail(callback) => (callback, Some(None)),
-            Description::ShouldFailWith(callback, text) => (callback, Some(Some(text))),
-            Description::Fixtures { .. } => unreachable!(),
+        let (callback, fn_ty, expected) = match description.kind {
+            GcTestDescriptionKind::ShouldOk { callable, fn_ty } => (callable, fn_ty, None),
+            GcTestDescriptionKind::ShouldFail { callable, fn_ty } => {
+                (callable, fn_ty, Some(None))
+            }
+            GcTestDescriptionKind::ShouldFailWith {
+                callable,
+                fn_ty,
+                text,
+            } => (callable, fn_ty, Some(Some(text))),
+            GcTestDescriptionKind::Fixtures { .. } => unreachable!(),
         };
-        let execution = testing.invoke(callback, &[])?;
-        flush_debug(testing.session())?;
+        let execution = testing.invoke(&callback, fn_ty, None)?;
+        flush_debug(&mut testing)?;
         let terminal = execution.terminal.is_some();
         let language_failed = execution.value.is_none() && !terminal;
         result.passed = !terminal
@@ -246,10 +248,10 @@ pub(crate) fn run(
                 Some(None) => language_failed,
                 Some(Some(text)) => {
                     language_failed
-                        && execution.diagnostics.iter().any(|d| {
-                            d.severity == telora_core::source::Severity::Error
-                                && d.message.contains(text)
-                        })
+                        && execution
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.severity == 0 && d.message.contains(text))
                 }
             };
         let diagnostics = super::diagnostics::convert(execution.diagnostics, fixtures.sources);
@@ -278,14 +280,8 @@ pub(crate) fn run(
     Ok(report)
 }
 
-fn flush_debug(session: &Session) -> Result<(), String> {
-    for event in session.take_debug_events()? {
-        eprintln!(
-            "{}",
-            serde_json::to_string(&event).map_err(|e| e.to_string())?
-        );
-    }
-    Ok(())
+fn flush_debug(testing: &mut GcTestSession) -> Result<(), String> {
+    super::diagnostics::emit_debug_events(&testing.take_debug_events())
 }
 
 fn notice(report: &mut TestReport, result: &mut TestResult) {

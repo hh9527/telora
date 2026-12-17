@@ -84,9 +84,15 @@ pub(crate) fn parse_named_source(value: &str) -> Result<NamedSource, String> {
     })
 }
 
+pub(crate) struct ServiceSourceReader {
+    pub name: String,
+    pub reader: Box<dyn std::io::Read + 'static>,
+    pub format: telora_core::data_plan::Format,
+}
+
 pub(crate) fn service_source_readers(
     mut sources: Vec<NamedSource>,
-) -> impl Iterator<Item = Result<telora_wasm::transform_service::SourceReader<'static>, String>> {
+) -> impl Iterator<Item = Result<ServiceSourceReader, String>> {
     sources.sort_by(|a, b| a.name.cmp(&b.name));
     sources.into_iter().map(|source| {
         if is_stdin_source(&source.source.src) {
@@ -101,7 +107,7 @@ pub(crate) fn service_source_readers(
             SystemDataFormat::Yaml => telora_core::data_plan::Format::Yaml,
             SystemDataFormat::Toml => telora_core::data_plan::Format::Toml,
         };
-        Ok(telora_wasm::transform_service::SourceReader {
+        Ok(ServiceSourceReader {
             name: source.name,
             reader: Box::new(file),
             format,

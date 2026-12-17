@@ -4,7 +4,7 @@ use crate::{
     emit::Emitter,
     host_abi::*,
     plan::regex_fallback,
-    types::{TY_BYTES, TY_FLOAT, TY_HANDLE, TY_INT, TY_STR, ref_concrete},
+    types::{TY_ANY_ARR, TY_BYTES, TY_FLOAT, TY_HANDLE, TY_INT, TY_STR, ref_concrete},
 };
 use telora_core::mir::{PropertySite, TypeConstructor as T, TypeId};
 use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
@@ -16,14 +16,12 @@ impl Emitter<'_> {
         let rx = self.expression(expr)?;
         let binding = &self.mir.regex_parsers[index];
         let owner = binding.owner;
-        if !matches!(self.mir.types[owner.index()].constructor, T::Nominal(_) | T::Record(_))
-            || self.types.layouts[owner.index()].field_names.is_empty()
-        {
+        if self.types.infos[owner.index()].kind != crate::types::TypeKind::Record {
             return self.codec_error(rx, self.ty(expr)?, "std/regex.parse_by requires a struct type");
         }
-        // Validate every field has FromStr evidence & check named groups exist by checking regex?
-        // In Step 1, field evidence presence checks at compile/codegen time via `plan.parser_evidence`.
-        for (i, &fty) in self.types.layouts[owner.index()].field_types.clone().iter().enumerate() {
+        let fnames = self.types.layouts[owner.index()].field_names.clone();
+        let ftypes = self.types.layouts[owner.index()].field_types.clone();
+        for (i, &fty) in ftypes.iter().enumerate() {
             let mut inner = fty;
             if self.mir.types[inner.index()].constructor == T::Option {
                 inner = self.mir.types[inner.index()].arguments[0];
@@ -33,10 +31,32 @@ impl Emitter<'_> {
             {
                 return Err(format!(
                     "WasmGC: regex field '{}' lacks FromStr evidence",
-                    self.types.layouts[owner.index()].field_names[i]
+                    fnames[i]
                 ));
             }
         }
+        let arr = self.local(ref_concrete(true, TY_ANY_ARR));
+        for fname in &fnames {
+            let fs = self.emit_string_lit(expr, fname.as_bytes())?;
+            self.push_local(fs);
+        }
+        self.extend([
+            I::ArrayNewFixed {
+                array_type_index: TY_ANY_ARR,
+                array_size: fnames.len() as u32,
+            },
+            I::LocalSet(arr),
+        ]);
+        self.push_node_loc(expr)?;
+        self.push_local(rx);
+        self.emit(I::StructGet {
+            struct_type_index: TY_HANDLE,
+            field_index: 1,
+        });
+        self.push_local(arr);
+        self.extend([I::Call(IMP_REGEX_CHECK_FIELDS), I::I32Eqz, I::If(BlockType::Empty)]);
+        self.return_failure()?;
+        self.emit(I::End);
         Ok(rx)
     }
 
@@ -103,7 +123,8 @@ impl Emitter<'_> {
                 T::String => input,
                 T::Int => {
                     self.push_str_slice(input);
-                    self.push_call_loc();
+                    self.push_local(input);
+                    self.emit(I::StructGet { struct_type_index: TY_STR, field_index: 0 });
                     self.emit(I::Call(IMP_PARSE_INT));
                     let raw = self.local(crate::types::ref_abstract(
                         true,
@@ -128,7 +149,8 @@ impl Emitter<'_> {
                 }
                 T::Float => {
                     self.push_str_slice(input);
-                    self.push_call_loc();
+                    self.push_local(input);
+                    self.emit(I::StructGet { struct_type_index: TY_STR, field_index: 0 });
                     self.emit(I::Call(IMP_PARSE_FLOAT));
                     let raw = self.local(crate::types::ref_abstract(
                         true,
@@ -314,7 +336,8 @@ impl Emitter<'_> {
                 I::I32WrapI64,
                 I::LocalSet(end),
             ]);
-            self.push_node_loc(self.key.node)?;
+            self.push_local(input);
+            self.emit(I::StructGet { struct_type_index: TY_STR, field_index: 0 });
             self.push_local(arr_l);
             self.extend([
                 I::LocalGet(start),

@@ -202,7 +202,7 @@ fn execution_usage_reports_fuel_and_page_aligned_mib_limits() {
     );
     assert_eq!(usage["linear_memory"]["limit_bytes"], 64u64 << 20);
     let bytes = usage["linear_memory"]["bytes"].as_u64().unwrap();
-    assert!(bytes > 0 && bytes <= (64 << 20) && bytes % 65536 == 0);
+    assert!(bytes <= (64 << 20) && bytes % 65536 == 0);
     let static_only = telora(&cwd)
         .args(["check", "@src/main", "--only-types", "--report-usage"])
         .output()

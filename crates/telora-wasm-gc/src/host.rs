@@ -2,16 +2,18 @@
 use crate::{
     host_abi::*,
     host_json::{ValuePres, json_parse_impl, json_stringify_impl},
+    host_util::{
+        SourceLines, error_code_message, fmt_nodes_eq, normalize_lexical_path, render_fmt,
+        scan_fmt_template, uri_decode, uri_encode,
+    },
     loc,
     types::Manifest,
 };
-use std::{fmt::Write, sync::Arc};
-use telora_data::source::LineIndex;
-use telora_wasm_shared::json_text::quoted;
+use std::{collections::BTreeMap, sync::Arc};
 use wasmtime::{
-    ArrayRef, ArrayRefPre, ArrayType, Caller, Collector, Config, Engine, FieldType, Linker,
-    Mutability, Rooted, StorageType, Store, StoreLimits, StoreLimitsBuilder, StructRef,
-    StructRefPre, StructType, Trap, Val, ValType,
+    AnyRef, ArrayRef, ArrayRefPre, ArrayType, AsContextMut, Caller, Collector, Config, Engine,
+    FieldType, Linker, Mutability, Rooted, StorageType, Store, StoreLimits, StoreLimitsBuilder,
+    StructRef, StructRefPre, StructType, Trap, Val, ValType,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +40,7 @@ pub struct DiagRecord {
     pub severity: i32, // 0 = Error, 1 = Warning, 2 = Info
     pub message: String,
     pub locs: Vec<i64>,
+    pub init_root: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,14 +49,16 @@ pub struct BlameRecord {
     pub locs: Vec<i64>,
 }
 
-#[derive(Clone, Debug)]
-pub enum FmtNode {
-    Empty,
-    Str(u32, String),
-    Int(u32, i64),
-    Float(u32, f64, bool),
-    JsonStr(u32, String),
-    Concat(u32, u32),
+pub use crate::host_util::FmtNode;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GcDebugEvent {
+    pub name: String,
+    pub repr: String,
+    pub module: String,
+    pub line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Clone)]
@@ -62,6 +67,8 @@ pub struct HostPres {
     pub any_arr: Arc<ArrayRefPre>,
     pub int_struct: Arc<StructRefPre>,
     pub float_struct: Arc<StructRefPre>,
+    pub bool_struct: Arc<StructRefPre>,
+    pub unit_struct: Arc<StructRefPre>,
     pub str_struct: Arc<StructRefPre>,
     pub bytes_val_struct: Arc<StructRefPre>,
 }
@@ -69,7 +76,7 @@ pub struct HostPres {
 pub struct StoreState {
     pub limits: StoreLimits,
     pub manifest: Manifest,
-    pub line_indices: Vec<(u32, LineIndex)>,
+    pub line_indices: Vec<(u32, SourceLines)>,
     pub host_pres: Option<HostPres>,
     pub value_pres: Option<ValuePres>,
     pub regexes: Vec<regex::Regex>,
@@ -79,8 +86,12 @@ pub struct StoreState {
     pub diagnostics: Vec<DiagRecord>,
     pub diag_scopes: Vec<usize>,
     pub captured_diags: Vec<DiagRecord>,
-    pub debug_events: Vec<String>,
+    pub debug_events: Vec<GcDebugEvent>,
     pub last_json_blame: Option<i32>,
+    pub current_init_root: i32,
+    pub active_globals: Vec<u32>,
+    pub service_metadata: BTreeMap<String, String>,
+    pub build_information: BTreeMap<String, String>,
 }
 
 impl StoreState {
@@ -92,7 +103,7 @@ impl StoreState {
         let line_indices = manifest
             .sources
             .iter()
-            .filter_map(|s| LineIndex::new(&s.text).ok().map(|idx| (s.id, idx)))
+            .map(|s| (s.id, SourceLines::Ranges(s.lines.clone())))
             .collect();
         Self {
             limits,
@@ -109,19 +120,27 @@ impl StoreState {
             captured_diags: Vec::new(),
             debug_events: Vec::new(),
             last_json_blame: None,
+            current_init_root: -1,
+            active_globals: Vec::new(),
+            service_metadata: BTreeMap::new(),
+            build_information: BTreeMap::new(),
         }
     }
 
-    pub fn push_error(&mut self, message: impl Into<String>, loc_val: i64) {
+    pub fn push_diag(&mut self, severity: i32, message: impl Into<String>, locs: Vec<i64>) {
         self.diagnostics.push(DiagRecord {
-            severity: 0,
+            severity,
             message: message.into(),
-            locs: if loc_val != 0 { vec![loc_val] } else { vec![] },
+            locs,
+            init_root: (self.current_init_root >= 0).then_some(self.current_init_root as u32),
         });
     }
 
+    pub fn push_error(&mut self, message: impl Into<String>, loc_val: i64) {
+        self.push_diag(0, message, if loc_val != 0 { vec![loc_val] } else { vec![] });
+    }
+
     pub fn record_json_blame(&mut self, message: String, call_loc: i64, subj_loc: i64) {
-        let id = self.blames.len() as i32;
         let locs = if subj_loc != 0 && subj_loc != call_loc {
             vec![call_loc, subj_loc]
         } else if call_loc != 0 {
@@ -130,7 +149,7 @@ impl StoreState {
             vec![]
         };
         self.blames.push(BlameRecord { message, locs });
-        self.last_json_blame = Some(id);
+        self.last_json_blame = Some(self.blames.len() as i32);
     }
 }
 
@@ -182,6 +201,17 @@ pub fn new_store(
             FieldType::new(Mutability::Const, StorageType::ValType(ValType::F64)),
         ],
     )?;
+    let bool_ty = StructType::new(
+        engine,
+        [
+            FieldType::new(Mutability::Const, StorageType::ValType(ValType::I64)),
+            FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32)),
+        ],
+    )?;
+    let unit_ty = StructType::new(
+        engine,
+        [FieldType::new(Mutability::Const, StorageType::ValType(ValType::I64))],
+    )?;
     let str_ty = StructType::new(
         engine,
         [
@@ -203,6 +233,8 @@ pub fn new_store(
         any_arr: Arc::new(ArrayRefPre::new(&mut store, any_arr_ty)),
         int_struct: Arc::new(StructRefPre::new(&mut store, int_ty)),
         float_struct: Arc::new(StructRefPre::new(&mut store, float_ty)),
+        bool_struct: Arc::new(StructRefPre::new(&mut store, bool_ty)),
+        unit_struct: Arc::new(StructRefPre::new(&mut store, unit_ty)),
         str_struct: Arc::new(StructRefPre::new(&mut store, str_ty.clone())),
         bytes_val_struct: Arc::new(StructRefPre::new(&mut store, str_ty)),
     };
@@ -259,24 +291,25 @@ pub fn read_str_ref(
 }
 
 pub fn alloc_byte_array_ref(
-    caller: &mut Caller<'_, StoreState>,
+    mut store: impl AsContextMut<Data = StoreState>,
     bytes: &[u8],
 ) -> wasmtime::Result<Rooted<ArrayRef>> {
-    let pre = Arc::clone(&caller.data().host_pres.as_ref().unwrap().bytes_arr);
+    let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().bytes_arr);
     let elems: Vec<Val> = bytes.iter().map(|&b| Val::I32(i32::from(b))).collect();
-    ArrayRef::new_fixed(caller, &pre, &elems)
+    ArrayRef::new_fixed(store.as_context_mut(), &pre, &elems)
 }
 
 pub fn alloc_str_ref(
-    caller: &mut Caller<'_, StoreState>,
+    mut store: impl AsContextMut<Data = StoreState>,
     loc_val: i64,
     bytes: &[u8],
 ) -> wasmtime::Result<Rooted<StructRef>> {
-    let pre = Arc::clone(&caller.data().host_pres.as_ref().unwrap().str_struct);
-    let arr = alloc_byte_array_ref(caller, bytes)?;
+    let mut ctx = store.as_context_mut();
+    let pre = Arc::clone(&ctx.data().host_pres.as_ref().unwrap().str_struct);
+    let arr = alloc_byte_array_ref(ctx.as_context_mut(), bytes)?;
     let len = i32::try_from(bytes.len())?;
     StructRef::new(
-        caller,
+        ctx.as_context_mut(),
         &pre,
         &[
             Val::I64(loc_val),
@@ -288,15 +321,22 @@ pub fn alloc_str_ref(
 }
 
 pub fn alloc_bytes_val_ref(
-    caller: &mut Caller<'_, StoreState>,
+    mut store: impl AsContextMut<Data = StoreState>,
     loc_val: i64,
     bytes: &[u8],
 ) -> wasmtime::Result<Rooted<StructRef>> {
-    let pre = Arc::clone(&caller.data().host_pres.as_ref().unwrap().bytes_val_struct);
-    let arr = alloc_byte_array_ref(caller, bytes)?;
+    let mut ctx = store.as_context_mut();
+    let pre = Arc::clone(
+        &ctx.data()
+            .host_pres
+            .as_ref()
+            .unwrap()
+            .bytes_val_struct,
+    );
+    let arr = alloc_byte_array_ref(ctx.as_context_mut(), bytes)?;
     let len = i32::try_from(bytes.len())?;
     StructRef::new(
-        caller,
+        ctx.as_context_mut(),
         &pre,
         &[
             Val::I64(loc_val),
@@ -308,99 +348,46 @@ pub fn alloc_bytes_val_ref(
 }
 
 pub fn alloc_int_ref(
-    caller: &mut Caller<'_, StoreState>,
+    mut store: impl AsContextMut<Data = StoreState>,
     loc_val: i64,
     val: i64,
 ) -> wasmtime::Result<Rooted<StructRef>> {
-    let pre = Arc::clone(&caller.data().host_pres.as_ref().unwrap().int_struct);
-    StructRef::new(caller, &pre, &[Val::I64(loc_val), Val::I64(val)])
+    let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().int_struct);
+    StructRef::new(store.as_context_mut(), &pre, &[Val::I64(loc_val), Val::I64(val)])
 }
 
 pub fn alloc_float_ref(
-    caller: &mut Caller<'_, StoreState>,
+    mut store: impl AsContextMut<Data = StoreState>,
     loc_val: i64,
     val: f64,
 ) -> wasmtime::Result<Rooted<StructRef>> {
-    let pre = Arc::clone(&caller.data().host_pres.as_ref().unwrap().float_struct);
-    StructRef::new(caller, &pre, &[Val::I64(loc_val), Val::F64(val.to_bits())])
+    let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().float_struct);
+    StructRef::new(
+        store.as_context_mut(),
+        &pre,
+        &[Val::I64(loc_val), Val::F64(val.to_bits())],
+    )
 }
 
-fn render_fmt(nodes: &[FmtNode], id: u32, out: &mut String) {
-    let mut pieces = Vec::new();
-    let mut work = vec![id];
-    while let Some(cur) = work.pop() {
-        match &nodes[cur as usize] {
-            FmtNode::Empty => {}
-            FmtNode::Str(prev, s) => {
-                pieces.push(FmtPiece::Str(s));
-                if *prev != 0 {
-                    work.push(*prev);
-                }
-            }
-            FmtNode::Int(prev, n) => {
-                pieces.push(FmtPiece::Int(*n));
-                if *prev != 0 {
-                    work.push(*prev);
-                }
-            }
-            FmtNode::Float(prev, f, json_mode) => {
-                pieces.push(FmtPiece::Float(*f, *json_mode));
-                if *prev != 0 {
-                    work.push(*prev);
-                }
-            }
-            FmtNode::JsonStr(prev, s) => {
-                pieces.push(FmtPiece::JsonStr(s));
-                if *prev != 0 {
-                    work.push(*prev);
-                }
-            }
-            FmtNode::Concat(prev, other) => {
-                if *prev != 0 {
-                    work.push(*prev);
-                }
-                work.push(*other);
-            }
-        }
-    }
-    for piece in pieces.into_iter().rev() {
-        match piece {
-            FmtPiece::Str(s) => out.push_str(s),
-            FmtPiece::Int(n) => write!(out, "{n}").unwrap(),
-            FmtPiece::Float(f, _json_mode) => write!(out, "{f}").unwrap(),
-            FmtPiece::JsonStr(s) => quoted(out, s).unwrap(),
-        }
-    }
+pub fn alloc_bool_ref(
+    mut store: impl AsContextMut<Data = StoreState>,
+    loc_val: i64,
+    val: bool,
+) -> wasmtime::Result<Rooted<StructRef>> {
+    let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().bool_struct);
+    StructRef::new(
+        store.as_context_mut(),
+        &pre,
+        &[Val::I64(loc_val), Val::I32(i32::from(val))],
+    )
 }
 
-enum FmtPiece<'a> {
-    Str(&'a str),
-    Int(i64),
-    Float(f64, bool),
-    JsonStr(&'a str),
-}
-
-fn hash_fmt(nodes: &[FmtNode], id: u32) -> [u8; 32] {
-    let mut rendered = String::new();
-    render_fmt(nodes, id, &mut rendered);
-    let mut ctx = telora_sha256::Context::default();
-    ctx.update(rendered.as_bytes());
-    ctx.finish()
-}
-
-fn error_code_message(code: i32) -> &'static str {
-    match code {
-        ERROR_OVERFLOW => "integer overflow",
-        ERROR_DIVISION => "division by zero",
-        ERROR_CYCLE => "cyclic global initialization",
-        ERROR_INDEX => "index out of bounds",
-        ERROR_KEY => "dictionary key is absent",
-        ERROR_MATCH => "non-exhaustive match",
-        ERROR_DATA => "data module has no value",
-        ERROR_UNINITIALIZED_CALL => "called uninitialized function",
-        ERROR_UNINITIALIZED_FUNCTION => "referenced uninitialized function",
-        _ => "runtime error",
-    }
+pub fn alloc_unit_ref(
+    mut store: impl AsContextMut<Data = StoreState>,
+    loc_val: i64,
+) -> wasmtime::Result<Rooted<StructRef>> {
+    let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().unit_struct);
+    StructRef::new(store.as_context_mut(), &pre, &[Val::I64(loc_val)])
 }
 
 pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
@@ -421,7 +408,22 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         "telora_host",
         "fail_code",
         |mut caller: Caller<'_, StoreState>, loc_val: i64, code: i32| {
-            caller.data_mut().push_error(error_code_message(code), loc_val);
+            let msg = if code == ERROR_CYCLE && !caller.data().active_globals.is_empty() {
+                let st = caller.data();
+                let chain: Vec<&str> = st
+                    .active_globals
+                    .iter()
+                    .filter_map(|&idx| st.manifest.globals.get(idx as usize).map(|g| g.name.as_str()))
+                    .collect();
+                if chain.is_empty() {
+                    error_code_message(code).to_owned()
+                } else {
+                    format!("{}: {}", error_code_message(code), chain.join(" -> "))
+                }
+            } else {
+                error_code_message(code).to_owned()
+            };
+            caller.data_mut().push_error(msg, loc_val);
             Ok(())
         },
     )?;
@@ -432,11 +434,8 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         |mut caller: Caller<'_, StoreState>, loc_val: i64, arr: Rooted<ArrayRef>, s: i32, e: i32| {
             let bytes = read_bytes_slice(&mut caller, &arr, s, e)?;
             let msg = String::from_utf8(bytes)?;
-            caller.data_mut().diagnostics.push(DiagRecord {
-                severity: 1,
-                message: msg,
-                locs: if loc_val != 0 { vec![loc_val] } else { vec![] },
-            });
+            let locs = if loc_val != 0 { vec![loc_val] } else { vec![] };
+            caller.data_mut().push_diag(1, msg, locs);
             Ok(())
         },
     )?;
@@ -447,10 +446,9 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         |mut caller: Caller<'_, StoreState>, loc_val: i64, arr: Rooted<ArrayRef>, s: i32, e: i32| -> wasmtime::Result<i32> {
             let bytes = read_bytes_slice(&mut caller, &arr, s, e)?;
             let message = String::from_utf8(bytes)?;
-            let id = i32::try_from(caller.data().blames.len())?;
             let locs = if loc_val != 0 { vec![loc_val] } else { vec![] };
             caller.data_mut().blames.push(BlameRecord { message, locs });
-            Ok(id)
+            Ok(i32::try_from(caller.data().blames.len())?)
         },
     )?;
 
@@ -459,7 +457,8 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         "blame_add_subject",
         |mut caller: Caller<'_, StoreState>, id: i32, subj_loc: i64| {
             if subj_loc != 0
-                && let Some(rec) = caller.data_mut().blames.get_mut(id as usize)
+                && let Some(idx) = (id as usize).checked_sub(1)
+                && let Some(rec) = caller.data_mut().blames.get_mut(idx)
             {
                 rec.locs.push(subj_loc);
             }
@@ -469,13 +468,18 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
     linker.func_wrap(
         "telora_host",
         "blame_raise",
-        |mut caller: Caller<'_, StoreState>, id: i32| {
-            if let Some(rec) = caller.data().blames.get(id as usize).cloned() {
-                caller.data_mut().diagnostics.push(DiagRecord {
-                    severity: 0,
-                    message: rec.message,
-                    locs: rec.locs,
-                });
+        |mut caller: Caller<'_, StoreState>, call_loc: i64, id: i32| {
+            if let Some(idx) = (id as usize).checked_sub(1)
+                && let Some(rec) = caller.data().blames.get(idx).cloned()
+            {
+                let locs = if call_loc != 0 {
+                    let mut out = vec![call_loc];
+                    out.extend(rec.locs.into_iter().skip(1));
+                    out
+                } else {
+                    rec.locs
+                };
+                caller.data_mut().push_diag(0, rec.message, locs);
             }
         },
     )?;
@@ -484,10 +488,9 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         "telora_host",
         "blame_message",
         |mut caller: Caller<'_, StoreState>, id: i32, loc_val: i64| -> wasmtime::Result<Rooted<StructRef>> {
-            let msg = caller
-                .data()
-                .blames
-                .get(id as usize)
+            let msg = (id as usize)
+                .checked_sub(1)
+                .and_then(|idx| caller.data().blames.get(idx))
                 .map(|b| b.message.clone())
                 .unwrap_or_default();
             alloc_str_ref(&mut caller, loc_val, msg.as_bytes())
@@ -500,15 +503,13 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         |mut caller: Caller<'_, StoreState>, id: i32, arr: Rooted<ArrayRef>, s: i32, e: i32, _loc: i64| -> wasmtime::Result<i32> {
             let bytes = read_bytes_slice(&mut caller, &arr, s, e)?;
             let message = String::from_utf8(bytes)?;
-            let locs = caller
-                .data()
-                .blames
-                .get(id as usize)
+            let locs = (id as usize)
+                .checked_sub(1)
+                .and_then(|idx| caller.data().blames.get(idx))
                 .map(|b| b.locs.clone())
                 .unwrap_or_default();
-            let next_id = i32::try_from(caller.data().blames.len())?;
             caller.data_mut().blames.push(BlameRecord { message, locs });
-            Ok(next_id)
+            Ok(i32::try_from(caller.data().blames.len())?)
         },
     )?;
 
@@ -591,16 +592,46 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
          expr_arr: Rooted<ArrayRef>,
          es: i32,
          ee: i32,
-         val_str: Rooted<StructRef>| -> wasmtime::Result<()> {
-            let msg = String::from_utf8(read_bytes_slice(&mut caller, &msg_arr, ms, me)?)?;
+         val: Option<Rooted<AnyRef>>,
+         ty_id: i32| -> wasmtime::Result<()> {
+            let message = if ms < 0 {
+                None
+            } else {
+                Some(String::from_utf8(read_bytes_slice(&mut caller, &msg_arr, ms, me)?)?)
+            };
             let expr = String::from_utf8(read_bytes_slice(&mut caller, &expr_arr, es, ee)?)?;
-            let val = read_str_ref(&mut caller, &val_str)?;
-            caller.data_mut().debug_events.push(format!(
-                "{}:{}:{}",
-                loc_val,
-                if msg.is_empty() { expr } else { msg },
-                val
-            ));
+            let repr = match (val, u32::try_from(ty_id)) {
+                (Some(any_ref), Ok(tid)) => {
+                    let types = std::mem::take(&mut caller.data_mut().manifest.types);
+                    let decoded =
+                        crate::output::decode_anyref_types(&mut caller, &types, tid, any_ref);
+                    caller.data_mut().manifest.types = types;
+                    decoded?.to_string()
+                }
+                _ => "<null>".to_owned(),
+            };
+            let (src_id, start_off, _) = loc::unpack(loc_val);
+            let module = caller
+                .data()
+                .manifest
+                .sources
+                .iter()
+                .find(|s| s.id == src_id)
+                .map(|s| s.module.clone().unwrap_or_else(|| s.name.clone()))
+                .unwrap_or_default();
+            let line = caller
+                .data()
+                .line_indices
+                .iter()
+                .find(|(id, _)| *id == src_id)
+                .map_or(0, |(_, idx)| idx.line_col(start_off).0 + 1);
+            caller.data_mut().debug_events.push(GcDebugEvent {
+                name: expr,
+                repr,
+                module,
+                line,
+                message,
+            });
             Ok(())
         },
     )?;
@@ -746,7 +777,9 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
             let sa = String::from_utf8(read_bytes_slice(&mut caller, &a, as_, ae)?)?;
             let ssep = String::from_utf8(read_bytes_slice(&mut caller, &sep, ss, se)?)?;
             let parts: Vec<&str> = if mode == 1 {
-                sa.lines().collect()
+                sa.split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                    .collect()
             } else {
                 sa.split(&ssep).collect()
             };
@@ -968,10 +1001,7 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         "telora_host",
         "fmt_eq",
         |caller: Caller<'_, StoreState>, a: i32, b: i32| -> i32 {
-            if a == b {
-                return 1;
-            }
-            i32::from(hash_fmt(&caller.data().fmts, a as u32) == hash_fmt(&caller.data().fmts, b as u32))
+            i32::from(fmt_nodes_eq(&caller.data().fmts, a as u32, b as u32))
         },
     )?;
 
@@ -984,11 +1014,12 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
          e: i32,
          loc_val: i64| -> wasmtime::Result<Option<Rooted<ArrayRef>>> {
             let src = String::from_utf8(read_bytes_slice(&mut caller, &arr, s, e)?)?;
-            let Ok(parts) = scan_fmt_template(&src) else {
-                caller
-                    .data_mut()
-                    .push_error("invalid Display template string", loc_val);
-                return Ok(None);
+            let parts = match scan_fmt_template(&src) {
+                Ok(parts) => parts,
+                Err(msg) => {
+                    caller.data_mut().push_error(msg, loc_val);
+                    return Ok(None);
+                }
             };
             let mut vals = Vec::with_capacity(parts.len());
             for p in parts {
@@ -1016,7 +1047,9 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
                     Ok(id)
                 }
                 Err(err) => {
-                    caller.data_mut().push_error(err.to_string(), loc_val);
+                    caller
+                        .data_mut()
+                        .push_error(format!("invalid regular expression: {err}"), loc_val);
                     Ok(-1)
                 }
             }
@@ -1280,17 +1313,18 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
     linker.func_wrap(
         "telora_host",
         "source_coords",
-        |caller: Caller<'_, StoreState>, packed_loc: i64, is_end: i32| -> i64 {
+        |caller: Caller<'_, StoreState>, packed_loc: i64, kind: i32| -> i64 {
             let (src, start, end) = loc::unpack(packed_loc);
-            let pt = if is_end != 0 { end } else { start };
-            if let Some((_, idx)) = caller.data().line_indices.iter().find(|(id, _)| *id == src) {
-                let coords = idx.point(pt);
-                let line = (coords >> 32) as u32;
-                let off = coords as u32;
-                (((line as i64) + 1) << 32) | (off as i64 & 0xffff_ffff)
-            } else {
-                pt as i64
+            let pt = if kind >= 2 { end } else { start };
+            if kind == 1 || kind == 3 {
+                return pt as i64;
             }
+            caller
+                .data()
+                .line_indices
+                .iter()
+                .find(|(id, _)| *id == src)
+                .map_or(0, |(_, idx)| idx.line_col(pt).0 as i64)
         },
     )?;
 
@@ -1302,111 +1336,163 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         },
     )?;
 
-    Ok(linker)
-}
-
-fn scan_fmt_template(source: &str) -> Result<Vec<String>, ()> {
-    let mut parts = Vec::new();
-    let mut chars = source.char_indices().peekable();
-    let mut start = 0;
-    let mut cur_lit = String::new();
-    while let Some((index, ch)) = chars.next() {
-        if !matches!(ch, '{' | '}') {
-            continue;
-        }
-        cur_lit.push_str(&source[start..index]);
-        if chars.peek().is_some_and(|&(_, next)| next == ch) {
-            chars.next();
-            cur_lit.push(ch);
-            start = index + 2;
-        } else if ch == '{' {
-            let end = loop {
-                match chars.next() {
-                    Some((end, '}')) => break end,
-                    Some((_, '{')) | None => return Err(()),
-                    Some(_) => {}
+    linker.func_wrap(
+        "telora_host",
+        "service_reply",
+        |mut caller: Caller<'_, StoreState>,
+         payload: Rooted<StructRef>,
+         is_err: i32,
+         diags: Option<Rooted<AnyRef>>,
+         diags_ty: i32,
+         call_loc: i64| -> wasmtime::Result<Rooted<StructRef>> {
+            let payload_str = read_str_ref(&mut caller, &payload)?;
+            let diags_json = match (diags, u32::try_from(diags_ty)) {
+                (Some(any_ref), Ok(tid)) => {
+                    let types = std::mem::take(&mut caller.data_mut().manifest.types);
+                    let value_type = caller.data().manifest.value_type;
+                    let decoded =
+                        crate::output::decode_anyref_types(&mut caller, &types, tid, any_ref);
+                    let json = decoded.and_then(|v| {
+                        crate::output::gc_value_to_serde_json_types(&v, &types, value_type, tid)
+                            .map_err(|e| wasmtime::format_err!("{e}"))
+                    });
+                    caller.data_mut().manifest.types = types;
+                    serde_json::to_string(&json?)?
                 }
+                _ => "[]".to_owned(),
             };
-            let field = &source[index + 1..end];
-            if field.is_empty()
-                || field.starts_with(|c: char| c.is_ascii_digit())
-                || !field.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+            let reply = format!(
+                "{{\"schema\":\"telora.service/v1\",\"ok\":{payload_str},\"error\":{},\"diagnostics\":{diags_json}}}",
+                is_err != 0
+            );
+            alloc_str_ref(&mut caller, call_loc, reply.as_bytes())
+        },
+    )?;
+
+    linker.func_wrap(
+        "telora_host",
+        "publish_info",
+        |mut caller: Caller<'_, StoreState>,
+         kind: i32,
+         name: Rooted<StructRef>,
+         value: Rooted<StructRef>| -> wasmtime::Result<i32> {
+            let name_str = read_str_ref(&mut caller, &name)?;
+            let value_str = read_str_ref(&mut caller, &value)?;
+            if name_str.is_empty() {
+                return Ok(0);
+            }
+            let map = if kind == 0 {
+                &mut caller.data_mut().service_metadata
+            } else {
+                &mut caller.data_mut().build_information
+            };
+            if map.contains_key(&name_str) {
+                return Ok(0);
+            }
+            map.insert(name_str, value_str);
+            Ok(1)
+        },
+    )?;
+
+    linker.func_wrap(
+        "telora_host",
+        "blame_warn",
+        |mut caller: Caller<'_, StoreState>, call_loc: i64, id: i32| {
+            if let Some(idx) = (id as usize).checked_sub(1)
+                && let Some(rec) = caller.data().blames.get(idx).cloned()
             {
-                return Err(());
+                let locs = if call_loc != 0 {
+                    let mut out = vec![call_loc];
+                    out.extend(rec.locs.into_iter().skip(1));
+                    out
+                } else {
+                    rec.locs
+                };
+                caller.data_mut().push_diag(1, rec.message, locs);
             }
-            parts.push(core::mem::take(&mut cur_lit));
-            parts.push(field.into());
-            start = end + 1;
-        } else {
-            return Err(());
-        }
-    }
-    cur_lit.push_str(&source[start..]);
-    parts.push(cur_lit);
-    Ok(parts)
-}
+        },
+    )?;
 
-fn normalize_lexical_path(input: &str) -> String {
-    let mut output = Vec::with_capacity(input.len() + 1);
-    let absolute = input.starts_with('/');
-    if absolute {
-        output.push(b'/');
-    }
-    for component in input.split('/') {
-        if component.is_empty() || component == "." {
-            continue;
-        }
-        if component == ".." {
-            let start = output
-                .iter()
-                .rposition(|&b| b == b'/')
-                .map_or(0, |i| i + 1);
-            if start < output.len() && &output[start..] != b".." {
-                let next_len = start.saturating_sub(1).max(usize::from(absolute));
-                output.truncate(next_len);
-                continue;
+    linker.func_wrap(
+        "telora_host",
+        "set_init_root",
+        |mut caller: Caller<'_, StoreState>, idx: i32| {
+            caller.data_mut().current_init_root = idx;
+        },
+    )?;
+
+    linker.func_wrap(
+        "telora_host",
+        "global_enter",
+        |mut caller: Caller<'_, StoreState>, idx: i32| {
+            if let Ok(u) = u32::try_from(idx) {
+                caller.data_mut().active_globals.push(u);
             }
-            if absolute {
-                continue;
+        },
+    )?;
+
+    linker.func_wrap("telora_host", "global_leave", |mut caller: Caller<'_, StoreState>| {
+        caller.data_mut().active_globals.pop();
+    })?;
+
+    linker.func_wrap(
+        "telora_host",
+        "regex_check_fields",
+        |mut caller: Caller<'_, StoreState>,
+         loc_val: i64,
+         id: i32,
+         arr: Rooted<ArrayRef>| -> wasmtime::Result<i32> {
+            let elems: Vec<Val> = arr.elems(&mut caller)?.collect();
+            let mut expected = std::collections::BTreeSet::new();
+            for v in elems {
+                if let Some(any) = v.anyref().flatten()
+                    && let Ok(sref) = any.unwrap_struct(&caller)
+                {
+                    expected.insert(read_str_ref(&mut caller, &sref)?);
+                }
             }
-        }
-        if !output.is_empty() && *output.last().unwrap() != b'/' {
-            output.push(b'/');
-        }
-        output.extend_from_slice(component.as_bytes());
-    }
-    if output.is_empty() {
-        return ".".into();
-    }
-    String::from_utf8(output).unwrap()
-}
+            let captured: Option<std::collections::BTreeSet<String>> = caller
+                .data()
+                .regexes
+                .get(id as usize)
+                .map(|re| re.capture_names().flatten().map(str::to_owned).collect());
+            if captured.as_ref() == Some(&expected) {
+                Ok(1)
+            } else {
+                    caller
+                        .data_mut()
+                        .push_error("captures must match struct fields", loc_val);
+                    Ok(0)
+                }
+            },
+        )?;
 
-fn uri_encode(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::new();
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 15) as usize] as char);
-        }
-    }
-    out
-}
+    linker.func_wrap(
+        "telora_host",
+        "fmt_concat",
+        |mut caller: Caller<'_, StoreState>,
+         s_arr: Rooted<ArrayRef>,
+         s_start: i32,
+         s_len: i32,
+         f_arr: Rooted<ArrayRef>,
+         f_start: i32,
+         f_len: i32| -> wasmtime::Result<i32> {
+            let mut strings = Vec::with_capacity(s_len.max(0) as usize);
+            for i in 0..s_len.max(0) as u32 {
+                let sref = s_arr.get(&mut caller, s_start as u32 + i)?.unwrap_anyref().unwrap().unwrap_struct(&caller)?;
+                strings.push(read_str_ref(&mut caller, &sref)?);
+            }
+            let mut items = Vec::with_capacity(f_len.max(0) as usize);
+            for i in 0..f_len.max(0) as u32 {
+                let fref = f_arr.get(&mut caller, f_start as u32 + i)?.unwrap_anyref().unwrap().unwrap_struct(&caller)?;
+                let fid = fref.field(&mut caller, 1)?.unwrap_i32() as u32;
+                items.push(fid);
+            }
+            let id = i32::try_from(caller.data().fmts.len())?;
+            caller.data_mut().fmts.push(FmtNode::Template(strings, items));
+            Ok(id)
+        },
+    )?;
 
-fn uri_decode(input: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut bytes = input.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = (bytes.next()? as char).to_digit(16)?;
-            let lo = (bytes.next()? as char).to_digit(16)?;
-            out.push((hi * 16 + lo) as u8);
-        } else {
-            out.push(b);
-        }
-    }
-    String::from_utf8(out).ok()
+    Ok(linker)
 }

@@ -121,10 +121,82 @@ pub(crate) fn run(context: PathBuf, name: &str, pattern: Option<&str>) -> Result
             );
         }
     };
-    let config = crate::execution_config();
-    let (mut session, plan) = compiled;
-    if let Err(diagnostics) =
-        crate::wasm_cli::initialize_diagnostics(&mut session, &inventory, &mut mir.sources)
+    let ((engine, compiled, config), plan) = compiled;
+    let mut testing = telora_wasm_gc::testing::GcTestSession::new(&engine, compiled)?;
+    let data_owned = match crate::wasm_cli::prepare_data_inputs(
+        &testing.compiled.manifest,
+        &inventory,
+        &mut mir.sources,
+    ) {
+        Ok(d) => d,
+        Err(diagnostics) => {
+            return emit_report(
+                &root,
+                &mir.sources,
+                TestReport {
+                    diagnostics,
+                    aborted: true,
+                    ..Default::default()
+                },
+                warnings,
+            );
+        }
+    };
+    let data_refs = crate::wasm_cli::data_inputs_as_gc(&data_owned);
+    if let Err(message) = testing.inject_json_data(&data_refs) {
+        return emit_report(
+            &root,
+            &mir.sources,
+            TestReport {
+                diagnostics: vec![crate::wasm_cli::error(message)],
+                aborted: true,
+                ..Default::default()
+            },
+            warnings,
+        );
+    }
+    let init_gc_diags = testing.initialize_roots()?;
+    let diagnostics = {
+        let converted = {
+            let events = testing.take_debug_events();
+            if let Err(e) = events.into_iter().try_for_each(|ev| {
+                eprintln!("{}", serde_json::to_string(&ev).map_err(|e| e.to_string())?);
+                Ok::<(), String>(())
+            }) {
+                return Err(e);
+            }
+            init_gc_diags
+        };
+        converted
+            .into_iter()
+            .map(|event| {
+                let sev = match event.severity {
+                    0 => telora_core::source::Severity::Error,
+                    1 => telora_core::source::Severity::Warning,
+                    _ => telora_core::source::Severity::Info,
+                };
+                let mut d = crate::wasm_cli::error(event.message);
+                d.severity = sev;
+                for loc in event.locs {
+                    if let Some(f) = mir.sources.files().find(|f| f.name.as_ref() == loc.source)
+                        && let Ok(range) =
+                            telora_core::source::TextRange::new(loc.start.offset, loc.end.offset)
+                        && f.text().slice(range).is_ok()
+                    {
+                        d.locs.push(telora_core::Loc {
+                            source: f.id(),
+                            start: loc.start.offset,
+                            end: loc.end.offset,
+                        });
+                    }
+                }
+                d
+            })
+            .collect::<Vec<_>>()
+    };
+    if diagnostics
+        .iter()
+        .any(|d| d.severity == telora_core::source::Severity::Error)
     {
         return emit_report(
             &root,
@@ -137,12 +209,11 @@ pub(crate) fn run(context: PathBuf, name: &str, pattern: Option<&str>) -> Result
             warnings,
         );
     }
-    let diagnostics = crate::wasm_cli::check_diagnostics(&session, &mir.sources, Ok(()));
     let mut host = FileTestHost {
         workspace: inventory.workspace().ok_or("test requires a workspace")?,
     };
     let mut report = crate::wasm_cli::testing::run(
-        session,
+        testing,
         plan,
         &mut mir.sources,
         TestContext {

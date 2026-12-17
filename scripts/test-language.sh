@@ -33,6 +33,12 @@ case_checks=()
 for testee in "${testees[@]}"; do
     relative=${testee#"$workspace/src/"}
     case_id=${relative%/testee.telora}
+    # JSON-only scope (RFC 0324): exclude TOML/YAML parsing fixtures (and mixed test/decode-errors).
+    case "$case_id" in
+        check/diag-data-toml|test/toml-state-machine|test/yaml-state-machine|test/codec-schema|test/data-modules|test/fixtures|test/runtime-data|test/decode-errors)
+            continue
+            ;;
+    esac
     checker="$workspace/src/$case_id/check.telora"
     expected="$workspace/src/$case_id/expected.txt"
     cases+=("$case_id")

@@ -339,15 +339,11 @@ fn static_mir_eval_imports_data_after_static_solving() {
         use std::value::{ Value };
         data j = import(json) "./input.json";
         data again = import(json) "./input.json";
-        data y = import(yaml) "./input.yaml";
-        data t = import(toml) "./input.toml";
-        pub def answer: Value = Value.Object({ "j": j, "again": again, "y": y, "t": t });
+        pub def answer: Value = Value.Object({ "j": j, "again": again });
     "#,
     )
     .unwrap();
     fs::write(cwd.join("src/input.json"), r#"{"x":[1,true,null]}"#).unwrap();
-    fs::write(cwd.join("src/input.yaml"), "x: 2\n").unwrap();
-    fs::write(cwd.join("src/input.toml"), "x = 3\n").unwrap();
     let output = telora(&cwd)
         .args(["eval", "@src/main:answer"])
         .output()
@@ -360,7 +356,7 @@ fn static_mir_eval_imports_data_after_static_solving() {
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         serde_json::json!({
-            "j": {"x":[1,true,null]}, "again": {"x":[1,true,null]}, "y":{"x":2}, "t":{"x":3}
+            "j": {"x":[1,true,null]}, "again": {"x":[1,true,null]}
         })
     );
     fs::write(
@@ -399,10 +395,7 @@ fn static_mir_eval_imports_data_after_static_solving() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let output = telora(&cwd)
-        .args(["run", "@src/main", "--serve", "stdio+jsonl://"])
-        .output()
-        .unwrap();
+    let output = execute_value(&cwd, "run", "@src/main");
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("input.json"));

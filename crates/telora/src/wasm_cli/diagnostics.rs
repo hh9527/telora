@@ -1,120 +1,78 @@
-use telora_core::{Diagnostic, SourceDatabase, source::Severity};
-use telora_wasm::session::Session;
+use telora_core::{
+    Diagnostic, Loc, SourceDatabase,
+    source::{Severity, TextRange},
+};
+use telora_wasm_gc::{GcDebugEvent, GcDiagnostic, GcInitOrigin, GcSourceLoc};
 
-pub(super) fn location(sources: &SourceDatabase, words: [u32; 5]) -> Option<telora_core::Loc> {
-    if words[1] == 0 || words[3] == 0 {
+pub(super) fn source_loc(sources: &SourceDatabase, loc: &GcSourceLoc) -> Option<Loc> {
+    let file = sources
+        .files()
+        .find(|f| f.name.as_ref() == loc.source)?;
+    let range = TextRange::new(loc.start.offset, loc.end.offset).ok()?;
+    if file.text().slice(range).is_err() {
         return None;
     }
-    let mut words = words;
-    words[1] -= 1;
-    words[3] -= 1;
-    sources
-        .files()
-        .find(|file| file.id().get() == words[0])
-        .and_then(|file| file.byte_location(telora_core::source::SourceCoordinates(words)))
+    Some(Loc {
+        source: file.id(),
+        start: loc.start.offset,
+        end: loc.end.offset,
+    })
 }
 
-/// Convert Guest protocol coordinates for the CLI renderer; no data parsing.
-pub(super) fn parsed(
-    events: serde_json::Value,
+pub(super) fn convert(events: Vec<GcDiagnostic>, sources: &SourceDatabase) -> Vec<Diagnostic> {
+    convert_with_origins(events, sources)
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect()
+}
+
+pub(super) fn convert_with_origins(
+    events: Vec<GcDiagnostic>,
     sources: &SourceDatabase,
-) -> Result<Vec<Diagnostic>, String> {
-    let number = |value: &serde_json::Value| {
-        value
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "invalid diagnostic coordinate".to_owned())
-    };
-    let text = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "invalid diagnostic text".to_owned())
-    };
-    let array = events.as_array().ok_or("invalid diagnostic array")?;
-    let mut result = Vec::new();
-    for event in array {
-        let mut diagnostic = super::error(text(&event["message"])?);
-        diagnostic.severity = match event["severity"].as_str() {
-            Some("Error") => Severity::Error,
-            Some("Warning") => Severity::Warning,
-            Some("Info") => Severity::Info,
-            _ => return Err("invalid diagnostic severity".into()),
-        };
-        for loc in event["locs"].as_array().ok_or("invalid diagnostic locs")? {
-            let range = loc;
-            let name = text(&range["source"])?;
-            let file = sources
-                .files()
-                .find(|file| file.name.as_ref() == name)
-                .ok_or("unknown diagnostic source")?;
-            let coordinates = [
-                file.id().get(),
-                number(&range["start"]["line"])?,
-                number(&range["start"]["offset"])?,
-                number(&range["end"]["line"])?,
-                number(&range["end"]["offset"])?,
-            ];
-            diagnostic
-                .locs
-                .push(location(sources, coordinates).ok_or("invalid diagnostic range")?);
-        }
-        result.push(diagnostic);
-    }
-    Ok(result)
+) -> Vec<(Diagnostic, Option<GcInitOrigin>)> {
+    events
+        .into_iter()
+        .map(|event| {
+            let severity = match event.severity {
+                0 => Severity::Error,
+                1 => Severity::Warning,
+                _ => Severity::Info,
+            };
+            let mut diag = match event.locs.first().and_then(|l| source_loc(sources, l)) {
+                Some(loc) => Diagnostic::error(&event.message, loc),
+                None => super::error(&event.message),
+            };
+            diag.severity = severity;
+            for subject in event.locs.iter().skip(1) {
+                if let Some(loc) = source_loc(sources, subject) {
+                    diag.locs.push(loc);
+                }
+            }
+            (diag, event.initialization)
+        })
+        .collect()
 }
 
-fn debug(session: &Session) -> Result<(), String> {
-    for event in session.take_debug_events()? {
+pub(super) fn emit_debug_events(events: &[GcDebugEvent]) -> Result<(), String> {
+    for event in events {
         eprintln!(
             "{}",
-            serde_json::to_string(&event).map_err(|e| e.to_string())?
+            serde_json::to_string(event).map_err(|e| e.to_string())?
         );
     }
     Ok(())
 }
 
-pub(super) fn collect(
-    session: &Session,
+pub(super) fn finish_outcome<T>(
+    diagnostics: &[Diagnostic],
     sources: &SourceDatabase,
-) -> Result<Vec<Diagnostic>, String> {
-    debug(session)?;
-    Ok(convert(session.diagnostics()?, sources))
-}
-
-pub(super) fn convert(
-    events: Vec<telora_wasm::diagnostic_output::Diagnostic>,
-    sources: &SourceDatabase,
-) -> Vec<Diagnostic> {
-    events
-        .into_iter()
-        .map(|event| {
-            let mut diagnostic = match event.locs.first().and_then(|loc| location(sources, *loc)) {
-                Some(loc) => Diagnostic::error(&event.message, loc),
-                None => super::error(&event.message),
-            };
-            diagnostic.severity = event.severity;
-            for subject in event.locs.into_iter().skip(1) {
-                if let Some(loc) = location(sources, subject) {
-                    diagnostic.locs.push(loc);
-                }
-            }
-            diagnostic
-        })
-        .collect()
-}
-
-pub(super) fn finish<T>(
-    session: &Session,
-    sources: &SourceDatabase,
-    before: usize,
-    result: Result<T, String>,
+    result: Option<T>,
+    trap: Option<String>,
 ) -> Result<T, String> {
-    let diagnostics = collect(session, sources)?;
-    let mut errors = vec![];
-    for diagnostic in diagnostics.iter().skip(before) {
-        let rendered = sources.render(diagnostic);
-        if diagnostic.severity == Severity::Error {
+    let mut errors = Vec::new();
+    for d in diagnostics {
+        let rendered = sources.render(d);
+        if d.severity == Severity::Error {
             errors.push(rendered);
         } else {
             eprintln!("{rendered}");
@@ -123,5 +81,8 @@ pub(super) fn finish<T>(
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
-    result
+    if let Some(t) = trap {
+        return Err(t);
+    }
+    result.ok_or_else(|| "WasmGC execution failed without a diagnostic".into())
 }

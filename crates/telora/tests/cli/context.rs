@@ -10,23 +10,21 @@ fn run_selector_uses_the_manifest_discovery_start() {
     )
     .unwrap();
     refresh_fixture_workspace(&other);
-    let run = telora(&cwd)
-        .args([
-            "-C",
-            other.to_str().unwrap(),
-            "run",
-            "@src/app",
-            "--serve",
-            "stdio+jsonl://",
-        ])
-        .output()
-        .unwrap();
+    let run = input_command(
+        {
+            let mut command = telora(&cwd);
+            command.args(["-C", other.to_str().unwrap(), "run", "@src/app"]);
+            command
+        },
+        br#"{"method":"transform","input":null}"#,
+    );
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    assert!(run.stdout.is_empty());
+    let value: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert!(value.as_array().unwrap().iter().all(|v| v == true));
 }
 
 #[test]

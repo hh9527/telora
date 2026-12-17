@@ -65,13 +65,14 @@ impl Emitter<'_> {
             I::LocalGet(bid),
         ]);
         self.push_struct_loc(self.key.node, input, input_ty)?;
+        self.emit(I::Call(IMP_BLAME_ADD_SUBJECT));
+        self.push_node_loc(self.key.node)?;
         self.extend([
-            I::Call(IMP_BLAME_ADD_SUBJECT),
             I::LocalGet(bid),
             I::Call(IMP_BLAME_RAISE),
         ]);
         self.return_failure()?;
-        Ok(self.local(ValType::I32))
+        Ok(self.local(self.current_return_valtype()?))
     }
 
     pub(crate) fn codec_variant(

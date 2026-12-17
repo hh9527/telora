@@ -171,6 +171,27 @@ impl Emitter<'_> {
         v_idx: u32,
         payload: Option<u32>,
     ) -> Result<u32, String> {
+        self.enum_value_impl(node, enum_ty, v_idx, payload, false)
+    }
+
+    pub fn enum_value_checked(
+        &mut self,
+        node: HirId,
+        enum_ty: TypeId,
+        v_idx: u32,
+        payload: Option<u32>,
+    ) -> Result<u32, String> {
+        self.enum_value_impl(node, enum_ty, v_idx, payload, true)
+    }
+
+    fn enum_value_impl(
+        &mut self,
+        node: HirId,
+        enum_ty: TypeId,
+        v_idx: u32,
+        payload: Option<u32>,
+        check_variant: bool,
+    ) -> Result<u32, String> {
         let lay = &self.types.layouts[enum_ty.index()];
         let v_wasm = *lay
             .variant_types
@@ -183,6 +204,18 @@ impl Emitter<'_> {
             self.push_local(p);
         }
         self.extend([I::StructNew(v_wasm), I::LocalSet(out)]);
+        if check_variant {
+            let site = PropertySite::Variant(v_idx);
+            if let Some(p) = payload {
+                self.construction_check(node, enum_ty, site, p, false)?;
+            } else if self.plan.checks.keys().any(|&i| {
+                let c = &self.mir.construction_checks[i];
+                c.owner == enum_ty && c.site == site
+            }) {
+                let unit_v = self.scalar_unit(node)?;
+                self.construction_check(node, enum_ty, site, unit_v, false)?;
+            }
+        }
         Ok(out)
     }
 
@@ -217,7 +250,9 @@ impl Emitter<'_> {
             .ok_or("WasmGC: constructor lacks sealed return type")?;
         let arg = 1u32;
         match sel {
-            MemberSelection::EnumVariant { index } => self.enum_value(node, ret_ty, index, Some(arg)),
+            MemberSelection::EnumVariant { index } => {
+                self.enum_value_checked(node, ret_ty, index, Some(arg))
+            }
             MemberSelection::NewtypeConstructor => {
                 self.construction_check(node, ret_ty, PropertySite::Type, arg, false)?;
                 self.build_struct_from_locals(node, ret_ty, &[arg])
@@ -365,12 +400,13 @@ impl Emitter<'_> {
             let arg_node = arg_nodes[i];
             adapted.push(self.adapt(arg_node, self.effective_ty(arg_node)?, args_types[i], v)?);
         }
-        self.invoke_closure(node, callee, &adapted, callee_ty)
+        let out = self.invoke_closure(node, callee, &adapted, callee_ty)?;
+        self.adapt(node, self.ty(node)?, self.effective_ty(node)?, out)
     }
 
     pub fn expression(&mut self, node: HirId) -> Result<u32, String> {
         enum Pending {
-            Adjust(HirId),
+            BlockResult(HirId, HirId),
             RaiseMessage(HirId, BlameAction),
             RaiseSubject(HirId, BlameAction, u32, Vec<HirId>, Vec<u32>),
             MatchInput(HirId),
@@ -477,8 +513,9 @@ impl Emitter<'_> {
                     }
                     HirKind::Block => {
                         self.block_bindings(current)?;
-                        pending.push(Pending::Adjust(current));
-                        current = child(self.mir, current, Role::Result)?;
+                        let res_node = child(self.mir, current, Role::Result)?;
+                        pending.push(Pending::BlockResult(current, res_node));
+                        current = res_node;
                     }
                     HirKind::Unary(op) => {
                         pending.push(Pending::Unary(current, op));
@@ -594,7 +631,15 @@ impl Emitter<'_> {
                         value = self.call_values(node, callee, &values)?;
                         node
                     }
-                    Pending::Adjust(node) => node,
+                    Pending::BlockResult(node, res_node) => {
+                        value = self.adapt(
+                            res_node,
+                            self.effective_ty(res_node)?,
+                            self.effective_ty(node)?,
+                            value,
+                        )?;
+                        node
+                    }
                     Pending::Debug(node) => {
                         value = self.debug_value(node, value)?;
                         node
@@ -736,12 +781,17 @@ impl Emitter<'_> {
                         self.local_instances.insert(id, shell);
                     }
                 }
-            } else if matches!(
-                self.mir.hir[edge.node.index()].kind,
-                HirKind::Binding { kind: BindingKind::Def | BindingKind::Decl, .. }
-            ) && self.mir.types[self.ty(edge.node)?.index()].constructor == T::Function
+            } else if match &self.mir.hir[edge.node.index()].kind {
+                HirKind::Binding { kind: BindingKind::Decl, .. } => true,
+                HirKind::Binding { kind: BindingKind::Def, .. } => {
+                    child(self.mir, edge.node, Role::Value).is_ok_and(|rhs| {
+                        matches!(self.mir.hir[rhs.index()].kind, HirKind::Closure)
+                    })
+                }
+                _ => false,
+            } && self.mir.types[self.effective_ty(edge.node)?.index()].constructor == T::Function
             {
-                let shell = self.reserve_closure_shell(edge.node, self.ty(edge.node)?)?;
+                let shell = self.reserve_closure_shell(edge.node, self.effective_ty(edge.node)?)?;
                 self.bindings.insert(sym, shell);
             }
         }
@@ -813,7 +863,7 @@ impl Emitter<'_> {
                 return self.function_value(node, key, self.ty(node)?, &[]);
             }
             if let MemberSelection::EnumVariant { index } = sel {
-                return self.enum_value(node, self.effective_ty(node)?, index, None);
+                return self.enum_value_checked(node, self.effective_ty(node)?, index, None);
             }
         }
         match &self.mir.hir[node.index()].kind {
@@ -839,7 +889,7 @@ impl Emitter<'_> {
             HirKind::String(s) => self.emit_string_lit(node, s.as_bytes()),
             HirKind::InterpolatedString => self.interpolate(node),
             HirKind::Bytes(b) => self.emit_bytes_lit(node, b),
-            HirKind::Quote => Err("WasmGC: quote expression requires Step 2 Stage 0 runtime".into()),
+            HirKind::Quote => self.emit_quote_expression(node),
             HirKind::Array => self.array_expression(node),
             HirKind::Dict => {
                 if self.mir.types[self.effective_ty(node)?.index()].constructor == T::Dict {
@@ -870,8 +920,10 @@ impl Emitter<'_> {
                 if !matches!(kind, BindingKind::Let | BindingKind::Def | BindingKind::Impl) {
                     return Err(format!("WasmGC: unsupported binding {kind:?}"));
                 }
-                let result = self.expression(child(self.mir, node, Role::Value)?)?;
-                let node_ty = self.ty(node)?;
+                let rhs = child(self.mir, node, Role::Value)?;
+                let raw_result = self.expression(rhs)?;
+                let result = self.adapt(rhs, self.effective_ty(rhs)?, self.effective_ty(node)?, raw_result)?;
+                let node_ty = self.effective_ty(node)?;
                 if self.mir.types[node_ty.index()].constructor == T::Function {
                     self.check_closure_initialized(node, node_ty, result)?;
                 }
@@ -887,40 +939,49 @@ impl Emitter<'_> {
                 Ok(result)
             }
             HirKind::Variable(_) | HirKind::TypeApply => {
-                if let Some(instance) = self.key.reference(self.mir, node) {
+                let (actual_ty, raw) = if let Some(instance) = self.key.reference(self.mir, node) {
                     if let Some(&v) = self.local_instances.get(&instance) {
-                        return Ok(v);
-                    }
-                    if self.plan.local_instances.contains(&instance) {
+                        (self.mir.generic_instances[instance.index()].signature, v)
+                    } else if self.plan.local_instances.contains(&instance) {
                         return Err(format!("WasmGC: local instance {instance:?} unavailable"));
+                    } else {
+                        let k = *self
+                            .plan
+                            .instances
+                            .get(&instance)
+                            .ok_or("WasmGC: missing sealed instance")?;
+                        (k.result_type(self.mir)?, self.call_demand(k)?)
                     }
-                    let k = *self
-                        .plan
-                        .instances
-                        .get(&instance)
-                        .ok_or("WasmGC: missing sealed instance")?;
-                    return self.call_demand(k);
-                }
-                if matches!(self.mir.hir[node.index()].kind, HirKind::TypeApply) {
-                    return self.expression(child(self.mir, node, Role::Callee)?);
-                }
-                let sym = symbol(self.mir, node)?;
-                if let Some(&local) = self.bindings.get(&sym) {
-                    return Ok(local);
-                }
-                let k = *self.plan.globals.get(&sym).ok_or_else(|| {
-                    format!(
-                        "WasmGC: capture {} ({sym:?}) missing in {:?}",
-                        self.mir.symbols[sym.index()].name, self.key
-                    )
-                })?;
-                self.call_demand(k)
+                } else if matches!(self.mir.hir[node.index()].kind, HirKind::TypeApply) {
+                    let callee = child(self.mir, node, Role::Callee)?;
+                    (self.effective_ty(callee)?, self.expression(callee)?)
+                } else {
+                    let sym = symbol(self.mir, node)?;
+                    if let Some(&local) = self.bindings.get(&sym) {
+                        let decl_ty = self.mir.symbols[sym.index()]
+                            .declarations
+                            .last()
+                            .and_then(|&d| self.key.effective_ty(self.mir, d).ok())
+                            .unwrap_or(self.ty(node)?);
+                        (decl_ty, local)
+                    } else {
+                        let k = *self.plan.globals.get(&sym).ok_or_else(|| {
+                            format!(
+                                "WasmGC: capture {} ({sym:?}) missing in {:?}",
+                                self.mir.symbols[sym.index()].name, self.key
+                            )
+                        })?;
+                        (k.result_type(self.mir)?, self.call_demand(k)?)
+                    }
+                };
+                self.adapt(node, actual_ty, self.effective_ty(node)?, raw)
             }
             HirKind::Return => {
                 let v_node = child(self.mir, node, Role::Value)?;
                 let val = self.expression(v_node)?;
                 let ret_ty = self.key.result_type(self.mir)?;
                 let val = self.adapt(v_node, self.effective_ty(v_node)?, ret_ty, val)?;
+                self.dec_call_depth();
                 self.push_local(val);
                 self.emit(I::Return);
                 Ok(val)
@@ -935,23 +996,57 @@ impl Emitter<'_> {
 
     pub fn tuple_expression(&mut self, node: HirId) -> Result<u32, String> {
         let ty = self.effective_ty(node)?;
+        let ftypes = self.types.layouts[ty.index()].field_types.clone();
         let items: Vec<_> = self.mir.hir[node.index()]
             .children
             .iter()
             .filter(|e| e.role == Role::Item)
             .map(|e| e.node)
             .collect();
-        if items.is_empty() {
+        let mut vals = Vec::with_capacity(ftypes.len());
+        for item in items {
+            if matches!(self.mir.hir[item.index()].kind, HirKind::Spread) {
+                let op = child(self.mir, item, Role::Operand)?;
+                let sv = self.expression(op)?;
+                let st = self.effective_ty(op)?;
+                let s_ftypes = self.types.layouts[st.index()].field_types.clone();
+                if s_ftypes.is_empty() {
+                    continue;
+                }
+                let st_w = self
+                    .types
+                    .wasm_type(st)
+                    .ok_or("WasmGC: spread tuple lacks struct type")?;
+                for (fi, &s_elem_ty) in s_ftypes.iter().enumerate() {
+                    let ev = self.local_val(s_elem_ty);
+                    self.push_local(sv);
+                    self.extend([
+                        I::StructGet {
+                            struct_type_index: st_w,
+                            field_index: fi as u32 + 1,
+                        },
+                        I::LocalSet(ev),
+                    ]);
+                    let idx = vals.len();
+                    let target_ty = *ftypes
+                        .get(idx)
+                        .ok_or("WasmGC: tuple arity mismatch")?;
+                    vals.push(self.adapt(item, s_elem_ty, target_ty, ev)?);
+                }
+            } else {
+                let v = self.expression(item)?;
+                let idx = vals.len();
+                let target_ty = *ftypes
+                    .get(idx)
+                    .ok_or("WasmGC: tuple arity mismatch")?;
+                vals.push(self.adapt(item, self.effective_ty(item)?, target_ty, v)?);
+            }
+        }
+        if ftypes.is_empty() && vals.is_empty() {
             return self.scalar_unit(node);
         }
-        let ftypes = self.types.layouts[ty.index()].field_types.clone();
-        if items.len() != ftypes.len() {
+        if vals.len() != ftypes.len() {
             return Err("WasmGC: tuple arity mismatch".into());
-        }
-        let mut vals = Vec::with_capacity(items.len());
-        for (item, target_ty) in items.into_iter().zip(ftypes) {
-            let v = self.expression(item)?;
-            vals.push(self.adapt(item, self.effective_ty(item)?, target_ty, v)?);
         }
         self.build_struct_from_locals(node, ty, &vals)
     }
@@ -981,10 +1076,18 @@ impl Emitter<'_> {
             },
             I::LocalSet(val),
         ]);
-        self.adapt(node, field_ty, self.ty(node)?, val)
+        self.adapt(node, field_ty, self.effective_ty(node)?, val)
     }
 
     pub fn field_start(&mut self, node: HirId) -> Result<Option<u32>, String> {
+        let Some((actual_ty, val)) = self.field_start_raw(node)? else {
+            return Ok(None);
+        };
+        self.adapt(node, actual_ty, self.effective_ty(node)?, val)
+            .map(Some)
+    }
+
+    fn field_start_raw(&mut self, node: HirId) -> Result<Option<(TypeId, u32)>, String> {
         if let Some(MemberSelection::TraitMember { implementation, .. }) =
             self.mir.member_selections[node.index()]
         {
@@ -993,15 +1096,11 @@ impl Emitter<'_> {
                 .instance
                 .and_then(|id| self.mir.generic_instances[id.index()].implementation(node))
                 .or(self.mir.implementation_instances[node.index()]);
-            let key = if let Some(inst) = instance {
-                self.plan.instances.get(&inst)
-            } else if let Some(sym) = implementation {
-                self.plan.globals.get(&sym)
-            } else {
-                None
-            }
-            .copied()
-            .ok_or("WasmGC: trait member has no sealed implementation")?;
+            let key = instance
+                .and_then(|inst| self.plan.instances.get(&inst))
+                .or_else(|| implementation.and_then(|sym| self.plan.globals.get(&sym)))
+                .copied()
+                .ok_or("WasmGC: trait member has no sealed implementation")?;
             let owner = key.ty(self.mir, key.node)?;
             let name_node = child(self.mir, node, Role::Name)?;
             let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
@@ -1022,28 +1121,20 @@ impl Emitter<'_> {
             let val = self.local_val(field_ty);
             self.push_local(record);
             self.extend([
-                I::StructGet {
-                    struct_type_index: owner_wasm,
-                    field_index: idx as u32 + 1,
-                },
+                I::StructGet { struct_type_index: owner_wasm, field_index: idx as u32 + 1 },
                 I::LocalSet(val),
             ]);
-            return Ok(Some(val));
+            return Ok(Some((field_ty, val)));
         }
         if let Some(instance) = self.key.reference(self.mir, node) {
-            let k = *self
-                .plan
-                .instances
-                .get(&instance)
-                .ok_or("WasmGC: missing sealed member instance")?;
-            return self.call_demand(k).map(Some);
+            let k = *self.plan.instances.get(&instance).ok_or("WasmGC: missing sealed member instance")?;
+            return Ok(Some((k.result_type(self.mir)?, self.call_demand(k)?)));
         }
         if let Some(slot) = self.mir.hir[node.index()].resolution
-            && let telora_core::mir::ResolveState::Bound(sym) =
-                self.mir.resolve_slots[slot.index()]
+            && let telora_core::mir::ResolveState::Bound(sym) = self.mir.resolve_slots[slot.index()]
             && let Some(&k) = self.plan.globals.get(&sym)
         {
-            return self.call_demand(k).map(Some);
+            return Ok(Some((k.result_type(self.mir)?, self.call_demand(k)?)));
         }
         Ok(None)
     }
@@ -1265,7 +1356,12 @@ impl Emitter<'_> {
                 self.push_node_loc(node)?;
                 self.push_str_slice(message);
                 self.emit(I::Call(IMP_WARN));
-                return self.scalar_unit(node);
+                let out_ty = self.effective_ty(node)?;
+                return if self.types.layouts[out_ty.index()].variant_types.is_empty() {
+                    self.scalar_unit(node)
+                } else {
+                    self.enum_value(node, out_ty, 0, None)
+                };
             }
             let create_blame = |this: &mut Self| -> Result<u32, String> {
                 let id = this.local(ValType::I32);
@@ -1286,9 +1382,9 @@ impl Emitter<'_> {
                     self.scalar_handle_from(node, id)
                 }
                 BlameAction::Warn => {
+                    let id = create_blame(self)?;
                     self.push_node_loc(node)?;
-                    self.push_str_slice(message);
-                    self.emit(I::Call(IMP_WARN));
+                    self.extend([I::LocalGet(id), I::Call(IMP_BLAME_WARN)]);
                     let out_ty = self.effective_ty(node)?;
                     if self.types.layouts[out_ty.index()].variant_types.is_empty() {
                         self.scalar_unit(node)
@@ -1303,6 +1399,7 @@ impl Emitter<'_> {
                         self.emit(I::Call(IMP_FAIL));
                     } else {
                         let id = create_blame(self)?;
+                        self.push_node_loc(node)?;
                         self.extend([I::LocalGet(id), I::Call(IMP_BLAME_RAISE)]);
                     }
                     self.return_failure()?;
@@ -1320,12 +1417,7 @@ impl Emitter<'_> {
             ]);
             if action == BlameAction::Warn {
                 self.push_node_loc(node)?;
-                self.emit(I::LocalGet(blame_id));
-                self.push_node_loc(node)?;
-                self.emit(I::Call(IMP_BLAME_MESSAGE));
-                let tmp = self.make_str_from_cast();
-                self.push_str_slice(tmp);
-                self.emit(I::Call(IMP_WARN));
+                self.extend([I::LocalGet(blame_id), I::Call(IMP_BLAME_WARN)]);
                 let out_ty = self.effective_ty(node)?;
                 if self.types.layouts[out_ty.index()].variant_types.is_empty() {
                     self.scalar_unit(node)
@@ -1333,6 +1425,7 @@ impl Emitter<'_> {
                     self.enum_value(node, out_ty, 0, None)
                 }
             } else {
+                self.push_node_loc(node)?;
                 self.extend([I::LocalGet(blame_id), I::Call(IMP_BLAME_RAISE)]);
                 self.return_failure()?;
                 Ok(self.local_val(self.effective_ty(node)?))
@@ -1343,30 +1436,27 @@ impl Emitter<'_> {
     }
 
     fn debug_value(&mut self, node: HirId, input: u32) -> Result<u32, String> {
-        let (msg_bytes, expr_bytes) = match &self.mir.hir[node.index()].kind {
+        let (has_msg, msg_bytes, expr_bytes) = match &self.mir.hir[node.index()].kind {
             HirKind::Debug { message, expression } => (
+                message.is_some(),
                 message.as_deref().unwrap_or("").as_bytes().to_vec(),
                 expression.as_bytes().to_vec(),
             ),
-            _ => (Vec::new(), Vec::new()),
+            _ => (false, Vec::new(), Vec::new()),
         };
         let ty = self.effective_ty(node)?;
-        // Render observed value as String using Display / JSON stringify / fallback tag
-        let str_ty = self.string_type()?;
-        let val_str = if self.mir.types[ty.index()].constructor == T::String {
-            input
-        } else {
-            let label = format!("{:?}", self.types.infos[ty.index()].kind);
-            self.emit_string_lit(node, label.as_bytes())?
-        };
         self.push_node_loc(node)?;
         self.emit_bytes_array(&msg_bytes);
-        self.extend([I::I32Const(0), I::I32Const(msg_bytes.len() as i32)]);
+        if has_msg {
+            self.extend([I::I32Const(0), I::I32Const(msg_bytes.len() as i32)]);
+        } else {
+            self.extend([I::I32Const(-1), I::I32Const(0)]);
+        }
         self.emit_bytes_array(&expr_bytes);
         self.extend([I::I32Const(0), I::I32Const(expr_bytes.len() as i32)]);
-        self.push_local(val_str);
+        self.push_local(input);
+        self.emit(I::I32Const(ty.index() as i32));
         self.emit(I::Call(IMP_DEBUG_EMIT));
-        let _ = str_ty;
         Ok(input)
     }
 

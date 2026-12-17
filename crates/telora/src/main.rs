@@ -26,8 +26,6 @@ static EXECUTION_OPTIONS: std::sync::OnceLock<(
 const QUERY_SCHEMA: &str = "telora.query/v1";
 
 struct ExecutionConfig {
-    buildtime_fuel: u64,
-    buildtime_memory_limit: usize,
     initialization_fuel: u64,
     request_fuel: u64,
     memory_limit: usize,
@@ -61,11 +59,9 @@ fn execution_config_for(
     if let Some(memory) = buildtime_memory {
         runtime.buildtime_memory_limit = memory;
     }
-    let (buildtime_fuel, buildtime_memory_limit) = runtime.buildtime_limits()?;
+    let _ = runtime.buildtime_limits()?;
     let (initialization_fuel, request_fuel, memory_limit) = runtime.limits()?;
     Ok(ExecutionConfig {
-        buildtime_fuel,
-        buildtime_memory_limit,
         initialization_fuel,
         request_fuel,
         memory_limit,

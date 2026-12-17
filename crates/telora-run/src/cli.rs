@@ -10,17 +10,17 @@ const INPUT_LIMIT: usize = 256 * 1024 * 1024;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Execute a telora build artifact without the compiler"
+    about = "Execute a telora WasmGC build artifact without the compiler"
 )]
 pub struct Cli {
     pub artifact: PathBuf,
-    /// Read a binary TLI1 structured input from stdin (one-shot mode).
+    /// Deferred in WasmGC runtime.
     #[arg(long, conflicts_with = "serve")]
     located_input: bool,
-    /// Serve stdio+jsonl://, stdio+located://, http://IP:PORT or http+unix:///absolute/path.sock.
+    /// Serving transports are deferred in WasmGC runtime.
     #[arg(long, value_name = "URI")]
     serve: Option<telora_run::transport::Bind>,
-    /// NAME=PATH or NAME=file+json://PATH (also yaml/toml).
+    /// NAME=PATH or NAME=file+json://PATH.
     #[arg(long = "source")]
     sources: Vec<String>,
     /// Initialization fuel budget in millions (overrides the artifact).
@@ -74,8 +74,9 @@ fn source(value: &str) -> Result<SourceInput> {
     };
     let format = match format.to_ascii_lowercase().as_str() {
         "json" => 1,
-        "yaml" | "yml" => 2,
-        "toml" => 3,
+        "yaml" | "yml" | "toml" => {
+            bail!("YAML/TOML sources are not supported in WasmGC runtime (JSON only)")
+        }
         _ => bail!("unknown data source format"),
     };
     Ok(SourceInput {
@@ -93,16 +94,28 @@ pub fn diagnostic(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn usage(runner: &mut Runner) -> Result<()> {
+fn usage(runner: &Runner) -> Result<()> {
     let u = runner.usage();
-    diagnostic(
-        &serde_json::json!({"schema":"telora.execution/v1","record":"diagnostic",
-        "severity":"info","code":"execution-usage","message":"Wasm execution resource usage",
-        "labels":[],"notes":[],"usage":{"fuel":{"limit":u.fuel_limit,"consumed":u.fuel_consumed,
-            "remaining":u.fuel_limit.saturating_sub(u.fuel_consumed)},
-            "linear_memory":{"bytes":u.memory_bytes,"limit_bytes":u.memory_limit_bytes},
-            "initialization_stats":u.initialization,"phases":u.phases}}),
-    )
+    diagnostic(&serde_json::json!({
+        "schema": "telora.execution/v1",
+        "record": "diagnostic",
+        "severity": "info",
+        "code": "execution-usage",
+        "message": "WasmGC execution resource usage",
+        "labels": [],
+        "notes": [],
+        "usage": {
+            "fuel": {
+                "limit": u.fuel_limit,
+                "consumed": u.fuel_consumed,
+                "remaining": u.fuel_limit.saturating_sub(u.fuel_consumed)
+            },
+            "linear_memory": {
+                "bytes": u.memory_bytes,
+                "limit_bytes": u.memory_limit_bytes
+            }
+        }
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -115,20 +128,17 @@ struct Reply<'a> {
 }
 
 fn failure(message: &str) -> Vec<u8> {
-    serde_json::to_vec(
-        &serde_json::json!({"schema":"telora.service/v1","ok":null,"error":true,
-        "diagnostics":[{"severity":"Error","message":message,"labels":[],"notes":[]}]}),
-    )
+    serde_json::to_vec(&serde_json::json!({
+        "schema": "telora.service/v1",
+        "ok": null,
+        "error": true,
+        "diagnostics": [{"severity": "Error", "message": message, "labels": [], "notes": []}]
+    }))
     .expect("JSON value is serializable")
 }
 
-fn reply(runner: &mut Runner, input: &[u8], located: bool) -> Vec<u8> {
-    let response = (if located {
-        runner.request_located(input)
-    } else {
-        runner.request(input)
-    })
-    .and_then(|bytes| {
+fn reply(runner: &mut Runner, input: &[u8]) -> Vec<u8> {
+    let response = runner.request(input).and_then(|bytes| {
         let value: Reply<'_> = serde_json::from_slice(&bytes)?;
         ensure!(
             value.schema == "telora.service/v1",
@@ -143,6 +153,12 @@ fn reply(runner: &mut Runner, input: &[u8], located: bool) -> Vec<u8> {
 }
 
 pub fn execute(cli: Cli) -> Result<i32> {
+    if cli.serve.is_some() {
+        bail!("http/stdio serving is deferred in WasmGC runtime; use one-shot transform via stdin");
+    }
+    if cli.located_input {
+        bail!("--located-input is deferred in WasmGC runtime");
+    }
     let start = std::time::Instant::now();
     let bytes = std::fs::read(&cli.artifact)?;
     let read_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -165,55 +181,57 @@ pub fn execute(cli: Cli) -> Result<i32> {
         !sources.windows(2).any(|p| p[0].name == p[1].name),
         "duplicate source name"
     );
-    for d in runner.initialize(&sources)? {
-        diagnostic(&d)?;
+    match runner.initialize(&sources) {
+        Ok(diags) => {
+            for d in diags {
+                diagnostic(&d)?;
+            }
+        }
+        Err(err) => {
+            if let Some(init_err) = err.downcast_ref::<telora_run::InitializationError>() {
+                for d in &init_err.diagnostics {
+                    diagnostic(d)?;
+                }
+                return Ok(1);
+            }
+            return Err(err);
+        }
     }
     drop(sources);
     let stdin = std::io::stdin();
     let stdin = stdin.lock();
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
-    if cli.serve.is_none() {
-        let input = read_limited(stdin)?;
-        let response = reply(&mut runner, &input, cli.located_input);
-        let response: Reply<'_> = serde_json::from_slice(&response)?;
-        for d in &response.diagnostics {
-            diagnostic(d)?;
-        }
-        if cli.report_usage {
-            usage(&mut runner)?;
-        }
-        if cli.report_timings {
-            timings(&runner, read_ms)?;
-        }
-        if response.error {
-            return Ok(1);
-        }
-        stdout.write_all(response.ok.get().as_bytes())?;
-        writeln!(stdout)?;
-        return Ok(0);
+    let input = read_limited(stdin)?;
+    let response = reply(&mut runner, &input);
+    let response: Reply<'_> = serde_json::from_slice(&response)?;
+    for d in &response.diagnostics {
+        diagnostic(d)?;
     }
-    drop(stdout);
-    drop(stdin);
-    let bind = cli.serve.unwrap();
-    let located = matches!(bind, telora_run::transport::Bind::LocatedStdio);
-    telora_run::transport::serve(bind, INPUT_LIMIT, |input| {
-        let response = reply(&mut runner, input, located);
-        if cli.report_usage {
-            usage(&mut runner)?;
-        }
-        if cli.report_timings {
-            timings(&runner, read_ms)?;
-        }
-        Ok(response)
-    })?;
+    if cli.report_usage {
+        usage(&runner)?;
+    }
+    if cli.report_timings {
+        timings(&runner, read_ms)?;
+    }
+    if response.error {
+        return Ok(1);
+    }
+    stdout.write_all(response.ok.get().as_bytes())?;
+    writeln!(stdout)?;
     Ok(0)
 }
 
 fn timings(runner: &Runner, read_ms: f64) -> Result<()> {
-    diagnostic(
-        &serde_json::json!({"schema":"telora.execution/v1","record":"diagnostic",
-        "severity":"info","code":"execution-timings","message":"Standalone Wasm phase timings",
-        "labels":[],"notes":[],"read_ms":read_ms,"timings":runner.timings}),
-    )
+    diagnostic(&serde_json::json!({
+        "schema": "telora.execution/v1",
+        "record": "diagnostic",
+        "severity": "info",
+        "code": "execution-timings",
+        "message": "Standalone WasmGC phase timings",
+        "labels": [],
+        "notes": [],
+        "read_ms": read_ms,
+        "timings": runner.timings
+    }))
 }

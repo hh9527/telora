@@ -263,7 +263,10 @@ fn source_structural_equality_preserves_identity_across_worlds() {
                 String::from_utf8_lossy(&observed.stderr)
             );
             let value = serde_json::from_slice::<Value>(&observed.stdout).unwrap();
-            assert!(value.as_array().unwrap().iter().all(|value| value == true));
+            assert!(
+                value.as_array().unwrap().iter().all(|value| value == true),
+                "{value}"
+            );
         }
     }
     fs::remove_dir_all(cwd).unwrap();

@@ -297,9 +297,10 @@ impl Emitter<'_> {
             I::LocalGet(bid),
         ]);
         self.push_local(right);
+        self.emit(I::StructGet { struct_type_index: TY_FLOAT, field_index: 0 });
+        self.emit(I::Call(IMP_BLAME_ADD_SUBJECT));
+        self.push_node_loc(node)?;
         self.extend([
-            I::StructGet { struct_type_index: TY_FLOAT, field_index: 0 },
-            I::Call(IMP_BLAME_ADD_SUBJECT),
             I::LocalGet(bid),
             I::Call(IMP_BLAME_RAISE),
         ]);
@@ -452,8 +453,7 @@ impl Emitter<'_> {
                 ]);
                 return Ok(());
             }
-            T::Native(NativeTypeId::BLAME_ERROR)
-            | T::Native(NativeTypeId { module: 33, slot: 0 }) => {
+            T::Native(NativeTypeId::BLAME_ERROR) => {
                 self.extend([
                     I::LocalGet(0),
                     I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 },
@@ -461,6 +461,10 @@ impl Emitter<'_> {
                     I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 },
                     I::I32Eq,
                 ]);
+                return Ok(());
+            }
+            T::Native(NativeTypeId { module: 33, slot: 0 }) => {
+                self.extend([I::LocalGet(0), I::LocalGet(1), I::RefEq]);
                 return Ok(());
             }
             T::Array => {

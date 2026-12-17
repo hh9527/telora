@@ -1,15 +1,18 @@
 //! Pure WasmGC module assembler (no Guest RT or linear memory).
 use crate::{
-    host_abi::append_host_imports,
+    host_abi::{IMP_SET_INIT_ROOT, append_host_imports},
     plan::{Key, Plan, Special},
-    types::{Manifest, TY_ANY_ARR, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
+    types::{
+        DataModuleInfo, GlobalInfo, Manifest, REC_BASE, TY_ANY_ARR, TY_STR, TypeKind,
+        TypeRegistry, ref_abstract, ref_concrete,
+    },
 };
-use std::collections::BTreeMap;
-use telora_core::mir::{HirKind, Mir, SealedExecutable};
+use std::collections::{BTreeMap, BTreeSet};
+use telora_core::mir::{HirKind, Mir, ModuleKind, SealedExecutable, TypeConstructor as T, TypeId};
 use wasm_encoder::{
-    AbstractHeapType, CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection,
-    Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
-    ImportSection, Instruction as I, Module, ValType,
+    AbstractHeapType, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
+    ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
+    GlobalType, HeapType, ImportSection, Instruction as I, Module, ValType,
 };
 
 #[derive(Default)]
@@ -35,12 +38,14 @@ impl PassiveData {
 /// 1: GLOBAL_DECODE_SUBJ = (mut i64)
 /// 2: GLOBAL_DECODE_BLAME = (mut i32)
 /// 3: GLOBAL_PARSE_DEPTH = (mut i32)
-/// 4..: per-demand `(val: (ref null $T), state: i32)`
+/// 4: GLOBAL_CALL_DEPTH = (mut i32)
+/// 5..: per-demand `(val: (ref null $T), state: i32)`
 pub const GLOBAL_DECODE_MSG: u32 = 0;
 pub const GLOBAL_DECODE_SUBJ: u32 = 1;
 pub const GLOBAL_DECODE_BLAME: u32 = 2;
 pub const GLOBAL_PARSE_DEPTH: u32 = 3;
-pub const FIRST_DEMAND_GLOBAL: u32 = 4;
+pub const GLOBAL_CALL_DEPTH: u32 = 4;
+pub const FIRST_DEMAND_GLOBAL: u32 = 5;
 
 #[inline]
 pub fn demand_value_global(slot: u32) -> u32 {
@@ -52,43 +57,663 @@ pub fn demand_state_global(slot: u32) -> u32 {
     FIRST_DEMAND_GLOBAL + slot * 2 + 1
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileMode {
+    Export,
+    Check,
+    Tests,
+    Service,
+}
+
 pub struct CompiledGcModule {
     pub wasm_bytes: Vec<u8>,
     pub manifest: Manifest,
 }
 
 pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
+    compile_with_mode(executable, CompileMode::Export)
+}
+
+pub fn compile_check(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
+    compile_with_mode(executable, CompileMode::Check)
+}
+
+pub fn compile_tests(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
+    compile_with_mode(executable, CompileMode::Tests)
+}
+
+pub fn compile_service(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
+    compile_with_mode(executable, CompileMode::Service)
+}
+
+struct ServiceContract {
+    plan_w: u32,
+    init_clo_w: u32,
+    init_sig_w: u32,
+    ctx_w: u32,
+    dict_w: u32,
+    handler_clo_w: u32,
+    handler_sig_w: u32,
+    value_w: u32,
+}
+
+fn validate_service_contract(
+    mir: &Mir,
+    types: &TypeRegistry,
+    manifest: &Manifest,
+    root_ty: TypeId,
+) -> Result<ServiceContract, String> {
+    let entry = &manifest.types[root_ty.index()];
+    if entry.kind != TypeKind::Tuple || entry.fields.len() != 2 {
+        return Err("WasmGC: service entry requires the sealed Plan tuple".into());
+    }
+    let names_ty = &manifest.types[entry.fields[0].ty as usize];
+    if names_ty.kind != TypeKind::Array
+        || names_ty
+            .elem
+            .is_none_or(|e| manifest.types[e as usize].kind != TypeKind::String)
+    {
+        return Err("WasmGC: service Plan sources require Array(String)".into());
+    }
+    let init_fn_ty = entry.fields[1].ty as usize;
+    let init_args = &mir.types[init_fn_ty].arguments;
+    if mir.types[init_fn_ty].constructor != T::Function || init_args.len() != 2 {
+        return Err("WasmGC: service initializer requires Fn(Context) -> Handler".into());
+    }
+    let ctx_ty = init_args[0].index();
+    let ctx = &manifest.types[ctx_ty];
+    if ctx.kind != TypeKind::Record
+        || ctx.fields.len() != 1
+        || ctx.fields[0].name != "sources"
+    {
+        return Err("WasmGC: invalid sealed service Context".into());
+    }
+    let dict_ty = ctx.fields[0].ty as usize;
+    let dict = &manifest.types[dict_ty];
+    if dict.kind != TypeKind::Dict
+        || dict
+            .key
+            .is_none_or(|k| manifest.types[k as usize].kind != TypeKind::String)
+        || dict.elem != manifest.value_type
+    {
+        return Err("WasmGC: service Context requires sources: Dict(Value)".into());
+    }
+    let handler_ty = init_args[1].index();
+    let handler_args = &mir.types[handler_ty].arguments;
+    if mir.types[handler_ty].constructor != T::Function
+        || handler_args.len() != 2
+        || Some(handler_args[0].index() as u32) != manifest.value_type
+        || manifest.types[handler_args[1].index()].kind != TypeKind::String
+    {
+        return Err("WasmGC: service Handler requires Fn(Value) -> String".into());
+    }
+    let vty = manifest.value_type.ok_or("WasmGC: missing Value type")?;
+    Ok(ServiceContract {
+        plan_w: entry.wasm_type.ok_or("WasmGC: Plan lacks wasm_type")?,
+        init_clo_w: types.layouts[init_fn_ty]
+            .wasm_type
+            .ok_or("WasmGC: init closure lacks wasm_type")?,
+        init_sig_w: types.layouts[init_fn_ty]
+            .sig_type
+            .ok_or("WasmGC: init closure lacks sig_type")?,
+        ctx_w: ctx.wasm_type.ok_or("WasmGC: Context lacks wasm_type")?,
+        dict_w: dict.wasm_type.ok_or("WasmGC: Dict lacks wasm_type")?,
+        handler_clo_w: types.layouts[handler_ty]
+            .wasm_type
+            .ok_or("WasmGC: handler closure lacks wasm_type")?,
+        handler_sig_w: types.layouts[handler_ty]
+            .sig_type
+            .ok_or("WasmGC: handler closure lacks sig_type")?,
+        value_w: manifest.types[vty as usize]
+            .wasm_type
+            .ok_or("WasmGC: Value lacks wasm_type")?,
+    })
+}
+
+pub fn compile_with_mode(
+    executable: &SealedExecutable<'_>,
+    mode: CompileMode,
+) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
     let mut types = TypeRegistry::build(mir)?;
     let plan = Plan::new(executable, &mut types)?;
     let root_ty = plan.root.result_type(mir)?;
-    let manifest = types.build_manifest(mir, root_ty);
+    let mut manifest = types.build_manifest(mir, root_ty);
 
+    // Populate globals and data modules into Manifest
+    for (&sym, &key) in &plan.globals {
+        let def = &mir.symbols[sym.index()];
+        let def_mod_name = def
+            .module
+            .map(|m| mir.modules[m.index()].name.as_str())
+            .unwrap_or("");
+        let decl_mod = mir.hir[key.node.index()].module;
+        let demand_slot = plan.demands[&key];
+        let ty = key.ty(mir, key.node)?.index() as u32;
+        if mir.modules[decl_mod.index()].kind == ModuleKind::Data {
+            manifest.data_modules.push(DataModuleInfo {
+                symbol: sym.index() as u32,
+                name: def_mod_name.to_owned(),
+                demand_slot,
+                ty,
+            });
+        }
+        let loc = crate::loc::pack_loc(mir.hir[key.node.index()].location).unwrap_or(0);
+        manifest.globals.push(GlobalInfo {
+            symbol: sym.index() as u32,
+            name: format!("{def_mod_name}::{}", def.name),
+            module: def_mod_name.to_owned(),
+            short_name: def.name.clone(),
+            node: key.node.index() as u32,
+            loc,
+            demand_slot,
+            ty,
+        });
+    }
+
+    let service_contract = if mode == CompileMode::Service {
+        Some(validate_service_contract(mir, &types, &manifest, root_ty)?)
+    } else {
+        None
+    };
+
+    // Seed arg witness types when root is a 1-arg Function (for Stage 0 AutoImpl / JSON callers)
+    let apply_root_sig = if mode == CompileMode::Export
+        && mir.types[root_ty.index()].constructor == T::Function
+        && mir.types[root_ty.index()].arguments.len() == 2
+    {
+        let arg_ty = mir.types[root_ty.index()].arguments[0];
+        let mut set = BTreeSet::new();
+        collect_witness_types(&manifest, arg_ty.index() as u32, &mut BTreeSet::new(), &mut set);
+        manifest.arg_witness_types = set.into_iter().collect();
+        Some((arg_ty, types.layouts[root_ty.index()].wasm_type.unwrap(), types.layouts[root_ty.index()].sig_type.unwrap()))
+    } else {
+        None
+    };
+
+    let any_opt = ref_abstract(true, AbstractHeapType::Any);
     let mut imports = ImportSection::new();
     append_host_imports(&mut types, &mut imports);
 
-    // Reserve function types for all planned functions + __telora_root + optional __telora_val_witness
     let mut key_type_indices = Vec::with_capacity(plan.functions.len());
     for &key in plan.functions.keys() {
         let ty_idx = function_type_index(mir, &mut types, key)?;
         key_type_indices.push((key, ty_idx));
     }
+
+    struct Helper {
+        name: &'static str,
+        ty_idx: u32,
+        func: Function,
+    }
+    let any_heap = HeapType::Abstract {
+        shared: false,
+        ty: AbstractHeapType::Any,
+    };
+    let mut helpers: Vec<Helper> = Vec::new();
+
+    // Non-root demand slots sorted by slot index for eager global initialization.
+    let mut non_root_demands: Vec<(u32, u32)> = plan
+        .demands
+        .iter()
+        .filter(|&(&k, _)| k != plan.root)
+        .map(|(&k, &slot)| (slot, plan.functions[&k]))
+        .collect();
+    non_root_demands.sort_by_key(|(slot, _)| *slot);
+
+    // __telora_root() -> root_ty
     let root_ret_ty = types.valtype(root_ty, true);
     let root_fn_ty = types.alloc_fn_type(vec![], vec![root_ret_ty]);
+    let mut root_func = Function::new([]);
+    if mode == CompileMode::Export {
+        for &(slot, fn_idx) in &non_root_demands {
+            root_func.instruction(&I::I32Const(0));
+            root_func.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+            root_func.instruction(&I::Call(fn_idx));
+            root_func.instruction(&I::Drop);
+            root_func.instruction(&I::GlobalGet(demand_state_global(slot)));
+            root_func.instruction(&I::I32Const(3));
+            root_func.instruction(&I::I32Eq);
+            root_func.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            if root_ret_ty == ValType::I32 {
+                root_func.instruction(&I::I32Const(0));
+            } else {
+                let hty = match root_ret_ty {
+                    ValType::Ref(rt) => rt.heap_type,
+                    _ => any_heap,
+                };
+                root_func.instruction(&I::RefNull(hty));
+            }
+            root_func.instruction(&I::Return);
+            root_func.instruction(&I::End);
+        }
+    }
+    root_func.instruction(&I::Call(plan.functions[&plan.root]));
+    root_func.instruction(&I::End);
+    helpers.push(Helper {
+        name: "__telora_root",
+        ty_idx: root_fn_ty,
+        func: root_func,
+    });
 
-    let witness_fn_ty = build_witness_type(&manifest, &mut types);
+    // Optional __telora_val_witness
+    if let Some(witness_fn_ty) = build_witness_type(&manifest, &mut types) {
+        let mut wf = Function::new([]);
+        wf.instruction(&I::Unreachable);
+        wf.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_val_witness",
+            ty_idx: witness_fn_ty,
+            func: wf,
+        });
+    }
+
+    // Optional __telora_arg_witness
+    if !manifest.arg_witness_types.is_empty() {
+        let params: Vec<ValType> = manifest
+            .arg_witness_types
+            .iter()
+            .map(|&idx| ref_concrete(false, idx))
+            .collect();
+        let ty_idx = types.alloc_fn_type(params, vec![]);
+        let mut af = Function::new([]);
+        af.instruction(&I::Unreachable);
+        af.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_arg_witness",
+            ty_idx,
+            func: af,
+        });
+    }
+
+    // __telora_inject_data(symbol: i32, val: (ref null any)) -> i32
+    {
+        let ty_idx = types.alloc_fn_type(vec![ValType::I32, any_opt], vec![ValType::I32]);
+        let mut f = Function::new([]);
+        for dm in &manifest.data_modules {
+            let vg = demand_value_global(dm.demand_slot);
+            let sg = demand_state_global(dm.demand_slot);
+            let heap_ty = match manifest.types[dm.ty as usize].wasm_type {
+                Some(w) => HeapType::Concrete(w),
+                None => HeapType::Abstract {
+                    shared: false,
+                    ty: AbstractHeapType::Any,
+                },
+            };
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::I32Const(dm.symbol as i32));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::GlobalGet(sg));
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::RefCastNonNull(heap_ty));
+            f.instruction(&I::GlobalSet(vg));
+            f.instruction(&I::I32Const(2));
+            f.instruction(&I::GlobalSet(sg));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_inject_data",
+            ty_idx,
+            func: f,
+        });
+    }
+
+    // __telora_get_global(symbol: i32) -> (ref null any)
+    {
+        let ty_idx = types.alloc_fn_type(vec![ValType::I32], vec![any_opt]);
+        let mut f = Function::new([]);
+        for (&sym, &key) in &plan.globals {
+            let fn_idx = plan.functions[&key];
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::I32Const(sym.index() as i32));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::Call(fn_idx));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::RefNull(any_heap));
+        f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_get_global",
+            ty_idx,
+            func: f,
+        });
+    }
+
+    // Optional __telora_apply_root(arg: (ref null any)) -> (ref null any)
+    if let Some((arg_ty, clo_w, sig_w)) = apply_root_sig {
+        let ty_idx = types.alloc_fn_type(vec![any_opt], vec![any_opt]);
+        let clo_local = 1u32;
+        let mut f = Function::new([(1, ref_concrete(true, clo_w))]);
+        f.instruction(&I::Call(plan.functions[&plan.root]));
+        f.instruction(&I::LocalTee(clo_local));
+        f.instruction(&I::RefIsNull);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::RefNull(any_heap));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+
+        let arg_heap = match types.wasm_type(arg_ty) {
+            Some(w) => HeapType::Concrete(w),
+            None => HeapType::Abstract {
+                shared: false,
+                ty: AbstractHeapType::Any,
+            },
+        };
+        f.instruction(&I::LocalGet(clo_local));
+        f.instruction(&I::StructGet {
+            struct_type_index: clo_w,
+            field_index: 2,
+        });
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::RefCastNonNull(arg_heap));
+        f.instruction(&I::I64Const(0));
+        f.instruction(&I::LocalGet(clo_local));
+        f.instruction(&I::StructGet {
+            struct_type_index: clo_w,
+            field_index: 1,
+        });
+        f.instruction(&I::RefAsNonNull);
+        f.instruction(&I::CallRef(sig_w));
+        f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_apply_root",
+            ty_idx,
+            func: f,
+        });
+    }
+
+    // Optional __telora_check() -> i32 (1 = all succeeded, 0 = some failed in Tests mode)
+    if matches!(mode, CompileMode::Check | CompileMode::Tests) {
+        let ty_idx = types.alloc_fn_type(vec![], vec![ValType::I32]);
+        let mut f = Function::new([]);
+        let mut slot_to_global = BTreeMap::new();
+        for (gi, g) in manifest.globals.iter().enumerate() {
+            slot_to_global.insert(g.demand_slot, gi as i32);
+        }
+        let mut demand_slots: Vec<(u32, u32)> = plan
+            .demands
+            .iter()
+            .map(|(k, &slot)| (slot, plan.functions[k]))
+            .collect();
+        demand_slots.sort_by_key(|(slot, _)| *slot);
+        for (slot, fn_idx) in demand_slots {
+            let root_id = slot_to_global.get(&slot).copied().unwrap_or(-1);
+            f.instruction(&I::I32Const(root_id));
+            f.instruction(&I::Call(IMP_SET_INIT_ROOT));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+            f.instruction(&I::Call(fn_idx));
+            f.instruction(&I::Drop);
+            if mode == CompileMode::Tests {
+                f.instruction(&I::GlobalGet(demand_state_global(slot)));
+                f.instruction(&I::I32Const(3));
+                f.instruction(&I::I32Eq);
+                f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+                f.instruction(&I::I32Const(-1));
+                f.instruction(&I::Call(IMP_SET_INIT_ROOT));
+                f.instruction(&I::I32Const(0));
+                f.instruction(&I::Return);
+                f.instruction(&I::End);
+            }
+        }
+        f.instruction(&I::I32Const(-1));
+        f.instruction(&I::Call(IMP_SET_INIT_ROOT));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_check",
+            ty_idx,
+            func: f,
+        });
+    }
+
+    // Optional __telora_invoke0 / __telora_invoke1 for tests
+    if mode == CompileMode::Tests {
+        let ty0 = types.alloc_fn_type(vec![any_opt, ValType::I32], vec![any_opt]);
+        let mut f0 = Function::new([]);
+        f0.instruction(&I::I32Const(0));
+        f0.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+        f0.instruction(&I::I32Const(0));
+        f0.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+        for (i, ty) in mir.types.iter().enumerate() {
+            if ty.constructor != T::Function || ty.arguments.len() != 1 {
+                continue;
+            }
+            let Some(clo_w) = types.layouts[i].wasm_type else { continue };
+            let Some(sig_w) = types.layouts[i].sig_type else { continue };
+            f0.instruction(&I::LocalGet(1));
+            f0.instruction(&I::I32Const(i as i32));
+            f0.instruction(&I::I32Eq);
+            f0.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f0.instruction(&I::LocalGet(0));
+            f0.instruction(&I::RefCastNonNull(HeapType::Concrete(clo_w)));
+            f0.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 2,
+            });
+            f0.instruction(&I::I64Const(0));
+            f0.instruction(&I::LocalGet(0));
+            f0.instruction(&I::RefCastNonNull(HeapType::Concrete(clo_w)));
+            f0.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 1,
+            });
+            f0.instruction(&I::RefAsNonNull);
+            f0.instruction(&I::CallRef(sig_w));
+            f0.instruction(&I::Return);
+            f0.instruction(&I::End);
+        }
+        f0.instruction(&I::RefNull(any_heap));
+        f0.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_invoke0",
+            ty_idx: ty0,
+            func: f0,
+        });
+
+        let ty1 = types.alloc_fn_type(vec![any_opt, ValType::I32, any_opt], vec![any_opt]);
+        let mut f1 = Function::new([]);
+        f1.instruction(&I::I32Const(0));
+        f1.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+        f1.instruction(&I::I32Const(0));
+        f1.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+        for (i, ty) in mir.types.iter().enumerate() {
+            if ty.constructor != T::Function || ty.arguments.len() != 2 {
+                continue;
+            }
+            let Some(clo_w) = types.layouts[i].wasm_type else { continue };
+            let Some(sig_w) = types.layouts[i].sig_type else { continue };
+            let Some(arg0_w) = types.layouts[ty.arguments[0].index()].wasm_type else {
+                continue;
+            };
+            f1.instruction(&I::LocalGet(1));
+            f1.instruction(&I::I32Const(i as i32));
+            f1.instruction(&I::I32Eq);
+            f1.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f1.instruction(&I::LocalGet(0));
+            f1.instruction(&I::RefCastNonNull(HeapType::Concrete(clo_w)));
+            f1.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 2,
+            });
+            f1.instruction(&I::LocalGet(2));
+            f1.instruction(&I::RefCastNonNull(HeapType::Concrete(arg0_w)));
+            f1.instruction(&I::I64Const(0));
+            f1.instruction(&I::LocalGet(0));
+            f1.instruction(&I::RefCastNonNull(HeapType::Concrete(clo_w)));
+            f1.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 1,
+            });
+            f1.instruction(&I::RefAsNonNull);
+            f1.instruction(&I::CallRef(sig_w));
+            f1.instruction(&I::Return);
+            f1.instruction(&I::End);
+        }
+        f1.instruction(&I::RefNull(any_heap));
+        f1.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_invoke1",
+            ty_idx: ty1,
+            func: f1,
+        });
+    }
+
+    let handler_global_idx = service_contract
+        .as_ref()
+        .map(|_| FIRST_DEMAND_GLOBAL + (plan.demands.len() as u32) * 2);
+    manifest.service_handler_global = handler_global_idx;
+
+    if let Some(sc) = &service_contract {
+        let hg = handler_global_idx.unwrap();
+        // __telora_service_init(plan: (ref null any), sources_dict: (ref null any)) -> i32
+        let init_ty = types.alloc_fn_type(vec![any_opt, any_opt], vec![ValType::I32]);
+        let mut init_f = Function::new([
+            (1, ref_concrete(true, sc.init_clo_w)),
+            (1, ref_concrete(true, sc.handler_clo_w)),
+        ]);
+        let clo_l = 2u32;
+        let res_l = 3u32;
+        for &(slot, fn_idx) in &non_root_demands {
+            init_f.instruction(&I::I32Const(0));
+            init_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+            init_f.instruction(&I::Call(fn_idx));
+            init_f.instruction(&I::Drop);
+            init_f.instruction(&I::GlobalGet(demand_state_global(slot)));
+            init_f.instruction(&I::I32Const(3));
+            init_f.instruction(&I::I32Eq);
+            init_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            init_f.instruction(&I::I32Const(0));
+            init_f.instruction(&I::Return);
+            init_f.instruction(&I::End);
+        }
+        init_f.instruction(&I::LocalGet(0));
+        init_f.instruction(&I::RefIsNull);
+        init_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        init_f.instruction(&I::I32Const(0));
+        init_f.instruction(&I::Return);
+        init_f.instruction(&I::End);
+        init_f.instruction(&I::LocalGet(0));
+        init_f.instruction(&I::RefCastNonNull(HeapType::Concrete(sc.plan_w)));
+        init_f.instruction(&I::StructGet {
+            struct_type_index: sc.plan_w,
+            field_index: 2,
+        });
+        init_f.instruction(&I::LocalTee(clo_l));
+        init_f.instruction(&I::RefIsNull);
+        init_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        init_f.instruction(&I::I32Const(0));
+        init_f.instruction(&I::Return);
+        init_f.instruction(&I::End);
+        // Invoke init_clo(Context { sources: sources_dict })
+        init_f.instruction(&I::LocalGet(clo_l));
+        init_f.instruction(&I::StructGet {
+            struct_type_index: sc.init_clo_w,
+            field_index: 2,
+        });
+        init_f.instruction(&I::I64Const(0));
+        init_f.instruction(&I::LocalGet(1));
+        init_f.instruction(&I::RefCastNonNull(HeapType::Concrete(sc.dict_w)));
+        init_f.instruction(&I::StructNew(sc.ctx_w));
+        init_f.instruction(&I::I64Const(0));
+        init_f.instruction(&I::LocalGet(clo_l));
+        init_f.instruction(&I::StructGet {
+            struct_type_index: sc.init_clo_w,
+            field_index: 1,
+        });
+        init_f.instruction(&I::RefAsNonNull);
+        init_f.instruction(&I::CallRef(sc.init_sig_w));
+        init_f.instruction(&I::LocalTee(res_l));
+        init_f.instruction(&I::RefIsNull);
+        init_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        init_f.instruction(&I::I32Const(0));
+        init_f.instruction(&I::Return);
+        init_f.instruction(&I::End);
+        init_f.instruction(&I::LocalGet(res_l));
+        init_f.instruction(&I::GlobalSet(hg));
+        init_f.instruction(&I::I32Const(1));
+        init_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_service_init",
+            ty_idx: init_ty,
+            func: init_f,
+        });
+
+        // __telora_service_transform(input_val: (ref null any)) -> (ref null any)
+        let xform_ty = types.alloc_fn_type(vec![any_opt], vec![any_opt]);
+        let mut xform_f = Function::new([(1, ref_concrete(true, sc.handler_clo_w))]);
+        let hl = 1u32;
+        xform_f.instruction(&I::GlobalGet(hg));
+        xform_f.instruction(&I::LocalTee(hl));
+        xform_f.instruction(&I::RefIsNull);
+        xform_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        xform_f.instruction(&I::RefNull(any_heap));
+        xform_f.instruction(&I::Return);
+        xform_f.instruction(&I::End);
+        xform_f.instruction(&I::LocalGet(hl));
+        xform_f.instruction(&I::StructGet {
+            struct_type_index: sc.handler_clo_w,
+            field_index: 2,
+        });
+        xform_f.instruction(&I::LocalGet(0));
+        xform_f.instruction(&I::RefCastNonNull(HeapType::Concrete(sc.value_w)));
+        xform_f.instruction(&I::I64Const(0));
+        xform_f.instruction(&I::LocalGet(hl));
+        xform_f.instruction(&I::StructGet {
+            struct_type_index: sc.handler_clo_w,
+            field_index: 1,
+        });
+        xform_f.instruction(&I::RefAsNonNull);
+        xform_f.instruction(&I::CallRef(sc.handler_sig_w));
+        xform_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_service_transform",
+            ty_idx: xform_ty,
+            func: xform_f,
+        });
+
+        // __telora_service_reset() -> ()
+        let reset_ty = types.alloc_fn_type(vec![], vec![]);
+        let mut reset_f = Function::new([]);
+        reset_f.instruction(&I::RefNull(HeapType::Concrete(TY_STR)));
+        reset_f.instruction(&I::GlobalSet(GLOBAL_DECODE_MSG));
+        reset_f.instruction(&I::I64Const(0));
+        reset_f.instruction(&I::GlobalSet(GLOBAL_DECODE_SUBJ));
+        reset_f.instruction(&I::I32Const(0));
+        reset_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+        reset_f.instruction(&I::I32Const(0));
+        reset_f.instruction(&I::GlobalSet(GLOBAL_PARSE_DEPTH));
+        reset_f.instruction(&I::I32Const(0));
+        reset_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+        reset_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_service_reset",
+            ty_idx: reset_ty,
+            func: reset_f,
+        });
+    }
 
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
         functions.function(ty_idx);
     }
-    let root_fn_idx = crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32;
-    functions.function(root_fn_ty);
-    let witness_fn_idx = witness_fn_ty.map(|ty_idx| {
-        let idx = root_fn_idx + 1;
-        functions.function(ty_idx);
-        idx
-    });
+    let first_helper_idx = crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32;
+    for h in &helpers {
+        functions.function(h.ty_idx);
+    }
 
     // Globals
     let mut globals = GlobalSection::new();
@@ -98,7 +723,7 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
             mutable: true,
             shared: false,
         },
-        &ConstExpr::ref_null(wasm_encoder::HeapType::Concrete(TY_STR)),
+        &ConstExpr::ref_null(HeapType::Concrete(TY_STR)),
     );
     globals.global(
         GlobalType {
@@ -124,6 +749,14 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
         },
         &ConstExpr::i32_const(0),
     );
+    globals.global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
 
     let mut demand_keys: Vec<(u32, Key)> = plan.demands.iter().map(|(&k, &slot)| (slot, k)).collect();
     demand_keys.sort_by_key(|(slot, _)| *slot);
@@ -132,7 +765,7 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
         let val_ty = types.valtype(rty, true);
         let heap_ty = match val_ty {
             ValType::Ref(rt) => rt.heap_type,
-            _ => wasm_encoder::HeapType::Abstract {
+            _ => HeapType::Abstract {
                 shared: false,
                 ty: AbstractHeapType::Any,
             },
@@ -155,10 +788,20 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
         );
     }
 
+    if let Some(sc) = &service_contract {
+        globals.global(
+            GlobalType {
+                val_type: ref_concrete(true, sc.handler_clo_w),
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::ref_null(HeapType::Concrete(sc.handler_clo_w)),
+        );
+    }
+
     let mut exports = ExportSection::new();
-    exports.export("__telora_root", ExportKind::Func, root_fn_idx);
-    if let Some(w_idx) = witness_fn_idx {
-        exports.export("__telora_val_witness", ExportKind::Func, w_idx);
+    for (idx, h) in helpers.iter().enumerate() {
+        exports.export(h.name, ExportKind::Func, first_helper_idx + idx as u32);
     }
 
     let mut elements = ElementSection::new();
@@ -173,19 +816,8 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
         let func = crate::emit::compile_function(mir, &plan, &types, &mut data_pool, key)?;
         code.function(&func);
     }
-
-    // Emit __telora_root(): calls demand function for plan.root
-    let mut root_func = Function::new([]);
-    let root_demand_fn = plan.functions[&plan.root];
-    root_func.instruction(&I::Call(root_demand_fn));
-    root_func.instruction(&I::End);
-    code.function(&root_func);
-
-    if witness_fn_ty.is_some() {
-        let mut wf = Function::new([]);
-        wf.instruction(&I::Unreachable);
-        wf.instruction(&I::End);
-        code.function(&wf);
+    for h in &helpers {
+        code.function(&h.func);
     }
 
     let type_sec = types.encode_type_section();
@@ -212,10 +844,82 @@ pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcMod
         module.section(&data);
     }
 
+    let manifest_json =
+        serde_json::to_vec(&manifest).map_err(|e| format!("WasmGC manifest JSON: {e}"))?;
+    module.section(&CustomSection {
+        name: "telora.gc.manifest".into(),
+        data: std::borrow::Cow::Owned(manifest_json),
+    });
+
+    let wasm_bytes = module.finish();
+    let features = wasmparser::WasmFeatures::WASM2
+        | wasmparser::WasmFeatures::GC
+        | wasmparser::WasmFeatures::FUNCTION_REFERENCES
+        | wasmparser::WasmFeatures::TAIL_CALL;
+    if let Err(err) = wasmparser::Validator::new_with_features(features).validate_all(&wasm_bytes) {
+        let mut culprit = String::new();
+        let off = err.offset();
+        let mut code_idx = 0usize;
+        for payload in wasmparser::Parser::new(0).parse_all(&wasm_bytes).flatten() {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload {
+                let r = body.range();
+                if off >= r.start && off <= r.end {
+                    if let Some((key, _)) = key_type_indices.get(code_idx) {
+                        let node = &mir.hir[key.node.index()];
+                        culprit = format!(" in key={key:?} kind={:?} loc={:?}", node.kind, node.location);
+                    } else if let Some(h) = helpers.get(code_idx.saturating_sub(key_type_indices.len())) {
+                        culprit = format!(" in helper={}", h.name);
+                    }
+                    break;
+                }
+                code_idx += 1;
+            }
+        }
+        return Err(format!("WasmGC validation error: {err}{culprit}"));
+    }
     Ok(CompiledGcModule {
-        wasm_bytes: module.finish(),
+        wasm_bytes,
         manifest,
     })
+}
+
+fn collect_witness_types(
+    manifest: &Manifest,
+    ty_id: u32,
+    visited: &mut BTreeSet<u32>,
+    out: &mut BTreeSet<u32>,
+) {
+    if !visited.insert(ty_id) {
+        return;
+    }
+    let Some(info) = manifest.types.get(ty_id as usize) else {
+        return;
+    };
+    for idx in [info.wasm_type, info.backing_type, info.backing_val_type]
+        .into_iter()
+        .flatten()
+    {
+        if idx >= REC_BASE {
+            out.insert(idx);
+        }
+    }
+    for f in &info.fields {
+        collect_witness_types(manifest, f.ty, visited, out);
+    }
+    for v in &info.variants {
+        if v.wasm_type >= REC_BASE {
+            out.insert(v.wasm_type);
+        }
+        if let Some(pty) = v.payload {
+            collect_witness_types(manifest, pty, visited, out);
+        }
+    }
+    if let Some(elem) = info.elem {
+        collect_witness_types(manifest, elem, visited, out);
+    }
+    if let Some(key) = info.key {
+        collect_witness_types(manifest, key, visited, out);
+    }
 }
 
 fn function_type_index(
@@ -245,8 +949,11 @@ fn function_type_index(
             let d = types.valtype(target, true);
             Ok(types.alloc_fn_type(vec![path, inp, ValType::I64], vec![d]))
         }
+        Special::NeverCoerce(_, expected) => types.layouts[expected.index()]
+            .sig_type
+            .ok_or_else(|| format!("WasmGC: NeverCoerce target {expected:?} lacks sig_type")),
         _ if key.callable => {
-            let fn_ty = key.ty(mir, key.node)?;
+            let fn_ty = key.effective_ty(mir, key.node)?;
             if let Some(sig) = types.layouts[fn_ty.index()].sig_type {
                 return Ok(sig);
             }

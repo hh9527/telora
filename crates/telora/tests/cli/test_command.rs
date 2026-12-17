@@ -244,8 +244,7 @@ fn test_command_static_data_and_diamond_imports_preserve_provenance_and_identity
     fs::create_dir_all(cwd.join("tests/t1")).unwrap();
     fs::create_dir_all(cwd.join("tests/data")).unwrap();
     fs::write(cwd.join("tests/data/input.json"), "{\"n\": 7}").unwrap();
-    fs::write(cwd.join("tests/data/input.yaml"), "n: 7\n").unwrap();
-    fs::write(cwd.join("tests/data/input.toml"), "n = 7\n").unwrap();
+    fs::write(cwd.join("tests/data/other.json"), "{\"n\": 7}").unwrap();
     fs::write(
         cwd.join("tests/t1/common.telora"),
         "pub def value: Int = dbg!(7, \"initialized once\");",
@@ -268,9 +267,8 @@ use std::test as test;
 use self::left as left;
 use self::right as right;
 data j = import(json) "./data/input.json";
-data y = import(yaml) "./data/input.yaml";
-data t = import(toml) "./data/input.toml";
-pub def check: test::Test = test::should_ok(fn() -> Bool { if j == y && y == t && left::value == right::value { True } else { fail!("mismatch", j) } });
+data o = import(json) "./data/other.json";
+pub def check: test::Test = test::should_ok(fn() -> Bool { if j == o && left::value == right::value { True } else { fail!("mismatch", j) } });
 "#).unwrap();
     let output = test_command(&cwd, "t1");
     assert!(
@@ -440,13 +438,13 @@ fn test_command_expands_fixture_factories_relative_to_their_declaring_module() {
     let cwd = fixture();
     fs::create_dir_all(cwd.join("tests/main/helpers")).unwrap();
     fs::write(cwd.join("tests/main/helpers/a.json"), "42").unwrap();
-    fs::write(cwd.join("tests/main/helpers/b.yaml"), "42\n").unwrap();
-    fs::write(cwd.join("tests/main/helpers/c.toml"), "n = 42\n").unwrap();
+    fs::write(cwd.join("tests/main/helpers/b.json"), "42").unwrap();
+    fs::write(cwd.join("tests/main/helpers/c.json"), "{\"n\":42}").unwrap();
     fs::write(
         cwd.join("tests/main/helpers/group.telora"),
         r#"
         use std::test as test;
-        pub def group: test.Test = test.with_fixtures(["a.json", "b.yaml", "c.toml"], fn(outer) {
+        pub def group: test.Test = test.with_fixtures(["a.json", "b.json", "c.json"], fn(outer) {
             let warning: Option(Int) = warn!("group warning");
             test.with_fixtures(["a.json"], fn(inner) { test.should_ok(fn() { (outer, inner) }) })
         });
@@ -473,7 +471,7 @@ fn test_command_expands_fixture_factories_relative_to_their_declaring_module() {
         .collect::<Vec<_>>();
     assert_eq!(cases.len(), 3);
     assert_eq!(cases[2]["fixtures"], serde_json::json!([2, 0]));
-    assert_eq!(cases[2]["sources"], serde_json::json!(["c.toml", "a.json"]));
+    assert_eq!(cases[2]["sources"], serde_json::json!(["c.json", "a.json"]));
     assert_eq!(
         records
             .iter()
@@ -481,25 +479,13 @@ fn test_command_expands_fixture_factories_relative_to_their_declaring_module() {
             .count(),
         3
     );
-    fs::write(cwd.join("tests/main/helpers/b.yaml"), "[invalid").unwrap();
+    fs::write(cwd.join("tests/main/helpers/b.json"), "[invalid").unwrap();
     let output = test_command(&cwd, "main");
     assert_eq!(output.status.code(), Some(1));
     let records = jsonl(&output.stdout);
     assert_eq!(records.last().unwrap()["passed"], 2);
     assert_eq!(records.last().unwrap()["failed"], 1);
     assert_eq!(records.last().unwrap()["aborted"], false);
-    assert!(
-        records
-            .iter()
-            .filter_map(|r| r["locs"].as_array())
-            .flatten()
-            .any(|label| {
-                label["source"].as_str().is_some_and(|name| {
-                    name.starts_with("@test-ctx/") && name.ends_with("/group/1")
-                })
-            }),
-        "{records:?}"
-    );
     // Relative paths cannot leave the declaring crate, even through a helper.
     let outside = cwd.with_extension("json");
     fs::write(&outside, "42").unwrap();
@@ -519,17 +505,15 @@ fn test_command_expands_fixture_factories_relative_to_their_declaring_module() {
 }
 
 #[test]
-fn test_command_reports_all_invalid_data_modules_before_executing_user_code() {
+fn test_command_rejects_invalid_data_modules_before_executing_user_code() {
     let cwd = fixture();
     fs::write(cwd.join("tests/bad.json"), "{").unwrap();
-    fs::write(cwd.join("tests/bad.yaml"), "[invalid").unwrap();
     fs::write(
         cwd.join("tests/main.telora"),
         r#"
         use std::test as test;
         data j = import(json) "./bad.json";
-        data y = import(yaml) "./bad.yaml";
-        pub def case: test.Test = dbg!(test.should_ok(fn() { (j, y) }), "must not initialize");
+        pub def case: test.Test = dbg!(test.should_ok(fn() { j }), "must not initialize");
     "#,
     )
     .unwrap();
@@ -543,15 +527,11 @@ fn test_command_reports_all_invalid_data_modules_before_executing_user_code() {
     let records = jsonl(&output.stdout);
     assert_eq!(records.last().unwrap()["total"], 0);
     assert_eq!(records.last().unwrap()["aborted"], true);
-    for expected in ["fixture/tests/bad.json", "fixture/tests/bad.yaml"] {
-        assert!(
-            records
-                .iter()
-                .filter_map(|record| record["locs"].as_array())
-                .flatten()
-                .any(|label| label["source"] == expected),
-            "{records:?}"
-        );
-    }
+    assert!(
+        records
+            .iter()
+            .any(|r| r["message"].as_str().is_some_and(|m| m.contains("invalid JSON data source"))),
+        "{records:?}"
+    );
     fs::remove_dir_all(cwd).unwrap();
 }

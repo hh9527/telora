@@ -25,11 +25,14 @@ pub enum Special {
     Encode(TypeId, TypeId),
     Decode(TypeId, TypeId),
     DecodeVariant(TypeId, TypeId, u32),
+    NeverCoerce(TypeId, TypeId),
 }
 
 impl Key {
     pub fn effective_ty(self, mir: &Mir, node: HirId) -> Result<TypeId, String> {
-        if let Some(slot) = mir.value_adjustments[node.index()] {
+        if self.special != Special::Configured
+            && let Some(slot) = mir.value_adjustments[node.index()]
+        {
             return match self.instance {
                 Some(id) => mir.generic_instances[id.index()]
                     .adjustment(node)
@@ -75,8 +78,12 @@ impl Key {
             | Special::Decode(_, target)
             | Special::DecodeVariant(_, target, _) => target,
             Special::RegexParser(index) => self.ty(mir, mir.regex_parsers[index].regex_expr)?,
+            Special::NeverCoerce(_, expected) => *mir.types[expected.index()]
+                .arguments
+                .last()
+                .ok_or("WasmGC: missing NeverCoerce return type")?,
             Special::Normal | Special::Configured if self.callable => {
-                let signature = self.ty(mir, self.node)?;
+                let signature = self.effective_ty(mir, self.node)?;
                 *mir.types[signature.index()]
                     .arguments
                     .last()
@@ -159,6 +166,7 @@ pub struct Plan {
     pub parse_codecs: BTreeSet<TypeId>,
     pub display_codecs: BTreeSet<TypeId>,
     pub string_type: Option<TypeId>,
+    pub never_coercions: BTreeMap<(TypeId, TypeId), Key>,
     pub declared_funcs: BTreeSet<u32>,
 }
 
@@ -192,6 +200,7 @@ impl Plan {
             parse_codecs: BTreeSet::new(),
             display_codecs: BTreeSet::new(),
             string_type: types.string_type,
+            never_coercions: BTreeMap::new(),
             declared_funcs: BTreeSet::new(),
         };
 
@@ -318,6 +327,7 @@ impl Plan {
         plan.plan_encoders(executable, types)?;
         plan.plan_decoders(executable, types)?;
         plan.plan_parsers(executable, types)?;
+        plan.plan_never_coercions(executable, types);
 
         // Canonicalize constructor aliases.
         let mut constructors = BTreeMap::new();
@@ -354,6 +364,7 @@ impl Plan {
                     | Special::Encode(_, _)
                     | Special::Decode(_, _)
                     | Special::DecodeVariant(_, _, _)
+                    | Special::NeverCoerce(_, _)
             ) {
                 continue;
             }
@@ -498,6 +509,81 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    fn plan_never_coercions(
+        &mut self,
+        executable: &SealedExecutable<'_>,
+        types: &TypeRegistry,
+    ) {
+        let mir = executable.sealed_mir().mir();
+        let mut seen = BTreeSet::new();
+        let mut work = Vec::new();
+        for slot in &mir.ty_slots {
+            if let TypeState::Known(ty) = *slot {
+                work.push(ty);
+            }
+        }
+        for inst in &mir.generic_instances {
+            work.push(inst.signature);
+        }
+        for r in executable.closure().nodes() {
+            let key = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            if let Ok(ty) = key.ty(mir, r.node) {
+                work.push(ty);
+            }
+            if let Ok(ty) = key.effective_ty(mir, r.node) {
+                work.push(ty);
+            }
+        }
+        while let Some(ty) = work.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            work.extend(mir.types[ty.index()].arguments.iter().copied());
+            let lay = &types.layouts[ty.index()];
+            work.extend(lay.field_types.iter().copied());
+            work.extend(lay.variant_payloads.iter().flatten().copied());
+        }
+        let mut never_fns = Vec::new();
+        let mut other_fns = Vec::new();
+        for tid in seen {
+            let ty = &mir.types[tid.index()];
+            if ty.constructor != T::Function
+                || types.layouts[tid.index()].sig_type.is_none()
+                || types.layouts[tid.index()].wasm_type.is_none()
+            {
+                continue;
+            }
+            let Some(&ret) = ty.arguments.last() else { continue };
+            if mir.types[ret.index()].constructor == T::Never {
+                never_fns.push(tid);
+            } else {
+                other_fns.push(tid);
+            }
+        }
+        for actual in never_fns {
+            let a_args = &mir.types[actual.index()].arguments;
+            let a_params = &a_args[..a_args.len() - 1];
+            for &expected in &other_fns {
+                let e_args = &mir.types[expected.index()].arguments;
+                if a_params == &e_args[..e_args.len() - 1] {
+                    let key = Key {
+                        node: self.root.node,
+                        instance: None,
+                        callable: true,
+                        special: Special::NeverCoerce(actual, expected),
+                    };
+                    self.never_coercions.insert((actual, expected), key);
+                    self.functions.insert(key, 0);
+                }
+            }
+        }
     }
 
     fn plan_encoders(

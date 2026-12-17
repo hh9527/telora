@@ -309,11 +309,7 @@ fn types_only_check_skips_execution_but_rejects_type_errors() {
 #[test]
 fn data_contents_are_checked_after_types_only() {
     let cwd = fixture();
-    for (extension, valid, invalid) in [
-        ("json", "{\"value\":1}", "{"),
-        ("toml", "value = 1", "value = ["),
-        ("yaml", "value: 1", "value: ["),
-    ] {
+    for (extension, valid, invalid) in [("json", "{\"value\":1}", "{")] {
         let module = format!("@src/data.{extension}");
         fs::write(cwd.join("src/data-user.telora"), format!(
             "use std::value::{{ Value }}; data data = import({extension}) \"./data.{extension}\"; pub def result: Value = data;"

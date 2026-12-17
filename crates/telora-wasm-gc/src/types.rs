@@ -18,24 +18,60 @@ pub const TY_BYTES_VAL: u32 = 6; // (struct i64 (ref $Bytes) i32 i32)
 pub const TY_META: u32 = 7; // (struct i64 i32)
 pub const TY_HANDLE: u32 = 8; // (struct i64 i32)
 pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
-pub const REC_BASE: u32 = 10;
+pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
+pub const REC_BASE: u32 = 11;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DataModuleInfo {
+    pub symbol: u32,
+    pub name: String,
+    pub demand_slot: u32,
+    pub ty: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GlobalInfo {
+    pub symbol: u32,
+    pub name: String,
+    #[serde(default)]
+    pub module: String,
+    #[serde(default)]
+    pub short_name: String,
+    #[serde(default)]
+    pub node: u32,
+    #[serde(default)]
+    pub loc: i64,
+    pub demand_slot: u32,
+    pub ty: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub root_type: u32,
     pub value_type: Option<u32>,
     pub types: Vec<TypeInfo>,
     pub sources: Vec<SourceInfo>,
+    #[serde(default)]
+    pub data_modules: Vec<DataModuleInfo>,
+    #[serde(default)]
+    pub globals: Vec<GlobalInfo>,
+    #[serde(default)]
+    pub arg_witness_types: Vec<u32>,
+    #[serde(default)]
+    pub service_handler_global: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceInfo {
     pub id: u32,
     pub name: String,
-    pub text: String,
+    #[serde(default)]
+    pub lines: Vec<[u32; 2]>,
+    #[serde(default)]
+    pub module: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeKind {
     Int,
     Float,
@@ -45,12 +81,14 @@ pub enum TypeKind {
     Bytes,
     Meta,
     Handle,
+    Test,
     Function,
     Never,
     Record,
     Tuple,
     Newtype,
     Enum,
+    Option,
     Array,
     Dict,
     CompileTime,
@@ -79,6 +117,10 @@ pub struct TypeInfo {
     pub variants: Vec<VariantInfo>,
     pub elem: Option<u32>,
     pub key: Option<u32>,
+    #[serde(default)]
+    pub fn_params: Vec<u32>,
+    #[serde(default)]
+    pub fn_ret: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +300,8 @@ impl TypeRegistry {
                 variants: Vec::new(),
                 elem: None,
                 key: None,
+                fn_params: Vec::new(),
+                fn_ret: None,
             };
             let lay = &mut reg.layouts[i];
             match &ty.constructor {
@@ -290,6 +334,11 @@ impl TypeRegistry {
                     info.kind = TypeKind::Meta;
                     info.wasm_type = Some(TY_META);
                     lay.wasm_type = Some(TY_META);
+                }
+                T::Native(id) if (id.module, id.slot) == (33, 0) => {
+                    info.kind = TypeKind::Test;
+                    info.wasm_type = Some(TY_TEST);
+                    lay.wasm_type = Some(TY_TEST);
                 }
                 T::Native(_) => {
                     info.kind = TypeKind::Handle;
@@ -374,7 +423,11 @@ impl TypeRegistry {
                     }
                 }
                 T::Option | T::Result | T::FoldControl => {
-                    info.kind = TypeKind::Enum;
+                    info.kind = if ty.constructor == T::Option {
+                        TypeKind::Option
+                    } else {
+                        TypeKind::Enum
+                    };
                     let base_idx = REC_BASE + reg.rec_types.len() as u32;
                     reg.rec_types.push(final_struct(vec![]));
                     lay.wasm_type = Some(base_idx);
@@ -478,6 +531,10 @@ impl TypeRegistry {
                 }
                 T::Function => {
                     info.kind = TypeKind::Function;
+                    if let Some((&ret, args)) = ty.arguments.split_last() {
+                        info.fn_params = args.iter().map(|a| a.index() as u32).collect();
+                        info.fn_ret = Some(ret.index() as u32);
+                    }
                     let sig_idx = REC_BASE + reg.rec_types.len() as u32;
                     reg.rec_types.push(final_struct(vec![]));
                     let clo_idx = REC_BASE + reg.rec_types.len() as u32;
@@ -712,6 +769,15 @@ impl TypeRegistry {
         types
             .ty()
             .array(&StorageType::Val(ref_abstract(true, AbstractHeapType::Any)), true);
+        // 10: $Test = (struct i64 i32 (ref null any) i32 (ref null any) i32)
+        types.ty().struct_([
+            f_const(ValType::I64),
+            f_const(ValType::I32),
+            f_const(ref_abstract(true, AbstractHeapType::Any)),
+            f_const(ValType::I32),
+            f_const(ref_abstract(true, AbstractHeapType::Any)),
+            f_const(ValType::I32),
+        ]);
 
         if !self.rec_types.is_empty() {
             types.ty().rec(self.rec_types.iter().cloned());
@@ -729,16 +795,18 @@ impl TypeRegistry {
             .sources
             .files()
             .map(|f| {
-                let len = f.text().byte_len() as u32;
-                let text = f
-                    .text()
-                    .slice(telora_core::source::TextRange::new(0, len).unwrap())
-                    .map(|c| c.into_owned())
-                    .unwrap_or_default();
+                let lines: Vec<[u32; 2]> = f.line_index().ranges().collect();
+                let module = mir.modules.iter().find_map(|m| match m.state {
+                    telora_core::mir::ModuleState::Source { source, .. } if source == f.id() => {
+                        Some(m.name.clone())
+                    }
+                    _ => None,
+                });
                 SourceInfo {
                     id: f.id().get(),
                     name: f.name.to_string(),
-                    text,
+                    lines,
+                    module,
                 }
             })
             .collect();
@@ -747,6 +815,10 @@ impl TypeRegistry {
             value_type: self.value_type,
             types: self.infos.clone(),
             sources,
+            data_modules: Vec::new(),
+            globals: Vec::new(),
+            arg_witness_types: Vec::new(),
+            service_handler_global: None,
         }
     }
 }

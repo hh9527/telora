@@ -1,10 +1,13 @@
 //! Function emitter context, demand caching, tail-call planning, and @check verification.
 use crate::{
-    codegen::{PassiveData, demand_state_global, demand_value_global, GLOBAL_DECODE_BLAME},
+    codegen::{
+        GLOBAL_CALL_DEPTH, GLOBAL_DECODE_BLAME, PassiveData, demand_state_global,
+        demand_value_global,
+    },
     host_abi::*,
     loc,
     plan::{Key, Plan, Special, child, native_identity},
-    types::{TY_BYTES, TY_HANDLE, TY_STR, TypeRegistry, ref_concrete},
+    types::{TY_BYTES, TY_HANDLE, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
@@ -63,8 +66,22 @@ impl<'a> Emitter<'a> {
                 let p = ref_concrete(false, TY_STR);
                 (vec![p, p, ValType::I64], Some(2))
             }
+            Special::NeverCoerce(_, expected) => {
+                let (&_, args) = mir.types[expected.index()]
+                    .arguments
+                    .split_last()
+                    .ok_or("WasmGC: NeverCoerce lacks return type")?;
+                let mut params = Vec::with_capacity(args.len() + 2);
+                params.push(ref_abstract(true, wasm_encoder::AbstractHeapType::Any));
+                for &arg in args {
+                    params.push(types.valtype(arg, false));
+                }
+                params.push(ValType::I64);
+                let loc_idx = params.len() as u32 - 1;
+                (params, Some(loc_idx))
+            }
             _ if key.callable => {
-                let fn_ty = key.ty(mir, key.node)?;
+                let fn_ty = key.effective_ty(mir, key.node)?;
                 let (&_, args) = mir.types[fn_ty.index()]
                     .arguments
                     .split_last()
@@ -176,10 +193,31 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    pub fn is_user_closure(&self) -> bool {
+        self.key.callable
+            && self.key.special == Special::Normal
+            && matches!(self.mir.hir[self.key.node.index()].kind, HirKind::Closure)
+    }
+
+    pub fn dec_call_depth(&mut self) {
+        if self.is_user_closure() {
+            self.extend([
+                I::GlobalGet(GLOBAL_CALL_DEPTH),
+                I::I32Const(1),
+                I::I32Sub,
+                I::GlobalSet(GLOBAL_CALL_DEPTH),
+            ]);
+        }
+    }
+
     /// Return failure from the current function, caching state = 3 if inside a demand.
     pub fn return_failure(&mut self) -> Result<(), String> {
+        self.dec_call_depth();
         if !self.key.callable {
             let slot = self.plan.demands[&self.key];
+            if self.plan.globals.values().any(|&k| k == self.key) {
+                self.emit(I::Call(IMP_GLOBAL_LEAVE));
+            }
             self.extend([I::I32Const(3), I::GlobalSet(demand_state_global(slot))]);
         }
         let ret = self.current_return_valtype()?;
@@ -348,6 +386,7 @@ impl<'a> Emitter<'a> {
         self.push_node_loc(node)?;
         self.push_local(fn_local);
         if self.tail_calls.contains(&node) {
+            self.dec_call_depth();
             self.emit(I::ReturnCallRef(sig_idx));
             return Ok(self.local_val(ret_field));
         }
@@ -363,13 +402,33 @@ impl<'a> Emitter<'a> {
         expected: TypeId,
         value: u32,
     ) -> Result<u32, String> {
-        if actual == expected {
+        if actual == expected
+            || self.types.valtype(actual, true) == self.types.valtype(expected, true)
+        {
             return Ok(value);
+        }
+        if let Some(&coerce_key) = self.plan.never_coercions.get(&(actual, expected)) {
+            let fn_idx = self.plan.functions[&coerce_key];
+            let expected_clo = self.types.layouts[expected.index()]
+                .wasm_type
+                .ok_or("WasmGC: NeverCoerce expected lacks wasm_type")?;
+            let out = self.local_val(expected);
+            self.push_node_loc(node)?;
+            self.emit(I::RefFunc(fn_idx));
+            self.push_local(value);
+            self.extend([I::StructNew(expected_clo), I::LocalSet(out)]);
+            return Ok(out);
         }
         if self.mir.types[actual.index()].constructor == T::Never {
             // Convert bottom `(ref null any)` to expected ref type via unreachable
             self.emit(I::Unreachable);
             return Ok(self.local_val(expected));
+        }
+        if self.mir.types[expected.index()].constructor == T::Never {
+            let out = self.local_val(expected);
+            self.push_local_raw(value);
+            self.emit(I::LocalSet(out));
+            return Ok(out);
         }
         if self.mir.types[actual.index()].constructor == T::TypeOf
             && self.mir.types[expected.index()].constructor == T::Type
@@ -378,7 +437,9 @@ impl<'a> Emitter<'a> {
             return Ok(value);
         }
         Err(format!(
-            "WasmGC: sealed boundary adaptation missing: {actual:?} -> {expected:?} at {node:?}"
+            "WasmGC: sealed boundary adaptation missing: {actual:?} ({:?}) -> {expected:?} ({:?}) at {node:?}",
+            self.mir.types[actual.index()].constructor,
+            self.mir.types[expected.index()].constructor,
         ))
     }
 
@@ -434,7 +495,10 @@ impl<'a> Emitter<'a> {
                 self.emit(I::GlobalSet(GLOBAL_DECODE_BLAME));
                 self.return_failure()?;
             } else {
-                self.emit(I::Call(IMP_BLAME_RAISE));
+                let bval = self.local(ValType::I32);
+                self.emit(I::LocalSet(bval));
+                self.push_node_loc(node)?;
+                self.extend([I::LocalGet(bval), I::Call(IMP_BLAME_RAISE)]);
                 self.return_failure()?;
             }
             self.emit(I::End);
@@ -443,7 +507,7 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn plan_tail_calls(&mut self) -> Result<(), String> {
-        let signature = self.ty(self.key.node)?;
+        let signature = self.effective_ty(self.key.node)?;
         let output = *self.mir.types[signature.index()]
             .arguments
             .last()
@@ -501,6 +565,59 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    pub fn emit_never_coerce(&mut self, actual: TypeId, expected: TypeId) -> Result<(), String> {
+        let actual_clo = self.types.layouts[actual.index()]
+            .wasm_type
+            .ok_or("WasmGC: NeverCoerce actual lacks wasm_type")?;
+        let actual_sig = self.types.layouts[actual.index()]
+            .sig_type
+            .ok_or("WasmGC: NeverCoerce actual lacks sig_type")?;
+        let expected_ret = *self.mir.types[expected.index()]
+            .arguments
+            .last()
+            .ok_or("WasmGC: NeverCoerce expected lacks return type")?;
+        let args_len = self.mir.types[expected.index()].arguments.len() - 1;
+        let loc_param = self.call_loc_param.ok_or("WasmGC: missing call loc")?;
+
+        let orig_clo = self.local(ref_concrete(true, actual_clo));
+        let fn_ref = self.local(ref_concrete(true, actual_sig));
+        self.extend([
+            I::LocalGet(0),
+            I::RefCastNonNull(HeapType::Concrete(actual_clo)),
+            I::LocalSet(orig_clo),
+        ]);
+        self.push_local(orig_clo);
+        self.emit(I::StructGet {
+            struct_type_index: actual_clo,
+            field_index: 1,
+        });
+        self.emit(I::LocalTee(fn_ref));
+        self.emit(I::RefIsNull);
+        self.emit(I::If(BlockType::Empty));
+        self.emit(I::LocalGet(loc_param));
+        self.emit(I::I32Const(ERROR_UNINITIALIZED_CALL));
+        self.emit(I::Call(IMP_FAIL_CODE));
+        self.return_failure()?;
+        self.emit(I::End);
+
+        self.push_local(orig_clo);
+        self.emit(I::StructGet {
+            struct_type_index: actual_clo,
+            field_index: 2,
+        });
+        for i in 0..args_len {
+            self.push_local(i as u32 + 1);
+        }
+        self.emit(I::LocalGet(loc_param));
+        self.push_local(fn_ref);
+        self.emit(I::CallRef(actual_sig));
+        let any_opt = ref_abstract(true, wasm_encoder::AbstractHeapType::Any);
+        let ret_vt = self.types.valtype(expected_ret, true);
+        let _ = self.unwrap_or_return_null(any_opt, ret_vt);
+        self.emit(I::Unreachable);
+        Ok(())
+    }
+
     pub fn finish(self) -> Function {
         let mut func = Function::new(self.locals.into_iter().map(|t| (1, t)));
         for insn in self.code {
@@ -537,6 +654,9 @@ pub fn compile_function(
             let v = emit.emit_codec_decode_variant(src, dst, idx, 0, 1)?;
             emit.push_local(v);
         }
+        Special::NeverCoerce(actual, expected) => {
+            emit.emit_never_coerce(actual, expected)?;
+        }
         _ if key.callable && native_identity(mir, key.node).is_some() => {
             let v = emit.emit_native()?;
             emit.push_local(v);
@@ -547,6 +667,23 @@ pub fn compile_function(
         }
         _ if key.callable => {
             emit.plan_tail_calls()?;
+            emit.extend([
+                I::GlobalGet(GLOBAL_CALL_DEPTH),
+                I::I32Const(1),
+                I::I32Add,
+                I::GlobalSet(GLOBAL_CALL_DEPTH),
+                I::GlobalGet(GLOBAL_CALL_DEPTH),
+                I::I32Const(512),
+                I::I32GtU,
+                I::If(BlockType::Empty),
+            ]);
+            emit.push_call_loc();
+            emit.extend([
+                I::I32Const(ERROR_CALL_DEPTH),
+                I::Call(IMP_FAIL_CODE),
+            ]);
+            emit.return_failure()?;
+            emit.emit(I::End);
             let env_ty_opt = plan.env_types.get(&key).copied();
             if let Some(env_ty) = env_ty_opt {
                 let mut fidx = 0u32;
@@ -594,6 +731,7 @@ pub fn compile_function(
             let val = emit.expression(body)?;
             let expected_ret = key.result_type(mir)?;
             let val = emit.adapt(body, emit.effective_ty(body)?, expected_ret, val)?;
+            emit.dec_call_depth();
             emit.push_local(val);
         }
         _ => {
@@ -619,6 +757,13 @@ pub fn compile_function(
                 I::GlobalGet(sg),
             ]);
             emit.fail_if_i32(key.node, ERROR_CYCLE)?;
+            let global_idx = plan
+                .globals
+                .iter()
+                .position(|(_, &k)| k == key);
+            if let Some(gi) = global_idx {
+                emit.extend([I::I32Const(gi as i32), I::Call(IMP_GLOBAL_ENTER)]);
+            }
             emit.extend([I::I32Const(1), I::GlobalSet(sg)]);
 
             let ret_ty = key.result_type(mir)?;
@@ -629,6 +774,9 @@ pub fn compile_function(
             let val = emit.adapt(key.node, emit.effective_ty(key.node)?, ret_ty, val)?;
             emit.push_local(val);
             emit.emit(I::GlobalSet(vg));
+            if global_idx.is_some() {
+                emit.emit(I::Call(IMP_GLOBAL_LEAVE));
+            }
             emit.extend([I::I32Const(2), I::GlobalSet(sg), I::GlobalGet(vg)]);
         }
     }
