@@ -65,7 +65,6 @@ impl Formatter {
             Kind::Unit => self.push("()"),
             Kind::String => self.quoted(output.text_str(pointer)?),
             Kind::Function => self.push("<fn>"),
-            Kind::Dyn => self.push("<dyn>"),
             Kind::Metadata => self.push(&format!("<TypeId:{}>", output.word(pointer + DATA)?)),
             Kind::Bytes => {
                 let bytes = output.content_bytes(pointer)?;

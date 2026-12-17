@@ -30,7 +30,6 @@ pub(super) fn encode(types: &[TypeDesc]) -> Result<Vec<u8>, String> {
                 Kind::Array => layout::Kind::Array,
                 Kind::Dict => layout::Kind::Dict,
                 Kind::Enum | Kind::Option | Kind::Value => layout::Kind::Enum,
-                Kind::Dyn => layout::Kind::Dyn,
                 Kind::Function => layout::Kind::Function,
                 Kind::Unsupported if ty.resource_table.is_some() => layout::Kind::Resource,
                 Kind::Newtype if ty.inline_fields => layout::Kind::InlineNewtype,

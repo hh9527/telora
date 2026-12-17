@@ -1,5 +1,5 @@
 //! Exact layout traversal, independent of marking, allocation and relocation.
-//! Readers lend no physical address across an edge callback. Inline enum/Dyn
+//! Readers lend no physical address across an edge callback. Inline enum
 //! payloads are followed iteratively; object edges are queued by the visitor.
 use crate::{abi::*, layout_image as layout};
 
@@ -147,19 +147,6 @@ fn data(v: &mut impl Visitor, mut ty: u32, mut old: u32, mut at: u32) -> Result<
                 v.edge(Edge::Source(old))?;
                 old = add(old, HEADER_BYTES)?;
                 at = add(at, HEADER_BYTES)?;
-                ty = payload;
-            }
-            layout::Kind::Dyn => {
-                let payload = v.read(old)?;
-                let boxed = word(v, old, 4)?;
-                if boxed > 1 {
-                    return Err(Error::Layout);
-                }
-                old = add(old, 8)?;
-                at = add(at, 8)?;
-                if boxed == 1 {
-                    return handle(v, VALUES, old, at, payload);
-                }
                 ty = payload;
             }
             layout::Kind::Function => {

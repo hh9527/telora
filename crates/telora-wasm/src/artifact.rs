@@ -95,7 +95,6 @@ pub enum Kind {
     Option,
     Newtype,
     Metadata,
-    Dyn,
     Unsupported,
 }
 

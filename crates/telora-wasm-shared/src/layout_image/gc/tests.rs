@@ -52,17 +52,15 @@ fn recursive_graph_reaches_fixed_point_without_inventing_container_fields() {
         (Kind::Bytes, &[]),
         (Kind::Enum, &[(Some(3), DETAIL_BOXED)]),
         (Kind::Function, &[]),
-        (Kind::Dyn, &[]),
         (Kind::Resource, &[]),
     ]);
-    let flags = classify(&bytes, 7).unwrap();
+    let flags = classify(&bytes, 6).unwrap();
     assert_eq!(flags[0], GC_REFERENCES | INTERNAL_REFERENCES);
     assert_eq!(flags[1], flags[0]);
     assert_eq!(flags[2], GC_REFERENCES);
     assert_eq!(flags[3], INTERNAL_REFERENCES);
     assert_eq!(flags[4], INTERNAL_REFERENCES | DYNAMIC_REFERENCES);
-    assert_eq!(flags[5], flags[4]);
-    assert_eq!(flags[6], INTERNAL_REFERENCES);
+    assert_eq!(flags[5], INTERNAL_REFERENCES);
 }
 
 #[test]

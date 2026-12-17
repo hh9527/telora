@@ -35,7 +35,6 @@ export function debugReader({manifest, word, payload, text, view, address, conte
         case 'Unit': return push('()');
         case 'String': return quoted(text(pointer));
         case 'Function': return push('<fn>');
-        case 'Dyn': return push('<dyn>');
         case 'Metadata': return push(`<TypeId:${word(pointer + 16)}>`);
         case 'Unsupported': return push('<opaque>');
         case 'Bytes': {

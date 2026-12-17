@@ -132,7 +132,6 @@ fn compile(
         ("telora_format_message", BINARY_TYPE),
         ("telora_format_join", BINARY_TYPE),
         ("telora_template_prepare", 0),
-        ("telora_member_message", 3),
         ("telora_regex", 3),
         ("telora_hash", 3),
         ("telora_json_write", 3),

@@ -11,7 +11,7 @@ pub const DYNAMIC_REFERENCES: u32 = 4;
 pub const REFERENCE_FLAGS: u32 = GC_REFERENCES | INTERNAL_REFERENCES | DYNAMIC_REFERENCES;
 
 /// Compute the least fixed point over closed layouts, including recursive types.
-/// Signature arguments are not environment fields: Function and Dyn are dynamic.
+/// Signature arguments are not environment fields: Function is dynamic.
 pub fn classify(image: &[u8], count: usize) -> Option<Vec<u32>> {
     let entries = (0..count)
         .map(|id| Entry::decode(image, u32::try_from(id).ok()?))
@@ -21,7 +21,7 @@ pub fn classify(image: &[u8], count: usize) -> Option<Vec<u32>> {
     for (id, entry) in entries.iter().enumerate() {
         flags[id] = match entry.kind {
             Kind::String | Kind::Bytes | Kind::Array | Kind::Dict => GC_REFERENCES,
-            Kind::Dyn | Kind::Function => INTERNAL_REFERENCES | DYNAMIC_REFERENCES,
+            Kind::Function => INTERNAL_REFERENCES | DYNAMIC_REFERENCES,
             Kind::Resource => INTERNAL_REFERENCES,
             _ => 0,
         };
