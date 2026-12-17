@@ -1,11 +1,7 @@
 use std::test as test;
-use std::dyn as dyn;
 use std::fmt as fmt;
 use std::regex as regex;
 use std::string as string;
-
-type User = struct {value: Int};
-type Choice = enum {Some(Int), None};
 
 pub def array_bounds: test::Test = test::should_fail_with(fn() { [1][1] }, "OutOfRange");
 pub def non_finite_arithmetic: test::Test = test::should_fail_with(fn() { 0.0 / 0.0 }, "NonFiniteFloat");
@@ -17,14 +13,6 @@ pub def must_ok: test::Test = test::should_fail_with(fn() {
     let reject: Fn(Int, String) -> Result(Int, String) = fn(left, right) { Err("rejected") };
     reject(1, "two").unwrap!()
 }, "rejected");
-pub def reflection_field_index: test::Test = test::should_fail_with(fn() {
-    let user: User = {value: 1};
-    dyn::get_field_value(dyn::pack((User).type, user), 1)
-}, "field index 1 is out of range");
-pub def reflection_variant_index: test::Test = test::should_fail_with(fn() {
-    let choice: Choice = Choice::Some(9);
-    dyn::get_variant_payload(dyn::pack((Choice).type, choice), 0)
-}, "variant index is 1, not 0");
 pub def regex_syntax: test::Test = test::should_fail_with(fn() {
     regex::is_match(regex::compile(r"("), "x")
 }, "invalid regular expression");

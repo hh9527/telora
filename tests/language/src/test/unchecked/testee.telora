@@ -1,5 +1,4 @@
 use std::test as test;
-use std::dyn as dyn;
 use crate::test_support::{expect};
 use self::provider as provider;
 
@@ -14,30 +13,23 @@ pub def fields: test::Test = test::should_ok(fn() {
 
 pub def nominal_identity: test::Test = test::should_ok(fn() {
     let candidate: Unchecked(Point) = {x: 1, y: 2};
-    let packed = dyn::pack((Unchecked(Point)).type, candidate);
-    expect(dyn::project_with((Point).type, packed) == None
-        && dyn::project_with((Unchecked(Other)).type, packed) == None
-        && match dyn::project_with((Unchecked(Point)).type, packed) {
-            Some(value) => value.x == 1,
-            None => False,
-        })
+    expect((Unchecked(Point)).type != (Point).type
+        && (Unchecked(Point)).type != (Unchecked(Other)).type
+        && candidate.x == 1)
 });
 
 pub def generic_identity: test::Test = test::should_ok(fn() {
     let candidate: Unchecked(Box(Int)) = {value: 3};
-    let packed = dyn::pack((Unchecked(Box(Int))).type, candidate);
     expect(candidate.value == 3
-        && dyn::project_with((Box(Int)).type, packed) == None
-        && dyn::project_with((Unchecked(Box(String))).type, packed) == None)
+        && (Box(Int)).type != (Unchecked(Box(Int))).type
+        && (Unchecked(Box(String))).type != (Unchecked(Box(Int))).type)
 });
 
 pub def finish_candidate: test::Test = test::should_ok(fn() {
     let candidate: Unchecked(Point) = {x: 4, y: 5};
     let point: Point = candidate;
     let accept: Fn(Point) -> Int = fn(point) { point.x + point.y };
-    expect(accept(candidate) == 9 && point.x == 4
-        && dyn::project_with((Point).type, dyn::pack((Point).type, point)) == Some(point)
-        && dyn::project_with((Point).type, dyn::pack((Unchecked(Point)).type, candidate)) == None)
+    expect(accept(candidate) == 9 && point.x == 4)
 });
 
 pub def imported_generic: test::Test = test::should_ok(fn() {
@@ -50,10 +42,6 @@ pub def imported_generic: test::Test = test::should_ok(fn() {
 
 pub def idempotent: test::Test = test::should_ok(fn() {
     let candidate: Unchecked(Unchecked(Point)) = {x: 8, y: 9};
-    let packed = dyn::pack((Unchecked(Point)).type, candidate);
     expect((Unchecked(Unchecked(Point))).type == (Unchecked(Point)).type
-        && match dyn::project_with((Unchecked(Unchecked(Point))).type, packed) {
-            Some(value) => value.x == 8 && value.y == 9,
-            None => False,
-        })
+        && candidate.x == 8 && candidate.y == 9)
 });

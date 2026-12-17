@@ -54,7 +54,7 @@ pub def check: Fn(Value) -> Value = fn(actual) {
         && has_type(actual, "array_union", "Array(Scalar)")
         && has_type(actual, "array_dynamic", "Array(Value)")
         && has_type(actual, "dict_union", "Dict(Scalar)")
-        && has_type(actual, "field_projection", "(Int, String, Int, Dyn)")
+        && has_type(actual, "field_projection", "(Int, String, Int)")
         && has_type(actual, "stop", "Fn() -> Never")
         && has_type(actual, "never_branch", "Int")
         && has_type(actual, "all_never", "Never")

@@ -114,16 +114,6 @@ impl Emitter<'_> {
             T::Native(id) if (id.module, id.slot) == (20, 1) => {
                 return self.compare_format(ty);
             }
-            T::Dyn => {
-                self.extend([
-                    I::LocalGet(0),
-                    I::I64Load(memory(DATA + 8, 3)),
-                    I::LocalGet(1),
-                    I::I64Load(memory(DATA + 8, 3)),
-                    I::I64Eq,
-                ]);
-                return Ok(());
-            }
             T::Int | T::Bool | T::Type | T::TypeOf | T::Function => {
                 self.bits(0);
                 self.bits(1);

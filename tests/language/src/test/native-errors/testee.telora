@@ -1,27 +1,6 @@
-use std::dyn as dyn;
 use std::string as string;
-use std::type_desc as types;
 use std::test as test;
 use crate::test_support::{expect};
-
-pub def dyn_error_keeps_input: test::Test = test::should_ok(fn() {
-    let input = dyn::pack((Int).type, 42);
-    let checked: Result(Array(Dyn), dyn::AccessError) = dyn::array_items(input);
-    expect(match checked {
-        Err(error) => dyn::check_int(error.value) == Some(42)
-            && string::length(error.message) > 0,
-        Ok(_) => False,
-    })
-});
-
-pub def type_error_keeps_input: test::Test = test::should_ok(fn() {
-    let checked: Result(Type, types::ResolveError) = types::resolve((Int).type);
-    expect(match checked {
-        Err(error) => error.value == (Int).type
-            && string::contains(error.message, "not a recursive reference"),
-        Ok(_) => False,
-    })
-});
 
 pub def parse_error_keeps_input: test::Test = test::should_ok(fn() {
     let input = "not-an-integer";

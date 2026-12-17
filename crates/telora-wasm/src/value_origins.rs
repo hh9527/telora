@@ -52,7 +52,7 @@ impl Emitter<'_> {
             if let Some(&offset) = constants.offsets.get(&packed) {
                 offset
             } else {
-                let offset = u32::try_from(self.plan.reflection.len() + constants.bytes.len())
+                let offset = u32::try_from(constants.bytes.len())
                     .map_err(|_| "Wasm: source constants exceed wasm32")?;
                 constants.bytes.extend_from_slice(&packed.to_le_bytes());
                 constants.offsets.insert(packed, offset);

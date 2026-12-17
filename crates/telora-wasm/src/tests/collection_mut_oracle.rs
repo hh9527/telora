@@ -7,18 +7,17 @@ fn handwritten_mut_buffers_preserve_inputs_and_survive_growth_gc_and_cycles() {
 use std::pipeline as p;
 use std::array as a;
 use std::codec as c;
-use std::type_desc as td;
 use std::value::{Value};
 type First = struct(String);
 type Second = struct(String);
 pub def answer: Fn(Array(String)) -> Value = fn(input) {
     let types = [First.type, First.type, Second.type];
-    let names = fn(types) { a::map(types, fn(ty) { td::name(ty) }) };
+    let names = fn(types) { a::map(types, fn(ty) { if ty == First.type { Some("First") } else if ty == Second.type { Some("Second") } else { None } }) };
     let unique = names(p::oracle_type_unique(types));
-    let flags = [unique == [td::name(First.type), td::name(Second.type)],
+    let flags = [unique == [Some("First"), Some("Second")],
         names(p::oracle_type_unique(types)) == unique,
-        names(p::oracle_type_discover([First.type], fn(ty) { match td::name(ty) { Some(name) => name, None => "" } },
-            fn(ty) { if td::name(ty) == td::name(First.type) { [Second.type, First.type].ty!(Array(Type)) } else { [First.type].ty!(Array(Type)) } })) == unique];
+        names(p::oracle_type_discover([First.type], fn(ty) { if ty == First.type { "First" } else { "Second" } },
+            fn(ty) { if ty == First.type { [Second.type, First.type].ty!(Array(Type)) } else { [First.type].ty!(Array(Type)) } })) == unique];
     let output = p::oracle_array_new();
     let index = p::oracle_dict_new();
     let text = p::oracle_string_new();

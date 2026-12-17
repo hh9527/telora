@@ -174,7 +174,6 @@ impl Manifest {
                         T::Result | T::FoldControl | T::PropertyTarget | T::Enum(_) => Kind::Enum,
                         T::Newtype => Kind::Newtype,
                         T::Type | T::TypeOf => Kind::Metadata,
-                        T::Dyn => Kind::Dyn,
                         T::Tuple => Kind::Tuple,
                         T::Record(_) => Kind::Record,
                         // Unchecked only admits named structs. It keeps its own

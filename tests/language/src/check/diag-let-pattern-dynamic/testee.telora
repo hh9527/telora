@@ -1,7 +1,0 @@
-use std::dyn as dyn;
-
-pub def invalid = {
-    let pair = dyn::pack((Tuple([Int, Int])).type, (1, 2));
-    let (left, right) = pair;
-    left
-};

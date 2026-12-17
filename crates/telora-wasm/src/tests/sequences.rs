@@ -316,8 +316,7 @@ fn plans_are_ordinary_values_and_fold_reuse_preserves_the_initial_value() {
             [9, 1, 2, 3],
             [9, 1, 2, 3],
             [1, 2, 3],
-            [11, 12, 13],
-            ["plan"]
+            [11, 12, 13]
         ])
     );
 }

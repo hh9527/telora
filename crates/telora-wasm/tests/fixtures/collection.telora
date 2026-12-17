@@ -1,4 +1,3 @@
-use std::dyn as dyn;
 use std::regex as regex;
 use std::fmt as fmt;
 use std::hash as hash;
@@ -10,7 +9,6 @@ pub def answer: Fn(Int) -> Fn() -> (Bool, Bool, Bool, Bool, String, Bool, Int, I
     let item: Item = {label: "a long shared string é🦀", values: [number, number + 1]};
     let alias = item;
     let dictionary: Dict(Item) = {first: item, second: alias};
-    let dynamic = dyn::pack(Item.type, item);
     let pattern = regex::compile("^a.*string");
     let format = fmt::concat(["[", "]"], [fmt::from_string(item.label)]);
     let digest = hash::update_string(hash::new(), item.label);
@@ -18,7 +16,7 @@ pub def answer: Fn(Int) -> Fn() -> (Bool, Bool, Bool, Bool, String, Bool, Int, I
     let tree = Tree::More((number, Tree::More((number + 1, Tree::Empty))));
     fn() {
         (item == alias, dictionary.first == item,
-         dyn::project_with(Item.type, dynamic) == Some(item),
+         alias == item,
          regex::is_match(pattern, item.label),
          fmt::render(format), hash::finish(digest) == hash::finish(hash::update_string(hash::new(), item.label)),
          match wrapped {Count(n) => n},

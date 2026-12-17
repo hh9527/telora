@@ -11,7 +11,6 @@ native indent: Fn(String, Int) -> String;
 native ensure_trailing_newline: Fn(String) -> String;
 native trim_margin: Fn(String, String) -> String;
 use std::_parse::{ FromStr, ParseError };
-use std::type_desc::{ TypeDesc };
 
 @property(PropertyTarget::Type)
 type DecodeByParse = struct {};
@@ -22,11 +21,11 @@ type EncodeByDisplay = struct {};
 def parse: for(A: FromStr) Fn(String) -> Result(A, ParseError) = fn(input) {
     FromStr::from_str(input)
 };
-def decode_by_parse: Fn(TypeDesc, Option(DecodeByParse)) -> DecodeByParse = fn(target, previous) {
+def decode_by_parse: Fn(Type, Option(DecodeByParse)) -> DecodeByParse = fn(target, previous) {
     let property: DecodeByParse = {};
     property
 };
-def encode_by_display: Fn(TypeDesc, Option(EncodeByDisplay)) -> EncodeByDisplay = fn(target, previous) {
+def encode_by_display: Fn(Type, Option(EncodeByDisplay)) -> EncodeByDisplay = fn(target, previous) {
     let property: EncodeByDisplay = {};
     property
 };

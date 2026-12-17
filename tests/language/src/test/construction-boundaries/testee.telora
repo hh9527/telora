@@ -1,7 +1,6 @@
 use std::test as test;
 use std::json as json;
 use std::codec as codec;
-use std::dyn as dyn;
 use std::array as array;
 use self::reexport::{Box, Counted, Choice, Countdown, consume};
 use crate::test_support::{expect};
@@ -34,8 +33,8 @@ pub def inferred_candidate_rejected: test::Test = test::should_fail_with(fn() {
 }, "count below minimum");
 pub def unconstrained_identity: test::Test = test::should_ok(fn() {
     let candidate: Unchecked(Box(String)) = {value: "hi", count: 0};
-    let copy = identity(candidate);
-    expect(dyn::project_with((Box(String)).type, dyn::pack((Unchecked(Box(String))).type, copy)) == None)
+    let copy: Unchecked(Box(String)) = identity(candidate);
+    expect(copy.count == 0)
 });
 
 pub def wire_contract: test::Test = test::should_ok(fn() {
@@ -69,15 +68,6 @@ pub def codec_generic: test::Test = test::should_fail_with(fn() {
     match json::decode@[(Box(String))]("{\"value\":\"hi\",\"count\":0}") {
         Ok(value) => value, Err(error) => raise!(error),
     }
-}, "count below minimum");
-pub def dyn_candidate: test::Test = test::should_ok(fn() {
-    let value: Unchecked(Box(String)) = {value: "hi", count: 0};
-    let packed = dyn::pack((Unchecked(Box(String))).type, value);
-    expect(dyn::project_with((Box(String)).type, packed) == None)
-});
-pub def dyn_pack_checks: test::Test = test::should_fail_with(fn() {
-    let value: Unchecked(Box(String)) = {value: "hi", count: 0};
-    dyn::pack((Box(String)).type, value)
 }, "count below minimum");
 pub def recursive_check: test::Test = test::should_ok(fn() {
     expect(Countdown(100).0 == 100)

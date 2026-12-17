@@ -1,5 +1,4 @@
 use std::codec::{encode, Value};
-use std::dyn as dyn;
 def seed: Int = dbg!(41, "initialize");
 type Row = struct {name: String, value: Int};
 def original: Row = {name: "é🦀", value: 42};
@@ -9,7 +8,7 @@ pub def answer: Fn() -> Value = fn() {
     let record = dbg!(original);
     let function = dbg!(callback);
     let dict: Dict(Int) = {b: 2, a: 1};
-    let other = dbg!((True, (), b"ab", [1, 2], dict, Some(3), -0.0, dyn::pack(Int.type, number)));
+    let other = dbg!((True, (), b"ab", [1, 2], dict, Some(3), -0.0));
     encode([number == 42, record == original, function == callback])
 };
 pub def evaluated: Value = answer();

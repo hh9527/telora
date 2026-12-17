@@ -1,14 +1,11 @@
 use std::test as test;
 use std::codec as codec;
-use std::dyn as dyn;
 use std::value::{ Value };
-use std::type_desc as type_desc;
 use crate::test_support::{ expect };
 use self::model::{ External as RemoteId, Packet as RemoteBox };
 
 type UserId = struct(Int);
 type Box(T) = struct(T);
-type IdConstructor = Fn(Int) -> UserId;
 type Item = struct { value: Int };
 type WrappedItem = struct(Item);
 type Maybe = struct(Option(Int));
@@ -48,16 +45,8 @@ pub def type_facet: test::Test = test::should_ok(fn() {
     let metadata: Type = UserId.type;
     let boxed: Type = Box(Int).type;
     let family: Fn(Type) -> Type = fn(metadata) { metadata };
-    expect(type_desc::kind(metadata) == type_desc::TypeDescKind::Ref && type_desc::kind(boxed) == type_desc::TypeDescKind::Ref
-        && type_desc::kind(family(boxed)) == type_desc::TypeDescKind::Ref)
-});
-
-pub def constructor_dyn: test::Test = test::should_ok(fn() {
-    let packed = dyn::pack((IdConstructor).type, UserId);
-    expect(match dyn::project_with((IdConstructor).type, packed) {
-        Some(make) => make(14).0 == 14,
-        None => False,
-    })
+    expect(metadata == UserId.type && boxed == Box(Int).type
+        && family(boxed) == boxed)
 });
 
 pub def imported: test::Test = test::should_ok(fn() {
@@ -76,10 +65,10 @@ pub def ordinary_metadata_function: test::Test = test::should_ok(fn() {
     let local: Fn(Int) -> TypeOf(UserId) = fn(value) { UserId.type };
     let local_metadata = local(1);
     let witness: TypeOf(UserId) = UserId.type;
-    expect(type_desc::kind(identity(metadata)) == type_desc::TypeDescKind::Ref
-        && type_desc::kind(identity(local_metadata)) == type_desc::TypeDescKind::Ref
-        && type_desc::kind(identity(witness)) == type_desc::TypeDescKind::Ref
-        && type_desc::kind(identity(model::metadata)) == type_desc::TypeDescKind::Ref)
+    expect(identity(metadata) == UserId.type
+        && identity(local_metadata) == UserId.type
+        && identity(witness) == UserId.type
+        && identity(model::metadata) == model::metadata)
 });
 
 pub def contextual_payload: test::Test = test::should_ok(fn() {

@@ -1,5 +1,4 @@
 native type Type @0;
-native type Dyn @1;
 native type Never @2;
 native type Unit @3;
 native type Int @4;
@@ -22,7 +21,7 @@ native type Property @19;
 
 native property: Fn(PropertyTarget) -> Fn(Type, Option(PropertyAttr)) -> PropertyAttr;
 
-pub use self::{ Type, Dyn, Never, Unit, Int, Float, String, Bytes, Bool,
+pub use self::{ Type, Never, Unit, Int, Float, String, Bytes, Bool,
     PropertyTarget, Array, Map, Dict, TypeOf, Unchecked, Tuple, Func,
     Option, Result, FoldControl, Property, property };
 

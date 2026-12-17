@@ -15,7 +15,7 @@ fn debug_is_observational_and_separate_from_diagnostics() {
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].repr, "41");
     assert_eq!(initial[0].message.as_deref(), Some("initialize"));
-    assert_eq!(initial[0].line, 5);
+    assert_eq!(initial[0].line, 4);
     assert_eq!(session.call(&[]).unwrap(), serde_json::json!(vec![true; 5]));
     let events = session.take_debug_events().unwrap();
     assert_eq!(
@@ -24,7 +24,7 @@ fn debug_is_observational_and_separate_from_diagnostics() {
             "42",
             "{name: \"é🦀\", value: 42}",
             "<fn>",
-            "(True, (), b\"\\x61\\x62\", [1, 2], {a: 1, b: 2}, Some(3), None, Ready, Code(\"ok\"), -0.0, <dyn>)",
+            "(True, (), b\"\\x61\\x62\", [1, 2], {a: 1, b: 2}, Some(3), None, Ready, Code(\"ok\"), -0.0)",
             "42",
             "{name: \"é🦀\", value: 42}",
         ]

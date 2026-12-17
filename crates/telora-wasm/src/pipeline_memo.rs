@@ -109,7 +109,14 @@ impl Emitter<'_> {
         self.extend([I::LocalGet(value), I::Return, I::End, I::End]);
         self.extend([I::LocalGet(status), I::I32Const(1), I::I32Eq]);
         self.emit(I::If(BlockType::Empty));
-        self.reflection_failure(calc, "pipeline node computation depends on itself")?;
+        let msg = self.text_as(
+            self.key.node,
+            self.string_type()?,
+            b"pipeline node computation depends on itself",
+        )?;
+        let count = self.local(ValType::I32);
+        self.extend([I::I32Const(1), I::LocalSet(count)]);
+        self.report(self.key.node, msg, calc, count, false);
         self.emit(I::End);
         self.store64(cell, DATA, 1);
         let origin = self.computation_origin(self.key.node)?;

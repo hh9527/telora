@@ -311,6 +311,15 @@ impl<'a> Emitter<'a> {
         ]);
         result
     }
+    pub(crate) fn read32(&mut self, pointer: u32, offset: u64) -> u32 {
+        let value = self.local(ValType::I32);
+        self.extend([
+            I::LocalGet(pointer),
+            I::I32Load(memory(offset, 2)),
+            I::LocalSet(value),
+        ]);
+        value
+    }
     pub fn store32(&mut self, pointer: u32, offset: u64, value: u32) {
         self.extend([
             I::LocalGet(pointer),

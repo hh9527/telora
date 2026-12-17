@@ -1,8 +1,6 @@
 use std::test as test;
-use std::type_desc as type_desc;
 use std::json as json;
 use std::codec as codec;
-use std::dyn as dyn;
 use std::value::{ Value };
 use crate::test_support::{ expect };
 
@@ -12,23 +10,13 @@ type Box(T) = struct(T);
 type Nested = struct(UserId);
 type Tree = struct(Option(Tree));
 
-pub def reflection: test::Test = test::should_ok(fn() {
-    let body = match type_desc::resolve(UserId.type) {
-        Ok(body) => body,
-        Err(error) => fail!(error.message),
-    };
-    expect(type_desc::kind(UserId.type) == type_desc::TypeDescKind::Ref
-        && type_desc::kind(body) == type_desc::TypeDescKind::Newtype
-        && type_desc::children(body) == [(Int).type])
-});
-
 pub def codec_roundtrip: test::Test = test::should_ok(fn() {
     let id = match json::decode@[UserId]("7") {
         Ok(value) => value,
         Err(error) => raise!(error),
     };
     expect(id.0 == 7 && codec::encode(id) == Value::Int(7)
-        && dyn::project_with(OtherId.type, dyn::pack(UserId.type, id)) == None)
+        && OtherId.type != UserId.type)
 });
 
 pub def nested_payload_identity: test::Test = test::should_ok(fn() {
@@ -61,16 +49,3 @@ pub def decode_failure_input: test::Test = test::should_fail_with(fn() {
         Err(error) => raise!(error),
     }
 }, "expected Int");
-
-pub def dynamic_payload: test::Test = test::should_ok(fn() {
-    let nested = match json::decode@[Nested]("10") {
-        Ok(value) => value,
-        Err(error) => raise!(error),
-    };
-    let items = match dyn::tuple_items(dyn::pack(Nested.type, nested)) {
-        Ok(items) => items,
-        Err(error) => fail!(error.message),
-    };
-    expect(dyn::project_with(UserId.type, items[0]) == Some(nested.0)
-        && dyn::project_with((Int).type, items[0]) == None)
-});

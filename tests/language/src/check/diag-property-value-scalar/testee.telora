@@ -1,4 +1,3 @@
-use std::type_desc::{TypeDesc};
-def deco: Fn(TypeDesc, Option(Int)) -> Int = fn(target, previous) { 1 };
+def deco: Fn(Type, Option(Int)) -> Int = fn(target, previous) { 1 };
 @deco type Target = struct {};
 pub use self::{Target};

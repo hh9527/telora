@@ -1,7 +1,6 @@
-use std::type_desc::{TypeDesc};
 @property(PropertyTarget::Field)
 type Prop = struct {};
-def deco: Fn(TypeDesc, Option(Prop)) -> Prop = fn(target, previous) {
+def deco: Fn(Type, Option(Prop)) -> Prop = fn(target, previous) {
     let value: Prop = {};
     value
 };

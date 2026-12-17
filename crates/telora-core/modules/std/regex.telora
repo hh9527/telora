@@ -1,4 +1,3 @@
-use std::type_desc::{ TypeDesc };
 use std::_parse::{ FromStr, parse_target };
 
 native type Regex @0;
@@ -8,7 +7,7 @@ type ParseBy = struct { regex: Regex };
 
 native compile: Fn(String) -> Regex;
 native is_match: Fn(Regex, String) -> Bool;
-native parse_by: Fn(Regex) -> Fn(TypeDesc, Option(ParseBy)) -> ParseBy;
+native parse_by: Fn(Regex) -> Fn(Type, Option(ParseBy)) -> ParseBy;
 
 impl(T: Property(ParseBy)) FromStr for T {
     from_str: fn(input) { parse_target(T.type, input) },

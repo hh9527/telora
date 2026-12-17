@@ -1,5 +1,4 @@
 use std::codec::{encode, Value};
-use std::dyn as dyn;
 use std::_rt as rt;
 
 def seed: Int = dbg!(41, "initialize");
@@ -13,7 +12,7 @@ pub def answer: Fn() -> Value = fn() {
     let function = dbg!(callback);
     let dict: Dict(Int) = {b: 2, a: 1};
     let other = dbg!((True, (), b"ab", [1, 2], dict, Some(3), None.ty!(Option(Int)),
-        Status::Ready, Status::Code("ok"), -0.0, dyn::pack(Int.type, number)));
+        Status::Ready, Status::Code("ok"), -0.0));
     let observed = rt::with_diagnostics(fn(ignored: ()) { dbg!(number) })(());
     let origin = rt::with_diagnostics(fn(ignored: ()) { fail!("origin", dbg!(original)) })(());
     encode([number == 42, record == original, function == callback,

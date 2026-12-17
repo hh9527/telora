@@ -318,7 +318,6 @@ pub enum TypeConstructor {
     Never,
     Type,
     TypeOf,
-    Dyn,
     Option,
     Result,
     FoldControl,

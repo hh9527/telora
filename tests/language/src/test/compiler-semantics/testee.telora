@@ -2,7 +2,6 @@ use std::test as test;
 use crate::test_support::{expect};
 use std::dict as dict;
 use std::string as string;
-use std::type_desc as type_desc;
 
 type State = enum {Ok, Err};
 type Operations = struct {increment: Fn(Int) -> Int};
@@ -145,7 +144,7 @@ pub def call_sections: test::Test = test::should_ok(fn() {
         let twice = add\(_0, _0);
         let increment = fn(value) { value + 1 };
         let apply = fn(callback, value) { callback(value) };
-        let describe = fn(metadata: Type) { type_desc::kind(metadata) };
+        let describe = fn(metadata: Type) { metadata == Array(Int).type };
         let describe_type = describe\(_);
         let second = fn(first, second) { second };
         let make: Fn() -> Fn(Int) -> Int = fn() { fn(value) { value } };
@@ -155,7 +154,7 @@ pub def call_sections: test::Test = test::should_ok(fn() {
             && twice(21) == 42
             && (40 |> add\(_, 2)) == 42
             && apply(increment\(_), 41) == 42
-            && describe_type(Array(Int).type) == type_desc::TypeDescKind::Array
+            && describe_type(Array(Int).type)
             && reevaluated(1) != reevaluated(2)
     })
 });

@@ -8,7 +8,7 @@ use self::namespace as nested;
 use self::open_namespace as opened;
 use self::second::{answer, identity as relayed};
 use self::opaque_facade::{State};
-use std::type_desc as type_desc;
+use std::hash as hash;
 use std::array as array;
 
 type StringBox = Box(String);
@@ -142,8 +142,7 @@ pub def reexport_identity: test::Test = test::should_ok(fn() {
 
 pub def opaque_reexport: test::Test = test::should_ok(fn() {
     expect(
-        type_desc::kind((State).type) == type_desc::TypeDescKind::Opaque
-            && type_desc::opaque_name((State).type) == Some("std/hash#HashState")
+        (State).type == (hash::HashState).type
     )
 });
 

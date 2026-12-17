@@ -1,3 +1,0 @@
-use std::dyn as dyn;
-type State = enum {Ready};
-pub def value = dyn::pack((Dyn).type, State::Ready);

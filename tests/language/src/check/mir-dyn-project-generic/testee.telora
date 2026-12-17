@@ -1,5 +1,0 @@
-use std::dyn as dyn;
-def project: for(A) Fn(Dyn) -> Option(A) = fn(value) {
-    dyn::project@[A](value)
-};
-pub use self::{project};

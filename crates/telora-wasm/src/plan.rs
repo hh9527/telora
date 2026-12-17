@@ -116,7 +116,6 @@ pub(crate) struct Plan {
     pub parse_codecs: BTreeSet<TypeId>,
     pub display_codecs: BTreeSet<TypeId>,
     pub codec_property_type: Option<TypeId>,
-    pub reflection: Vec<u8>,
     pub origins: crate::value_origins::OriginConstants,
     pub native_signatures: BTreeSet<TypeId>,
     /// Transitive demand roots indexed by generated function-table ordinal.
@@ -158,7 +157,6 @@ impl Plan {
             parse_codecs: BTreeSet::new(),
             display_codecs: BTreeSet::new(),
             codec_property_type: None,
-            reflection: vec![],
             origins: Default::default(),
             native_signatures: BTreeSet::new(),
             function_demand_roots: vec![],
@@ -326,28 +324,6 @@ impl Plan {
                 },
                 0,
             );
-        }
-        if executable.closure().nodes().iter().any(|root| {
-            crate::natives::identity(mir, root.node).is_some_and(|(module, name)| {
-                module == 3
-                    || (module == 2
-                        && matches!(
-                            name,
-                            "kind"
-                                | "get_field_value"
-                                | "get_variant_index"
-                                | "get_variant_payload"
-                                | "tag_raw"
-                                | "payload_raw"
-                                | "array_items_raw"
-                                | "tuple_items_raw"
-                                | "fields_raw"
-                                | "field_raw"
-                        ))
-            })
-        }) {
-            plan.reflection =
-                crate::reflection_data::build(executable.sealed_mir().types(), &plan.layouts)?;
         }
         plan.validate_function_dependencies(executable)?;
         // Constructor identity is (closed signature, variant), independent of

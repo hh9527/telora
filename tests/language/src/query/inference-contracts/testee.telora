@@ -1,5 +1,4 @@
 use std::value::{Value};
-use std::dyn as dyn;
 def apply: for(A, B) Fn(Fn(A) -> B, A) -> B = fn(callback, value) { callback(value) };
 
 def select: for(A) Fn(Bool, A) -> A = fn(condition, value) {
@@ -86,12 +85,11 @@ def dict_union: Dict(Scalar) = {
     let strings: Dict(Scalar) = {b: Scalar::Text("x")};
     {...ints, ...strings}
 };
-def field_projection: (Int, String, Int, Dyn) = {
+def field_projection: (Int, String, Int) = {
     let record: Dict(Int) = {value: 1};
     let dictionary: Dict(String) = {value: "x"};
     let alternative: Dict(Int) = if True { {value: 1} } else { {value: 2} };
-    let dynamic = dyn::pack((Int).type, record.value);
-    (record.value, dictionary.value, alternative.value, dynamic)
+    (record.value, dictionary.value, alternative.value)
 };
 
 def stop: Fn() -> Never = fn() { fail!("stop") };

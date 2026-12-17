@@ -1,12 +1,10 @@
 use std::test as test;
-use std::dyn as dyn;
 use crate::test_support::{expect};
 
 type Full = struct {x: Int, label: String};
 type Label = struct {label: String};
 type Count = struct {x: Int};
 type WrongCount = struct {x: String};
-type SameShape = struct {x: Int, label: String};
 type Child = struct {value: Int};
 type Parent = struct {child: Child, values: Array(Int)};
 type Box(A) = struct {value: A};
@@ -18,9 +16,7 @@ pub def nominal_chain: test::Test = test::should_ok(fn() {
     let updated = base <~ label <~ count <~ {x: 3,};
     let checked: Full = updated;
     expect(checked.x == 3 && checked.label == "patch"
-        && base.x == 1 && base.label == "base"
-        && dyn::project_with((SameShape).type, dyn::pack((Full).type, updated)) == None
-        && dyn::project_with((Full).type, dyn::pack((Full).type, updated)) == Some(checked))
+        && base.x == 1 && base.label == "base")
 });
 
 pub def spread_order: test::Test = test::should_ok(fn() {

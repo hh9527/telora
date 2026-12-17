@@ -29,9 +29,6 @@ impl Emitter<'_> {
     pub fn native(&mut self) -> Result<u32, String> {
         match identity(self.mir, self.key.node) {
             Some((1, "equal")) => self.equal_native(),
-            Some((2, name)) => self.dynamic_native(name),
-            Some((3, name)) => self.reflect_native(name),
-            Some((38, name)) => self.type_memorizer_native(name),
             Some((39, name)) => self.pipeline_native(name),
             Some((41, "compare")) => self.map_key_compare(),
             Some((41, "order_kind")) => self.map_order_kind(),

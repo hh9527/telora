@@ -3,10 +3,22 @@ use crate::{
     emit::Emitter,
     plan::{Key, Special},
 };
-use telora_core::mir::TypeConstructor as T;
+use telora_core::mir::{TypeConstructor as T, TypeId};
 use wasm_encoder::{BlockType, Instruction as I, ValType};
 
 impl Emitter<'_> {
+    fn reflected_scalar(&mut self, ty: TypeId, bits: u32, input: u32) -> Result<u32, String> {
+        let value = self.value_as(self.key.node, ty, SCALAR_BYTES)?;
+        self.extend([
+            I::LocalGet(value),
+            I::LocalGet(bits),
+            I::I64ExtendI32U,
+            I::I64Store(memory(DATA, 3)),
+        ]);
+        self.copy(value, 0, input, LOC_BYTES);
+        Ok(value)
+    }
+
     pub fn regex_native(&mut self, name: &str) -> Result<u32, String> {
         let node = self.key.node;
         let args = self.mir.types[self.ty(node)?.index()].arguments.clone();

@@ -1,12 +1,11 @@
 use std::blame::{BlameError};
-use std::dyn as dyn;
 use std::test as test;
 use crate::test_support::{expect};
 use self::provider as provider;
 
 pub def identity: test::Test = test::should_ok(fn() {
     let error: BlameError = provider::error;
-    expect(dyn::project_with((BlameError).type, dyn::pack((BlameError).type, error)) == Some(provider::error))
+    expect(error == provider::error)
 });
 
 pub def empty: test::Test = test::should_ok(fn() {

@@ -1,2 +1,0 @@
-use std::dyn as dyn;
-pub def invalid = dyn::pack@[Int]((Int).type, "wrong");

@@ -1,7 +1,0 @@
-use std::dyn as dyn;
-
-pub def t0321_should_error = {
-    let left = dyn::pack((String).type, "a");
-    let right = dyn::pack((Int).type, 1);
-    left < right
-};

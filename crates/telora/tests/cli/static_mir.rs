@@ -1020,7 +1020,7 @@ fn dump_types_layout_is_static_deterministic_and_hidden() {
 }
 
 #[test]
-fn concrete_layouts_close_recursive_wrapped_callable_and_dynamic_types() {
+fn concrete_layouts_close_recursive_wrapped_and_callable_types() {
     let cwd = fixture();
     fs::write(
         cwd.join("src/main.telora"),
@@ -1043,8 +1043,6 @@ fn concrete_layouts_close_recursive_wrapped_callable_and_dynamic_types() {
         pub def empty: Array(Never) = [];
         pub def dictionary: Dict(Int) = {x: 1};
         pub def keyed: Map(Int,String) = std::map::from_pairs([(1,"one")]);
-        pub def accepts_dyn: Fn(Dyn) -> Dyn = fn(value: Dyn) { value };
-        pub def dynamics: Array(Dyn) = [];
     "#,
     )
     .unwrap();
@@ -1104,9 +1102,6 @@ fn concrete_layouts_close_recursive_wrapped_callable_and_dynamic_types() {
             .iter()
             .any(|r| r["entry"]["constructor"] == "Tuple" && r["entry"]["object"]["bytes"] == 40)
     );
-    assert!(entries.iter().any(|r| r["entry"]["constructor"] == "Dyn"
-        && r["entry"]["layout"]["shape"]["value_bytes"] == 32));
-    assert!(entries.iter().any(|r| r["type_name"] == "Array(Dyn)" && r["entry"]["object"]["element_stride"] == 32));
     assert!(entries.iter().any(|r| {
         r["entry"]["constructor"] == "Namespace" && r["entry"]["layout"]["status"] == "compile_time"
     }));

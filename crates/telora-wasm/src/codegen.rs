@@ -336,8 +336,7 @@ fn compile(
     }
     let (code, relocations) = code.finish(5);
     module.section(&code);
-    let mut static_image = plan.reflection.clone();
-    static_image.extend_from_slice(&plan.origins.borrow().bytes);
+    let static_image = plan.origins.borrow().bytes.clone();
     if !static_image.is_empty() {
         let mut data = DataSection::new();
         data.active(0, &ConstExpr::i32_const(0), static_image.iter().copied());

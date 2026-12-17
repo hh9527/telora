@@ -1,5 +1,4 @@
 use std::codec::{encode, Value};
-use std::dyn as dyn;
 use std::_rt as rt;
 type Id = struct(Int);
 type Box(T) = struct(T);
@@ -11,12 +10,9 @@ pub def answer: Fn() -> (Array(Bool), rt::SourcePoint) = fn() {
     let number = Id(original);
     let nested = boxed(number);
     let row = Wrapped({value: 19});
-    let factory = dyn::pack((Fn(Int) -> Id).type, Id);
     let origin = rt::with_diagnostics(fn(ignored: ()) { fail!("projected", number.0) })(());
     ([number.0 == 42, nested.0.0 == 42, row.0.value == 19,
       Box("text").0 == "text", encode(nested) == Value::Int(42),
-      match dyn::project_with((Fn(Int) -> Id).type, factory) {
-        Some(make) => make(7).0 == 7, None => False,
-      }],
+      Id(7).0 == 7],
       match origin { Err(reports) => reports[0].locs[1].start, Ok(_) => {line: 0, offset: 0} })
 };

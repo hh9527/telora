@@ -1,5 +1,4 @@
 use std::test as test;
-use std::type_desc as desc;
 use self::types::{pair as Pair, Wrapped};
 use crate::test_support::{expect};
 
@@ -18,11 +17,9 @@ pub def values: test::Test = test::should_ok(fn() {
 });
 pub def metadata: test::Test = test::should_ok(fn() {
     let witness: TypeOf(Pair) = (Int, String).type;
-    let items = (Int.type, String.type);
     let singleton: Type = (Int,).type;
     let number: Type = Int.type;
     expect(witness == Pair.type);
-    expect(desc::children(witness) == [items.0, items.1]);
     expect(().type == Unit.type);
     expect(singleton != number);
     expect(Wrapped.type == Wrapped.type)

@@ -1,5 +1,4 @@
 use std::test as test;
-use std::dyn as dyn;
 use std::eq as eq;
 use std::eq::{equal as same};
 use crate::test_support::{expect};
@@ -57,13 +56,6 @@ pub def context_through_binding: test::Test = test::should_ok(fn() {
     let raw = {value: 42};
     expect([item] == [raw] && [raw] == [item]
         && (item, 1) == (raw, 1) && (raw, 1) == (item, 1))
-});
-pub def dynamic_boundary: test::Test = test::should_ok(fn() {
-    let dynamic = dyn::pack((Item).type, item);
-    expect(match dyn::project_with((Item).type, dynamic) {
-        Some(value) => value == item,
-        None => False,
-    })
 });
 pub def spreads: test::Test = test::should_ok(fn() {
     let raw = [{value: 42}];

@@ -1,1 +1,1 @@
-! requires Int or Bool, found Dyn
+! requires Int or Bool, found String

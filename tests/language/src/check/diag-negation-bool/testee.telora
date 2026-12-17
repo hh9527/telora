@@ -1,4 +1,4 @@
 pub def t0328_should_error = {
-    let invert: Fn(Dyn) -> Bool = fn(value) { !value };
+    let invert: Fn(String) -> Bool = fn(value) { !value };
     invert(1)
 };

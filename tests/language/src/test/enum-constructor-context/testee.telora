@@ -1,11 +1,8 @@
 use std::test as test;
-use std::dyn as dyn;
 use std::eq as eq;
-use std::type_desc as type_desc;
 use crate::test_support::{expect};
 
 type Status = enum { Ready, Failed(String) };
-type Make = Fn(String) -> Status;
 type Item = struct {value: Int};
 type Wrapped(A) = enum {Item(A)};
 def pair: for(A) Fn(A, A) -> Tuple([A, A]) = fn(a, b) { (a, b) };
@@ -24,9 +21,7 @@ pub def constructor_function: test::Test = test::should_ok(fn() {
     let some: Fn(Int) -> Option(Int) = Some;
     let failed: Fn(String) -> Status = Status::Failed;
     expect(identity(some)(7) == Some(7)
-        && failed("reason") == Status::Failed("reason")
-        && dyn::project_with((Status).type, dyn::pack((Status).type, failed("reason")))
-            == Some(Status::Failed("reason")))
+        && failed("reason") == Status::Failed("reason"))
 });
 
 pub def sibling_evidence: test::Test = test::should_ok(fn() {
@@ -34,14 +29,6 @@ pub def sibling_evidence: test::Test = test::should_ok(fn() {
     let first = pair(ready, Status::Failed("reason"));
     let last = pair(Status::Failed("reason"), ready);
     expect(first.0 == last.1 && first.1 == last.0)
-});
-
-pub def reflection: test::Test = test::should_ok(fn() {
-    let value: Option(Int) = Some(7);
-    let packed = dyn::pack((Option(Int)).type, value);
-    expect(type_desc::kind(dyn::desc(packed)) == type_desc::TypeDescKind::Enum
-        && dyn::kind(packed) == dyn::ValueKind::Tagged
-        && dyn::project_with((Option(Int)).type, packed) == Some(value))
 });
 
 pub def late_payload_context: test::Test = test::should_ok(fn() {
@@ -59,15 +46,6 @@ pub def propagation_context: test::Test = test::should_ok(fn() {
         Ok(item + 1)
     };
     expect(step(Ok(1)) == Ok(2) && step(Err("reason")) == Err("reason"))
-});
-
-pub def constructor_witness: test::Test = test::should_ok(fn() {
-    let make: Make = Status::Failed;
-    let packed = dyn::pack((Make).type, make);
-    expect(match dyn::project_with((Make).type, packed) {
-        Some(restored) => restored("reason") == Status::Failed("reason"),
-        None => False,
-    })
 });
 
 pub def generic_constructor_alias: test::Test = test::should_ok(fn() {

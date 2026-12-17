@@ -1,14 +1,12 @@
 use std::test as test;
 use std::codec as codec;
 use std::value::{ Value };
-use std::dyn as dyn;
 use self::model::{ Event as RemoteEvent, Message as Packet };
 use self::bridge::{ Make, Done as OpenDone };
 use crate::test_support::{ expect };
 
 type Event = enum { Progress(Int), Finished };
 type Message(T) = enum { Data(T), Empty };
-type EventConstructor = Fn(Int) -> Event;
 type Id = struct(Int);
 type Envelope = struct { id: Id };
 type Outer = enum { Wrapped(Envelope), Empty };
@@ -126,13 +124,8 @@ pub def builtin: test::Test = test::should_ok(fn() {
 });
 
 pub def ownership: test::Test = test::should_ok(fn() {
-    let make = dyn::pack((EventConstructor).type, Event::Progress);
     expect(codec::encode(Event::Progress(47)) == Value::Object({Progress: Value::Int(47)})
-        && codec::encode(Event::Finished) == Value::String("Finished")
-        && match dyn::project_with((EventConstructor).type, make) {
-            Option::Some(make) => codec::encode(make(48)) == Value::Object({Progress: Value::Int(48)}),
-            Option::None => Bool::False,
-        })
+        && codec::encode(Event::Finished) == Value::String("Finished"))
 });
 
 pub def imported: test::Test = test::should_ok(fn() {

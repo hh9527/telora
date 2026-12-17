@@ -3,12 +3,11 @@ const SOURCE: &str = r#"
 use std::build as build;
 use std::value::{Value};
 use std::codec as codec;
-use std::type_desc as td;
 type Count = struct(Int);
 type Prepared = struct {apply: Fn(Int) -> Int, token: Type};
 pub def answer: Fn(Int) -> Int = build::stage(
     fn() { {runtime: {apply: fn(x: Int) { x + 7 }, token: (Count).type}.ty!(Prepared), information: {"example": codec::encode(True)}} },
-    fn(prepared) { fn(input) { if td::name(prepared.token) == td::name((Count).type) { prepared.apply(input) } else { fail!("type identity lost") } } }
+    fn(prepared) { fn(input) { if prepared.token == (Count).type { prepared.apply(input) } else { fail!("type identity lost") } } }
 );
 "#;
 #[test]

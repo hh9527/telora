@@ -151,7 +151,6 @@ fn constructor_name(c: &T) -> &'static str {
         T::Never => "Never",
         T::Type => "Type",
         T::TypeOf => "TypeOf",
-        T::Dyn => "Dyn",
         T::Option => "Option",
         T::Result => "Result",
         T::FoldControl => "FoldControl",
@@ -573,12 +572,6 @@ impl<'a> Builder<'a> {
                     Some("ClosureEnvTable"),
                     "function_id:u32,environment_id:u32 (0 = no captures)",
                 )?,
-                T::Dyn => shape(
-                    24,
-                    8,
-                    Some("ValueTable"),
-                    "concrete_type:u32,storage:u32,payload:[u8;16] (0=inline data,1=boxed HeapId)",
-                )?,
                 T::Native(native) => {
                     if !matches!(
                         (native.module, native.slot),
@@ -729,10 +722,6 @@ impl<'a> Builder<'a> {
             "ClosureEnvTable" => {
                 o.storage = Storage::Captures;
                 o.storage_rule="capture pointers followed by their closed TypeIds; each half contains capture_count u32 words in stable capture order; values remain separately owned; empty environments still receive identity".into();
-            }
-            "ValueTable" => {
-                o.storage = Storage::FullValue;
-                o.storage_rule="one full concrete value at offset 0; size and trace plan come from the enclosing Dyn layout; Dyn inlines data when data_bytes<=16 and alignment<=8, otherwise payload[0..4] is ValueTable HeapId; outer Dyn retains concrete value origin; inline heap references keep their original table".into();
             }
             "NativeResourceTable" => {
                 o.storage = Storage::Fixed { bytes: 8 };
