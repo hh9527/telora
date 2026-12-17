@@ -1,0 +1,10 @@
+[package]
+name = "telora-wasm-gc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "gc", "gc-copying", "runtime", "std"] }
+wasm-encoder = "0.259"
+telora-data = { path = "../telora-data" }
+regex = "1"
