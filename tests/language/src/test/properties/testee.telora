@@ -61,7 +61,7 @@ def variant_mark: Fn(VariantPropertyCtx, Option(Mark)) -> Mark = fn(ctx, previou
 type Marked = struct {@field_mark name: String};
 type Choice = enum {@variant_mark Some(Int), None};
 
-def accepts: for(T: Property(fmt::DisplayBy)) Fn(TypeOf(T)) -> Bool = fn(target) {
+def accepts: for(T: Property(Mark)) Fn(TypeOf(T)) -> Bool = fn(target) {
     True
 };
 
@@ -82,7 +82,7 @@ pub def verified_case: test::Test = test::should_ok(fn() {
     } && match props::get_variant_prop((Choice).type, 1, (Mark).type) {
         Some(item) => item.value == 21,
         None => False,
-    } && accepts(model::Endpoint.type)
+    } && accepts(Marked.type)
         && fmt::render(fmt::Display::fmt(endpoint, fmt::empty())) == "localhost:8080";
     expect(verified)
 });

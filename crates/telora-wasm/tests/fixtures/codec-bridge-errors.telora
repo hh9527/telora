@@ -8,7 +8,7 @@ impl string::FromStr for DecodeOnly {
     from_str: fn(input) { Ok({value: 7}.ty!(DecodeOnly)) },
 };
 @string::encode_by_display
-@fmt::display_by("{value}")
+@fmt::Display::by("{value}")
 type EncodeOnly = struct { value: Int };
 pub def answer: Fn() -> (Bool, Bool, Bool, Bool) = fn() {
     let decode: DecodeOnly = {value: 1};

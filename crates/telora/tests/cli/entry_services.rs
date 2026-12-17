@@ -109,7 +109,7 @@ fn publication_compiles_modules_and_snapshot_sources_without_original_files() {
         data js = import(json) "@src/module.json";
         data ya = import(yaml) "@src/module.yaml";
         data to = import(toml) "@src/module.toml";
-        @service::source("external")
+        @service::ServiceSources::source("external")
         type Model = struct {external: Value};
         impl service::TransformService for Model {
             init: fn(ctx) { {external: ctx.sources.external}.ty!(Self) },
@@ -117,8 +117,8 @@ fn publication_compiles_modules_and_snapshot_sources_without_original_files() {
                 Value::Object({modules: Value::Array([js, ya, to]), external: self.external, input})
             },
         };
-        @service::collection
-        pub type MainService = struct { @service::slot("transform") model: Model };
+        @service::ServiceCollection
+        pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
     "#,
     )
     .unwrap();
@@ -830,8 +830,8 @@ fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
                 }
             },
         };
-        @service::collection
-        pub type MainService = struct { @service::slot("transform") model: Model };
+        @service::ServiceCollection
+        pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
     "#).unwrap();
     let mut build = telora(&cwd);
     build.env("TELORA_WASM_TIMINGS", "1");
@@ -878,8 +878,8 @@ fn specialized_snapshot_does_not_publish_failed_initialization() {
             init: fn(ctx) { fail!("A failed") },
             transform: fn(self, input) { input },
         };
-        @service::collection
-        pub type MainService = struct { @service::slot("transform") model: Model };
+        @service::ServiceCollection
+        pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
     "#,
     )
     .unwrap();
@@ -1133,7 +1133,7 @@ type Model = struct {};
     fs::write(cwd.join("existing.wasm"), b"previous artifact").unwrap();
     let with_source = source.replace(
         "type Model = struct {};",
-        "@service::source(\"external\") type Model = struct {};",
+        "@service::ServiceSources::source(\"external\") type Model = struct {};",
     );
     fs::write(cwd.join("src/main.telora"), with_source).unwrap();
     for options in [

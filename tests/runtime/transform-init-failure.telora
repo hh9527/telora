@@ -4,5 +4,5 @@ impl service::TransformService for FailedInit {
     init: fn(ctx) { fail!("service initialization failed") },
     transform: fn(self, input) { input },
 };
-@service::collection
-pub type MainService = struct { @service::slot("transform") service: FailedInit };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") service: FailedInit };

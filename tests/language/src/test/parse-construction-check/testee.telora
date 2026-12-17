@@ -8,7 +8,7 @@ use crate::test_support::{expect};
 
 @string::decode_by_parse
 @string::encode_by_display
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 @regex::parse_by(regex::compile(r"^(?P<host>[^:]+):(?P<port>\d+)$"))
 @check(fn(value) {
     if value.port > 0 { Ok(()) } else { Err(blame!("positive port required", value.port)) }
@@ -17,7 +17,7 @@ type Endpoint = struct {host: String, port: Int};
 
 @string::decode_by_parse
 @string::encode_by_display
-@fmt::display_by("{name}@{endpoint}")
+@fmt::Display::by("{name}@{endpoint}")
 @regex::parse_by(regex::compile(r"^(?P<name>\w+)@(?P<endpoint>.+)$"))
 type Service = struct {name: String, endpoint: Endpoint};
 pub use self::{Endpoint};

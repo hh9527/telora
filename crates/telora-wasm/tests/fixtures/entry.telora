@@ -15,11 +15,11 @@ def from_metadata: Value = match get_type_prop(Loaded.type, SourceInfo.type) {
 
 pub def answer: Value = Value::Array([data, Value::Int(42)]);
 
-@entry::source("input")
+@entry::ServiceSources::source("input")
 type Model = struct {input: Value};
 impl entry::TransformService for Model {
     init: fn(ctx) { {input: ctx.sources.input}.ty!(Self) },
     transform: fn(self, input) { Value::Object({loaded: from_metadata, source: self.input, input}) },
 };
-@entry::collection
-pub type MainService = struct { @entry::slot("transform") service: Model };
+@entry::ServiceCollection
+pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: Model };

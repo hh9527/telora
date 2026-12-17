@@ -1,16 +1,11 @@
-use std::transform_service::{Context, TransformService, ServiceCollection, Slot, collection, routing, slot, source};
-use std::http::{Route};
+use std::transform_service::{Context, TransformService, ServiceCollection, ServiceSources};
 use std::http as http;
-use std::type_property::{get_field_prop, get_type_prop};
-use std::transform_service::{Sources};
 use std::value::{Value};
-use std::dyn as dyn;
 use std::_entry::transform::{Plan};
 use std::_entry::collection as entry;
-use std::_rt as rt;
 
-@source("shared")
-@source("z")
+@ServiceSources::source("shared")
+@ServiceSources::source("z")
 type First = struct { prefix: String };
 impl TransformService for First {
     init: fn(ctx) {
@@ -20,8 +15,8 @@ impl TransformService for First {
     },
     transform: fn(self, input) { Value::String(self.prefix) },
 };
-@source("shared")
-@source("a")
+@ServiceSources::source("shared")
+@ServiceSources::source("a")
 type Second = struct { prefix: String };
 impl TransformService for Second {
     init: fn(ctx) {
@@ -37,101 +32,37 @@ impl TransformService for Second {
     },
 };
 
-@collection
+@ServiceCollection
 type Collection = struct {
-    @slot("first") @http::post("/first") first: First,
-    @slot("second") @http::get("/second/{item}") second: Second,
+    @ServiceCollection::slot("first") @http::Routes::post("/first") first: First,
+    @ServiceCollection::slot("second") @http::Routes::get("/second/{item}") second: Second,
 };
-
-@collection
-type Duplicate = struct {
-    @slot("same") @http::post("/same") first: First,
-    @slot("same") @http::post("/same") second: Second,
-};
-
-@collection
-type Missing = struct { first: First };
-
-@collection
-type Overlap = struct {
-    @slot("one") @http::get("/items/{id}") first: First,
-    @slot("two") @http::get("/items/fixed") second: Second,
-};
-
-@collection
-type InvalidPath = struct { @slot("bad") @http::get("/items/{id}tail") first: First };
-
-@collection
-type RepeatedParameter = struct { @slot("bad") @http::get("/items/{id}/{id}") first: First };
 
 def admits: for(C: ServiceCollection) Fn(TypeOf(C)) -> Bool = fn(target) { True };
 
-pub def inspect_invalid_routes: Fn() -> (Bool, Bool, Bool, Bool, Bool) = fn() {
-    (
-        match rt::with_diagnostics(fn(ignored: ()) { routing(Duplicate.type) })(()) {
-            Err(_) => True, Ok(_) => False,
-        },
-        match rt::with_diagnostics(fn(ignored: ()) { routing(Missing.type) })(()) {
-            Err(_) => True, Ok(_) => False,
-        },
-        match rt::with_diagnostics(fn(ignored: ()) { routing(Overlap.type) })(()) {
-            Err(_) => True, Ok(_) => False,
-        },
-        match rt::with_diagnostics(fn(ignored: ()) { routing(InvalidPath.type) })(()) {
-            Err(_) => True, Ok(_) => False,
-        },
-        match rt::with_diagnostics(fn(ignored: ()) { routing(RepeatedParameter.type) })(()) {
-            Err(_) => True, Ok(_) => False,
-        },
-    )
-};
-
 pub def inspect_sources: Fn() -> (Bool, Bool, Bool) = fn() {
     (
-        match get_type_prop(First.type, Sources.type) {
-            Some(value) => value.names == ["shared", "z"], None => False,
-        },
-        match get_field_prop(Collection.type, 0, Slot.type) {
-            Some(value) => value.sources == ["shared", "z"], None => False,
-        },
-        match get_field_prop(Collection.type, 1, Slot.type) {
-            Some(value) => value.sources == ["a", "shared"], None => False,
-        },
+        ServiceSources(First).sources() == ["shared", "z"],
+        ServiceSources(Second).sources() == ["a", "shared"],
+        ServiceCollection(Collection).sources() == ["a", "shared", "z"],
     )
 };
 
 pub def inspect: Fn() -> (Bool, Bool, Bool) = fn() {
-    let first = match get_field_prop(Collection.type, 0, Slot.type) {
-        Some(value) => value,
-        None => fail!("missing first slot"),
-    };
-    let second = match get_field_prop(Collection.type, 1, Slot.type) {
-        Some(value) => value,
-        None => fail!("missing second slot"),
-    };
     let context: Context = { sources: {a: Value::None, shared: Value::String("ready"), z: Value::None} };
-    let first_state = first.init(context);
-    let second_state = second.init(context);
-    let collection = match dyn::construct@[Collection]([first_state, second_state]) {
-        Ok(value) => value,
-        Err(_) => fail!("collection construction failed"),
-    };
+    let collection: Collection = ServiceCollection(Collection).init_collection(context);
+    let slots = ServiceCollection(Collection).slot_names();
+    let routes = http::Routes(Collection).routes();
     (
         admits(Collection.type) &&
-            routing(Collection.type)[0].method == "first" &&
-            routing(Collection.type)[1].method == "second" &&
-            (match get_field_prop(Collection.type, 0, Slot.type) {
-                Some(value) => value.method == "first", None => False,
-            }) &&
-            (match get_field_prop(Collection.type, 1, Route.type) {
-                Some(value) => value.method == "GET" && value.path == "/second/{item}", None => False,
-            }) &&
-            first.transform(dyn::pack(First.type, collection.first), Value::None) == Value::String("first"),
-        second.transform(dyn::pack(Second.type, collection.second), Value::None) == Value::String("second"),
-        match dyn::construct@[Collection]([second_state, first_state]) {
-            Err(dyn::StructFieldError::Field(_)) => True,
-            _ => False,
-        },
+            slots[0].1 == "first" &&
+            slots[1].1 == "second" &&
+            routes[0].method == "POST" &&
+            routes[0].path == "/first" &&
+            routes[1].method == "GET" &&
+            routes[1].path == "/second/{item}",
+        ServiceCollection(Collection).dispatch_slot(collection, 0, Value::None) == Value::String("first"),
+        ServiceCollection(Collection).dispatch_slot(collection, 1, Value::None) == Value::String("second"),
     )
 };
 

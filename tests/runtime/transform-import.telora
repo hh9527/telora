@@ -6,5 +6,5 @@ impl service::TransformService for ImportedService {
     init: fn(ctx) { {output}.ty!(Self) },
     transform: fn(self, input) { Value::String(self.output) },
 };
-@service::collection
-pub type MainService = struct { @service::slot("transform") service: ImportedService };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") service: ImportedService };

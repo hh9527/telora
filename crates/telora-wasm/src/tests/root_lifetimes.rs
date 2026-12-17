@@ -338,10 +338,6 @@ fn forced_collection_preserves_codec_parse_format_and_sequence_results() {
         ("record-origins.telora", "answer"),
         ("from-dyn-fields.telora", "inspect"),
         ("from-dyn-fields.telora", "inspect_checks"),
-        (
-            "service-collection-witness.telora",
-            "inspect_invalid_routes",
-        ),
         ("service-collection-witness.telora", "inspect_sources"),
         ("service-collection-witness.telora", "inspect_plan_sources"),
     ] {

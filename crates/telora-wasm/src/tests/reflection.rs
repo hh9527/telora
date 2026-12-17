@@ -46,7 +46,6 @@ fn display_properties_initialize_and_render_nested_values_inside_wasm() {
             "localhost:8080",
             "api@localhost:8080 {ready} -0 api",
             "endpoint=explicit(localhost:8080)",
-            ["host", "port"],
             "absent"
         ])
     );

@@ -6,8 +6,8 @@ use std::regex as regex;
 def spin: Fn(Int) -> Int = fn(value) { spin(value) };
 def grow: Fn(Array(Int)) -> Int = fn(values) { grow([...values, ...values]) };
 
-@service::source("b")
-@service::source("a")
+@service::ServiceSources::source("b")
+@service::ServiceSources::source("a")
 type Model = struct {prefix: Value, pattern: regex::Regex};
 
 impl service::TransformService for Model {

@@ -161,8 +161,8 @@ generated="$build_root/check-all.telora"
     echo '    })'
     echo '    },'
     echo '};'
-    echo '@entry::collection'
-    echo 'pub type MainService = struct { @entry::slot("transform") checker: CheckerService };'
+    echo '@entry::ServiceCollection'
+    echo 'pub type MainService = struct { @entry::ServiceCollection::slot("transform") checker: CheckerService };'
 } >"$generated"
 
 printf '%s\n' '{"version":1,"members":["."]}' >"$workspace/telora-config.json"

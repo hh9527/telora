@@ -1,27 +1,62 @@
-use std::type_property::{FieldPropertyCtx};
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::string as string;
+use std::value::{Value};
 
-@property(PropertyTarget::Field)
-type Route = struct {method: String, path: String};
+type RouteSpec = struct {
+    slot_index: Int,
+    field_name: String,
+    method: String,
+    path: String,
+};
 
-def route: Fn(String, String) -> Fn(FieldPropertyCtx, Option(Route)) -> Route = fn(method, path) {
-    fn(ctx, previous) {
-        if path == "" {
-            fail!("HTTP service path must not be empty", ctx.name)
-        } else {
-            match previous {
-                Some(_) => fail!("duplicate HTTP service route declaration", ctx.name),
-                None => {method, path}.ty!(Route),
-            }
+@meta::auto_impl("std/_meta/http:expand_routes")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait Routes {
+    @meta::attr(Field) get: Fn(String),
+    @meta::attr(Field) post: Fn(String),
+    routes: Fn() -> Array(RouteSpec),
+};
+
+impl(T) Routes for T {
+    routes: fn() { [] },
+};
+
+def path_parameter: Fn(String) -> Option(String) = fn(segment) {
+    if string::starts_with(segment, "{") && string::ends_with(segment, "}") && string::length(segment) > 2 {
+        let opening = string::split(segment, "{");
+        if array::length(opening) != 2 || opening[0] != "" { None }
+        else {
+            let closing = string::split(opening[1], "}");
+            if array::length(closing) == 2 && closing[0] != "" && closing[1] == "" {
+                Some(closing[0])
+            } else { None }
         }
+    } else { None }
+};
+
+def path_matches: Fn(String, String) -> Bool = fn(template, path) {
+    match array::zip(string::split(template, "/"), string::split(path, "/")) {
+        Some(parts) => array::all(parts, fn(pair) {
+            if pair.0 == pair.1 { True }
+            else { match path_parameter(pair.0) { Some(_) => pair.1 != "", None => False } }
+        }),
+        None => False,
     }
 };
 
-def get: Fn(String) -> Fn(FieldPropertyCtx, Option(Route)) -> Route = fn(path) {
-    route("GET", path)
+def path_captures: Fn(String, String) -> Dict(Value) = fn(template, path) {
+    let parts = match array::zip(string::split(template, "/"), string::split(path, "/")) {
+        Some(parts) => parts,
+        None => fail!("HTTP route path length mismatch"),
+    };
+    dict::from_pairs(array::flat_map(parts, fn(pair) {
+        match path_parameter(pair.0) {
+            Some(name) => [(name, Value::String(pair.1))],
+            None => [],
+        }
+    }))
 };
 
-def post: Fn(String) -> Fn(FieldPropertyCtx, Option(Route)) -> Route = fn(path) {
-    route("POST", path)
-};
-
-pub use self::{Route, get, post};
+pub use self::{ RouteSpec, Routes, path_parameter, path_matches, path_captures };

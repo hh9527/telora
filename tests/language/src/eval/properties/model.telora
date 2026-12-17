@@ -1,6 +1,6 @@
 use std::fmt as fmt;
 
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 type Endpoint = struct {host: String, port: Int};
 
 pub use self::{Endpoint};

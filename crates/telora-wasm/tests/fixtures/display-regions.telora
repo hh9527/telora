@@ -14,14 +14,14 @@ impl fmt::Display for Custom { fmt: fn(value,f) {
     suffix(value.count,f)
 } };
 @string::encode_by_display
-@fmt::display_by("{name}:{count}")
+@fmt::Display::by("{name}:{count}")
 type Item = struct { name: String, count: Int };
-@fmt::display_by("service={item}/{ratio}")
+@fmt::Display::by("service={item}/{ratio}")
 type Service = struct { item: Item, ratio: Float };
 pub def answer: Fn(Int,String) -> Array(String) = fn(n,s) {
     let item:Item={name:s,count:n};
     let service:Service={item,ratio:0.125};
-    [fmt::to_string({name:s,count:n}.ty!(Custom)),fmt::to_string(item),fmt::to_string(service),fmt::render(fmt::display(Item.type,item))]
+    [fmt::to_string({name:s,count:n}.ty!(Custom)),fmt::to_string(item),fmt::to_string(service),fmt::render(fmt::display(item))]
 };
 
 pub def codec_answer:Fn()->String=fn(){json::stringify(codec::encode({name:"a",count:7}.ty!(Item)))};

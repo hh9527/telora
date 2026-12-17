@@ -4,7 +4,7 @@ use std::string as string;
 
 @string::decode_by_parse
 @string::encode_by_display
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 @regex::parse_by(regex::compile(r"^(?P<host>[^:]+):(?P<port>\d+)$"))
 @check(fn(value) {
     if value.port > 0 { Ok(()) }

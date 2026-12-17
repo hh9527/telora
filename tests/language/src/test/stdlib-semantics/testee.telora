@@ -6,7 +6,7 @@ use std::fmt as fmt;
 use std::option as option;
 use std::result as result;
 
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 type Endpoint = struct {host: String, port: Int};
 
 pub def option_and_result: test::Test = test::should_ok(fn() {
@@ -57,7 +57,7 @@ pub def dictionaries: test::Test = test::should_ok(fn() {
 pub def derived_display: test::Test = test::should_ok(fn() {
     let endpoint: Endpoint = {host: "localhost", port: 8080};
     expect(
-        fmt::render(fmt::display((Endpoint).type, endpoint)) == "localhost:8080"
+        fmt::render(fmt::display(endpoint)) == "localhost:8080"
     )
 });
 

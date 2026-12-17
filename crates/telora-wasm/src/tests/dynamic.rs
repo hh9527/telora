@@ -14,13 +14,78 @@ fn service_collection_field_witness_initializes_and_dispatches() {
         session.call(&[]).unwrap(),
         serde_json::json!([true, true, true])
     );
-    let bytes = compile_export(&source, "inspect_invalid_routes").unwrap();
-    let mut session = crate::session::Session::load(&bytes, 10_000_000).unwrap();
-    session.initialize().unwrap();
-    assert_eq!(
-        session.call(&[]).unwrap(),
-        serde_json::json!([true, true, true, true, true])
-    );
+    let invalid_collections = [
+        (
+            r#"
+use std::transform_service::{TransformService, ServiceCollection};
+use std::http as http;
+type Item = struct {};
+impl TransformService for Item { init: fn(ctx) { {}.ty!(Self) }, transform: fn(self, input) { input } };
+@ServiceCollection type Bad = struct {
+    @ServiceCollection::slot("same") @http::Routes::post("/same") first: Item,
+    @ServiceCollection::slot("same") @http::Routes::post("/same") second: Item,
+};
+pub def answer: Int = 0;
+"#,
+            "duplicate service method",
+        ),
+        (
+            r#"
+use std::transform_service::{TransformService, ServiceCollection};
+type Item = struct {};
+impl TransformService for Item { init: fn(ctx) { {}.ty!(Self) }, transform: fn(self, input) { input } };
+@ServiceCollection type Bad = struct { first: Item };
+pub def answer: Int = 0;
+"#,
+            "service field has no slot declaration",
+        ),
+        (
+            r#"
+use std::transform_service::{TransformService, ServiceCollection};
+use std::http as http;
+type Item = struct {};
+impl TransformService for Item { init: fn(ctx) { {}.ty!(Self) }, transform: fn(self, input) { input } };
+@ServiceCollection type Bad = struct {
+    @ServiceCollection::slot("one") @http::Routes::get("/items/{id}") first: Item,
+    @ServiceCollection::slot("two") @http::Routes::get("/items/fixed") second: Item,
+};
+pub def answer: Int = 0;
+"#,
+            "duplicate HTTP service route",
+        ),
+        (
+            r#"
+use std::transform_service::{TransformService, ServiceCollection};
+use std::http as http;
+type Item = struct {};
+impl TransformService for Item { init: fn(ctx) { {}.ty!(Self) }, transform: fn(self, input) { input } };
+@ServiceCollection type Bad = struct {
+    @ServiceCollection::slot("bad") @http::Routes::get("/items/{id}tail") first: Item,
+};
+pub def answer: Int = 0;
+"#,
+            "invalid HTTP path parameter",
+        ),
+        (
+            r#"
+use std::transform_service::{TransformService, ServiceCollection};
+use std::http as http;
+type Item = struct {};
+impl TransformService for Item { init: fn(ctx) { {}.ty!(Self) }, transform: fn(self, input) { input } };
+@ServiceCollection type Bad = struct {
+    @ServiceCollection::slot("bad") @http::Routes::get("/items/{id}/{id}") first: Item,
+};
+pub def answer: Int = 0;
+"#,
+            "duplicate HTTP path parameter",
+        ),
+    ];
+    for (bad_source, expected_msg) in invalid_collections {
+        let err = super::try_graph(bad_source)
+            .err()
+            .expect("invalid collection should fail Stage 0 validation");
+        assert!(err.contains(expected_msg), "{err}");
+    }
     let bytes = compile_export(&source, "inspect_sources").unwrap();
     let mut session = crate::session::Session::load(&bytes, 10_000_000).unwrap();
     session.initialize().unwrap();

@@ -221,3 +221,49 @@ pub def bad_splice_type: Fn() -> meta::Expr = fn() {
         bad_mir.diagnostics
     );
 }
+
+#[test]
+fn auto_impl_default_blanket_allows_auto_impl_override_and_plain_fallback() {
+    let trait_src = r#"
+use std::meta as meta;
+
+@meta::auto_impl("plugin/mod:expand")
+@meta::auto_impl_params(meta::ParamMode::None)
+pub trait RouteInfo {
+    @meta::attr(Field) tag: Fn(String),
+    count: Fn() -> Int,
+};
+
+impl(T) RouteInfo for T {
+    count: fn() { 0 },
+};
+"#;
+    let app_src = r#"
+use crate::traits::{RouteInfo};
+
+pub type Annotated = struct {
+    @RouteInfo::tag("a") first: Int,
+};
+
+pub type Plain = struct {
+    x: Int,
+};
+
+def use_route: for(T: RouteInfo) Fn() -> Int = fn() { RouteInfo(T).count() };
+pub def answer: Fn() -> (Int, Int) = fn() { (use_route@[Annotated](), use_route@[Plain]()) };
+"#;
+    let mut mir = graph(&[("@src/main", app_src), ("@src/traits", trait_src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    assert_eq!(mir.auto_impls.len(), 1);
+    let sealed = mir.seal().unwrap();
+    let export = mir
+        .exports
+        .iter()
+        .flatten()
+        .copied()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .unwrap();
+    let exe = sealed.seal_export(export).unwrap();
+    assert_eq!(exe.auto_impls().len(), 1);
+}

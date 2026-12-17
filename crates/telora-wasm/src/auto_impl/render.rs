@@ -352,16 +352,20 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
             }
         }
         MetaExpr::TraitMethod((trait_sym, method, type_args, args)) => {
-            let head = format!("{}::{method}", env.sym_ref(trait_sym));
             let args: Vec<_> = args
                 .iter()
                 .map(|a| render_expr(env, a))
                 .collect::<Result<_, _>>()?;
             if type_args.is_empty() {
-                format!("{head}({})", args.join(", "))
+                format!("{}::{method}({})", env.sym_ref(trait_sym), args.join(", "))
             } else {
                 let tys: Vec<_> = type_args.iter().map(|t| env.render_type_ref(t)).collect();
-                format!("{head}@[{}]({})", tys.join(", "), args.join(", "))
+                format!(
+                    "{}({}).{method}({})",
+                    env.sym_ref(trait_sym),
+                    tys.join(", "),
+                    args.join(", ")
+                )
             }
         }
         MetaExpr::Lambda((params, body)) => {
@@ -443,12 +447,23 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
                 format!("({})", items.join(", "))
             }
         }
-        MetaExpr::DictLit(fields) | MetaExpr::RecordLit((_, fields)) => {
+        MetaExpr::DictLit(fields) => {
             let mut entries = Vec::with_capacity(fields.len());
             for (key, val) in fields {
                 entries.push(format!("{key}: {}", render_expr(env, val)?));
             }
             format!("{{ {} }}", entries.join(", "))
+        }
+        MetaExpr::RecordLit((sym, fields)) => {
+            let mut entries = Vec::with_capacity(fields.len());
+            for (key, val) in fields {
+                entries.push(format!("{key}: {}", render_expr(env, val)?));
+            }
+            if sym.name.is_empty() {
+                format!("{{ {} }}", entries.join(", "))
+            } else {
+                format!("{{ {} }}.ty!({})", entries.join(", "), env.sym_ref(sym))
+            }
         }
         MetaExpr::RawExprRef(raw) => format!("({raw})"),
     })

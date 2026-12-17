@@ -8,7 +8,7 @@ type Count = struct(Int);
 
 type Input = struct {answer: Count, endpoint: String};
 
-@service::source("config")
+@service::ServiceSources::source("config")
 type InputService = struct {config: Value, base: Value};
 impl service::TransformService for InputService {
     init: fn(ctx) {
@@ -19,5 +19,5 @@ impl service::TransformService for InputService {
         Value::Array([self.config, self.base, codec::encode(decoded)])
     },
 };
-@service::collection
-pub type MainService = struct { @service::slot("transform") service: InputService };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") service: InputService };

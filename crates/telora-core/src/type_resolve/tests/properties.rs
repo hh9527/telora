@@ -915,7 +915,7 @@ fn codec_text_bridge_is_selected_by_property_and_requires_its_trait_capabilities
         use std::value::{Value};
         @string::decode_by_parse
         @string::encode_by_display
-        @fmt::display_by("{value}")
+        @fmt::Display::by("{value}")
         type Textual = struct { value: Int };
         impl string::FromStr for Textual {
             from_str: fn(input) { Ok({value: 1}.ty!(Textual)) },

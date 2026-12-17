@@ -24,8 +24,8 @@ impl service::TransformService for Detail {
     },
 };
 
-@service::collection
+@service::ServiceCollection
 pub type MainService = struct {
-    @service::slot("increment") @http::post("/increment") increment: Increment,
-    @service::slot("detail") @http::get("/details/{id}") detail: Detail,
+    @service::ServiceCollection::slot("increment") @http::Routes::post("/increment") increment: Increment,
+    @service::ServiceCollection::slot("detail") @http::Routes::get("/details/{id}") detail: Detail,
 };

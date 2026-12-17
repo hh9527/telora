@@ -1,5 +1,4 @@
-use std::transform_service::{Context, TransformService, Sources};
-use std::type_property as property;
+use std::transform_service::{Context, TransformService, ServiceSources};
 use std::value::{Value};
 use std::_rt as rt;
 use std::json as json;
@@ -7,11 +6,8 @@ use std::json as json;
 type Handler = Fn(Value) -> String;
 type Plan = (Array(String), Fn(Context) -> Handler);
 
-def prepare: for(S: TransformService) Fn(TypeOf(S)) -> Plan = fn(target) {
-    let sources = match property::get_type_prop(target, Sources.type) {
-        Some(sources) => sources.names,
-        None => [],
-    };
+def prepare: for(S: TransformService + ServiceSources) Fn(TypeOf(S)) -> Plan = fn(target) {
+    let sources = ServiceSources(S).sources();
     (sources, fn(ctx) {
         let service: S = TransformService(S).init(ctx);
         let observe = rt::with_diagnostics(fn(input: Value) {

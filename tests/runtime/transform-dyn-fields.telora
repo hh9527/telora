@@ -14,5 +14,5 @@ impl service::TransformService for Constructed {
     transform: fn(self, input) {Value::Int(self.answer)},
 };
 
-@service::collection
-pub type MainService = struct { @service::slot("transform") service: Constructed };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") service: Constructed };

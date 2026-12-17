@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use telora_core::mir::{AutoImplId, Mir, ModuleKind, ModuleTarget, SealedMir};
 use telora_core::module_resolve::{self, ModuleSpec};
 use telora_core::package::ResolvedWorkspace;
@@ -14,6 +15,8 @@ use telora_core::static_sources::{BUILTINS, native_module};
 const MAX_EXPANSION_ROUNDS: usize = 16;
 const PLUGIN_FUEL: u64 = 50_000_000;
 const PLUGIN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<String, CompiledPlugin>>> = OnceLock::new();
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AutoImplStats {
@@ -83,6 +86,14 @@ impl<'a> PluginResolver<'a> {
         };
 
         let mut sources = BTreeMap::new();
+        if plugin_crate == "std" {
+            if !BUILTINS.iter().any(|(name, _)| *name == plugin_module) {
+                return Err(format!(
+                    "built-in Stage 0 plugin module {plugin_module:?} (from {entry:?}) does not exist"
+                ));
+            }
+            return Ok((plugin_module, export_name.to_owned(), sources));
+        }
         match self {
             PluginResolver::Workspace(workspace) => {
                 if !declaring_crate.is_empty()
@@ -355,13 +366,31 @@ pub fn expand_auto_impls(
                 return Err((Some(mir), String::new()));
             }
         };
-        let pending_ids = match host.select_auto_impls(&mir, sealed) {
+        let mut pending_ids = match host.select_auto_impls(&mir, sealed) {
             Ok(ids) => ids,
             Err(ds) => {
                 mir.diagnostics.extend(ds);
                 return Err((Some(mir), String::new()));
             }
         };
+        pending_ids.retain(|&id| {
+            let record = &mir.auto_impls[id.index()];
+            let target_sym = &mir.symbols[record.target_symbol.index()];
+            let target_mod = target_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.clone())
+                .unwrap_or_default();
+            let trait_sym = &mir.symbols[record.trait_symbol.index()];
+            let trait_mod = trait_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.clone())
+                .unwrap_or_default();
+            let pair_key = (
+                format!("{target_mod}::{}", target_sym.name),
+                format!("{trait_mod}::{}", trait_sym.name),
+            );
+            !expanded.contains(&pair_key)
+        });
         if pending_ids.is_empty() {
             return Ok(mir);
         }
@@ -412,6 +441,27 @@ pub fn expand_auto_impls(
 
             let plugin = if let Some(compiled) = cache.plugins.get(&record.plugin_entry) {
                 compiled.clone()
+            } else if record.plugin_entry.starts_with("std/") {
+                let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+                let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
+                let compiled = if let Some(hit) = existing {
+                    hit
+                } else {
+                    let compiled = compile_stage0_plugin(
+                        &trait_spec_crate,
+                        &record.plugin_entry,
+                        resolver,
+                    )
+                    .map_err(|e| (None, e))?;
+                    global
+                        .lock()
+                        .unwrap()
+                        .insert(record.plugin_entry.clone(), compiled.clone());
+                    compiled
+                };
+                cache.stats.compiled_plugins += 1;
+                cache.plugins.insert(record.plugin_entry.clone(), compiled.clone());
+                compiled
             } else {
                 let compiled = compile_stage0_plugin(
                     &trait_spec_crate,

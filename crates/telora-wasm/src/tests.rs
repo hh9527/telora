@@ -487,41 +487,103 @@ fn array_inner_buffer_preserves_old_versions_and_splits_branches() {
     );
 }
 
-fn graph(source: &str) -> Mir {
-    let inventory = ["@src/main", "@src/input.json"]
-        .into_iter()
-        .chain(static_sources::BUILTINS.iter().map(|(name, _)| *name))
-        .map(|name| ModuleSpec {
-            name: name.into(),
-            kind: if name == "@src/input.json" {
-                telora_core::mir::ModuleKind::Data
+fn try_graph(source: &str) -> Result<Mir, String> {
+    fn solve_raw(text: &str, expanded: &std::collections::BTreeSet<(String, String)>) -> Mir {
+        let inventory = ["@src/main", "@src/input.json"]
+            .into_iter()
+            .chain(static_sources::BUILTINS.iter().map(|(name, _)| *name))
+            .map(|name| ModuleSpec {
+                name: name.into(),
+                kind: if name == "@src/input.json" {
+                    telora_core::mir::ModuleKind::Data
+                } else {
+                    telora_core::mir::ModuleKind::Source
+                },
+                native: static_sources::native_module(name),
+                implicit_imports: if name == "std/prelude" {
+                    vec![]
+                } else {
+                    vec!["std/prelude".into()]
+                },
+            })
+            .collect();
+        let mut mir = module_resolve::resolve(inventory, &["@src/main".into()], |_, name| {
+            Ok(if name == "@src/main" {
+                text
             } else {
-                telora_core::mir::ModuleKind::Source
-            },
-            native: static_sources::native_module(name),
-            implicit_imports: if name == "std/prelude" {
-                vec![]
-            } else {
-                vec!["std/prelude".into()]
-            },
-        })
-        .collect();
-    let mut mir = module_resolve::resolve(inventory, &["@src/main".into()], |_, name| {
-        Ok(if name == "@src/main" {
-            source
-        } else {
-            static_sources::BUILTINS
-                .iter()
-                .find(|(module, _)| *module == name)
-                .unwrap()
-                .1
+                static_sources::BUILTINS
+                    .iter()
+                    .find(|(module, _)| *module == name)
+                    .unwrap()
+                    .1
+            }
+            .into())
+        });
+        if !mir.diagnostics.is_empty() {
+            return mir;
         }
-        .into())
-    });
-    symbol_resolve::resolve(&mut mir);
-    type_resolve::resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{}", mir.dump());
-    mir
+        symbol_resolve::resolve(&mut mir);
+        if !mir.diagnostics.is_empty() {
+            return mir;
+        }
+        type_resolve::resolve_with_expanded(&mut mir, Default::default(), expanded);
+        mir
+    }
+
+    let initial = solve_raw(source, &std::collections::BTreeSet::new());
+    if !initial.diagnostics.is_empty() {
+        return Err(initial.dump());
+    }
+    if initial.auto_impls.is_empty() {
+        return Ok(initial);
+    }
+
+    struct MainTestHost {
+        text: String,
+    }
+    impl crate::auto_impl::AutoImplHost for MainTestHost {
+        fn solve(&mut self, expanded: &std::collections::BTreeSet<(String, String)>) -> Mir {
+            solve_raw(&self.text, expanded)
+        }
+        fn select_auto_impls(
+            &self,
+            mir: &Mir,
+            sealed: telora_core::mir::SealedMir<'_>,
+        ) -> Result<Vec<telora_core::mir::AutoImplId>, Vec<telora_core::source::Diagnostic>> {
+            let modules = mir
+                .hir
+                .iter()
+                .map(|node| node.module)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            sealed.auto_impls_in_modules(&modules)
+        }
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            if target_module != "@src/main" {
+                return Err(format!("unexpected target module {target_module:?}"));
+            }
+            self.text.push_str(snippet);
+            Ok(())
+        }
+    }
+
+    let resolver = crate::auto_impl::PluginResolver::InMemory(Default::default());
+    let mut cache = crate::auto_impl::AutoImplCache::default();
+    let mut host = MainTestHost {
+        text: source.to_owned(),
+    };
+    crate::auto_impl::expand_auto_impls(&resolver, &mut cache, &mut host).map_err(|(m, msg)| {
+        if let Some(mir) = m {
+            mir.dump()
+        } else {
+            msg
+        }
+    })
+}
+
+fn graph(source: &str) -> Mir {
+    try_graph(source).unwrap_or_else(|err| panic!("{err}"))
 }
 
 #[test]

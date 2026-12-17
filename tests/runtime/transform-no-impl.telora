@@ -1,4 +1,4 @@
 use std::transform_service as service;
 type NoImpl = struct {};
-@service::collection
-pub type MainService = struct { @service::slot("transform") service: NoImpl };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") service: NoImpl };

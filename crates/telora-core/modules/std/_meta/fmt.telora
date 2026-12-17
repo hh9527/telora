@@ -1,0 +1,152 @@
+use std::_rt as rt;
+use std::array as array;
+use std::fmt as fmt;
+use std::meta as meta;
+
+def first_string_arg: Fn(meta::AttrInstance) -> Option(String) = fn(attr) {
+    match array::get(attr.args, 0) {
+        Some(arg) => match arg {
+            meta::AttrArg::String(s) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def append_fields: Fn(meta::AutoImplInput, meta::Expr, Array(String), Array(String)) -> meta::Expr =
+    fn(input, initial, strings, fields) {
+        let folded = array::fold(array::enumerate(fields), initial, fn(acc, pair) {
+            let lit = match array::get(strings, pair.0) {
+                Some(s) => s,
+                None => "",
+            };
+            let with_lit = if lit == "" {
+                acc
+            } else {
+                quote!(fmt::write_str($(acc), $(lit)))
+            };
+            let fname = pair.1;
+            quote!($(input.trait_sym)::fmt(self.$(fname), $(with_lit)))
+        });
+        let tail = match array::get(strings, array::length(fields)) {
+            Some(s) => s,
+            None => "",
+        };
+        if tail == "" {
+            folded
+        } else {
+            quote!(fmt::write_str($(folded), $(tail)))
+        }
+    };
+
+def build_from_template: Fn(meta::AutoImplInput, meta::AttrInstance, String) -> Result(meta::Expr, meta::Diagnostic) =
+    fn(input, attr, tmpl) {
+        match rt::with_diagnostics(fn(raw: String) { fmt::prepare(raw) })(tmpl) {
+            Err(diags) => {
+                let msg = match array::get(diags, 0) {
+                    Some(d) => d.message,
+                    None => "invalid Display template",
+                };
+                Err({ message: msg, loc: Some(attr.loc) })
+            },
+            Ok((prepared, _)) => {
+                let strings = prepared.0;
+                let fields = prepared.1;
+                let missing = array::find(fields, fn(ph) {
+                    !array::any(input.target.fields, fn(f) { f.name == ph })
+                });
+                match missing {
+                    Some(bad_field) => Err({
+                        message: `unknown field "\{bad_field}"`,
+                        loc: Some(attr.loc),
+                    }),
+                    None => Ok(append_fields(input, meta::Expr::Var("f"), strings, fields)),
+                }
+            },
+        }
+    };
+
+def build_default_struct: Fn(meta::AutoImplInput) -> meta::Expr = fn(input) {
+    let open = `\{input.target.sym.name}(`;
+    let body = match array::get(input.target.fields, 0) {
+        None => quote!(fmt::write_str(f, $(`\{input.target.sym.name}()`))),
+        Some(_) => {
+            let acc0 = quote!(fmt::write_str(f, $(open)));
+            let acc1 = array::fold(array::enumerate(input.target.fields), acc0, fn(acc, pair) {
+                let sep = if pair.0 == 0 {
+                    `\{pair.1.name}=`
+                } else {
+                    `, \{pair.1.name}=`
+                };
+                let fname = pair.1.name;
+                let with_label = quote!(fmt::write_str($(acc), $(sep)));
+                quote!($(input.trait_sym)::fmt(self.$(fname), $(with_label)))
+            });
+            quote!(fmt::write_str($(acc1), ")"))
+        },
+    };
+    body
+};
+
+def build_default_enum: Fn(meta::AutoImplInput) -> meta::Expr = fn(input) {
+    let arms = array::map(input.target.variants, fn(v) {
+        match v.payload {
+            Some(_) => {
+                let open = `\{v.name}(`;
+                let body = quote!(fmt::write_str($(input.trait_sym)::fmt(payload, fmt::write_str(f, $(open))), ")"));
+                (v.name, ["payload"], body)
+            },
+            None => (v.name, [], quote!(fmt::write_str(f, $(v.name)))),
+        }
+    });
+    meta::Expr::Match((meta::Expr::Var("self"), arms))
+};
+
+def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        let by_attrs = array::filter(input.target.attrs, fn(a) { a.attr.name == "by" });
+        match array::get(by_attrs, 1) {
+            Some(dup) => Err({
+                message: "duplicate @fmt::Display::by declaration",
+                loc: Some(dup.loc),
+            }),
+            None => {
+                let body_result = match array::get(by_attrs, 0) {
+                    Some(attr) => match input.target.kind {
+                        meta::TypeKind::Struct => match first_string_arg(attr) {
+                            Some(tmpl) => build_from_template(input, attr, tmpl),
+                            None => Err({
+                                message: "@fmt::Display::by expects a String literal argument",
+                                loc: Some(attr.loc),
+                            }),
+                        },
+                        _ => Err({
+                            message: "@fmt::Display::by requires a struct type",
+                            loc: Some(attr.loc),
+                        }),
+                    },
+                    None => match input.target.kind {
+                        meta::TypeKind::Enum => Ok(build_default_enum(input)),
+                        _ => Ok(build_default_struct(input)),
+                    },
+                };
+                match body_result {
+                    Ok(body) => {
+                        let bounds: Array(meta::ImplBound) = array::map(input.target.type_params, fn(p) {
+                            { param: p, trait_sym: input.trait_sym }
+                        });
+                        Ok({
+                            bounds: bounds,
+                            methods: [{
+                                name: "fmt",
+                                body: meta::Expr::Lambda((["self", "f"], body)),
+                            }],
+                        })
+                    },
+                    Err(diag) => Err(diag),
+                }
+            },
+        }
+    };
+
+pub use self::{ expand };

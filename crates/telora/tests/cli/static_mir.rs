@@ -458,8 +458,8 @@ fn static_mir_eval_imports_data_after_static_solving() {
             init: fn(ctx) { {data}.ty!(Self) },
             transform: fn(self, input) { self.data },
         };
-        @service::collection
-        pub type MainService = struct { @service::slot("transform") service: Model };
+        @service::ServiceCollection
+        pub type MainService = struct { @service::ServiceCollection::slot("transform") service: Model };
     "#,
     )
     .unwrap();

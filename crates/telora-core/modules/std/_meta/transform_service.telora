@@ -1,0 +1,195 @@
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+
+def first_string_arg: Fn(meta::AttrInstance) -> Option(String) = fn(attr) {
+    match array::get(attr.args, 0) {
+        Some(arg) => match arg {
+            meta::AttrArg::String(s) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def expand_sources: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        let init: Result(Array(String), meta::Diagnostic) = Ok([]);
+        let collected = array::fold(input.target.attrs, init, fn(acc, attr) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(names) => if attr.attr.name == "source" {
+                    match first_string_arg(attr) {
+                        None => Err({
+                            message: "service source attribute expects a String name",
+                            loc: Some(attr.loc),
+                        }),
+                        Some(name) => if name == "" {
+                            Err({
+                                message: "service source name must not be empty",
+                                loc: Some(attr.loc),
+                            })
+                        } else if array::any(names, fn(existing) { existing == name }) {
+                            Err({
+                                message: "duplicate service source declaration",
+                                loc: Some(attr.loc),
+                            })
+                        } else {
+                            Ok(array::push(names, name))
+                        },
+                    }
+                } else {
+                    Ok(names)
+                },
+            }
+        });
+        match collected {
+            Err(e) => Err(e),
+            Ok(names) => {
+                let sorted = dict::keys(dict::from_pairs(array::map(names, fn(k) { (k, ()) })));
+                let exprs = array::map(sorted, fn(n) { meta::Expr::LitString(n) });
+                let bounds: Array(meta::ImplBound) = [];
+                Ok({
+                    bounds: bounds,
+                    methods: [{
+                        name: "sources",
+                        body: meta::Expr::Lambda(([], meta::Expr::ArrayLit(exprs))),
+                    }],
+                })
+            },
+        }
+    };
+
+type SlotInfo = struct {
+    index: Int,
+    field_name: String,
+    slot_name: String,
+    ty: meta::TypeRef,
+};
+
+def build_reverse_dispatch: Fn(Array(SlotInfo), Int, meta::Expr) -> meta::Expr =
+    fn(slots, pos, acc) {
+        if pos < 0 {
+            acc
+        } else {
+            let s = slots[pos];
+            let ts_sym: meta::Sym = { module: "std/transform_service", name: "TransformService" };
+            let cond = meta::Expr::Binary(("==", meta::Expr::Var("index"), meta::Expr::LitInt(s.index)));
+            let then_branch = meta::Expr::TraitMethod((
+                ts_sym,
+                "transform",
+                [s.ty],
+                [meta::Expr::SelfField(s.field_name), meta::Expr::Var("input")],
+            ));
+            let next_acc = meta::Expr::If((cond, then_branch, acc));
+            build_reverse_dispatch(slots, pos - 1, next_acc)
+        }
+    };
+
+def expand_collection: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        match input.target.kind {
+            meta::TypeKind::Struct => {
+                let init: Result(Array(SlotInfo), meta::Diagnostic) = Ok([]);
+                let collected = array::fold(array::enumerate(input.target.fields), init, fn(acc, pair) {
+                    match acc {
+                        Err(e) => Err(e),
+                        Ok(slots) => {
+                            let idx = pair.0;
+                            let field = pair.1;
+                            let slot_attrs = array::filter(field.attrs, fn(a) { a.attr.name == "slot" });
+                            match array::get(slot_attrs, 0) {
+                                None => Err({
+                                    message: "service field has no slot declaration",
+                                    loc: Some(field.loc),
+                                }),
+                                Some(attr) => match array::get(slot_attrs, 1) {
+                                    Some(dup) => Err({
+                                        message: "duplicate service slot declaration",
+                                        loc: Some(dup.loc),
+                                    }),
+                                    None => match first_string_arg(attr) {
+                                        None => Err({
+                                            message: "service slot attribute expects a String method name",
+                                            loc: Some(attr.loc),
+                                        }),
+                                        Some(slot_name) => if slot_name == "" {
+                                            Err({
+                                                message: "service method must not be empty",
+                                                loc: Some(attr.loc),
+                                            })
+                                        } else if array::any(slots, fn(existing) { existing.slot_name == slot_name }) {
+                                            Err({
+                                                message: "duplicate service method",
+                                                loc: Some(attr.loc),
+                                            })
+                                        } else {
+                                            Ok(array::push(slots, {
+                                                index: idx,
+                                                field_name: field.name,
+                                                slot_name,
+                                                ty: field.ty,
+                                            }))
+                                        },
+                                    },
+                                },
+                            }
+                        },
+                    }
+                });
+                match collected {
+                    Err(e) => Err(e),
+                    Ok(slots) => {
+                        let ts_mod = "std/transform_service";
+                        let ss_sym: meta::Sym = { module: ts_mod, name: "ServiceSources" };
+                        let ts_sym: meta::Sym = { module: ts_mod, name: "TransformService" };
+                        let merge_sym: meta::Sym = { module: ts_mod, name: "merge_sources" };
+                        let unknown_sym: meta::Sym = { module: ts_mod, name: "unknown_route" };
+
+                        let source_calls = array::map(slots, fn(s) {
+                            meta::Expr::TraitMethod((ss_sym, "sources", [s.ty], []))
+                        });
+                        let sources_body = match array::get(slots, 0) {
+                            None => meta::Expr::ArrayLit([]),
+                            Some(_) => meta::Expr::SymRef((merge_sym, [meta::Expr::ArrayLit(source_calls)])),
+                        };
+
+                        let slot_name_exprs = array::map(slots, fn(s) {
+                            meta::Expr::TupleLit([
+                                meta::Expr::LitInt(s.index),
+                                meta::Expr::LitString(s.slot_name),
+                            ])
+                        });
+
+                        let init_fields = array::map(slots, fn(s) {
+                            (
+                                s.field_name,
+                                meta::Expr::TraitMethod((ts_sym, "init", [s.ty], [meta::Expr::Var("ctx")])),
+                            )
+                        });
+                        let init_body = meta::Expr::RecordLit((input.target.sym, init_fields));
+
+                        let fallback = meta::Expr::Call((meta::Expr::SymRef((unknown_sym, [])), []));
+                        let dispatch_body = build_reverse_dispatch(slots, array::length(slots) - 1, fallback);
+
+                        let bounds: Array(meta::ImplBound) = [];
+                        Ok({
+                            bounds: bounds,
+                            methods: [
+                                { name: "sources", body: meta::Expr::Lambda(([], sources_body)) },
+                                { name: "slot_names", body: meta::Expr::Lambda(([], meta::Expr::ArrayLit(slot_name_exprs))) },
+                                { name: "init_collection", body: meta::Expr::Lambda((["ctx"], init_body)) },
+                                { name: "dispatch_slot", body: meta::Expr::Lambda((["self", "index", "input"], dispatch_body)) },
+                            ],
+                        })
+                    },
+                }
+            },
+            _ => Err({
+                message: "service collection must be a struct",
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+pub use self::{ expand_sources, expand_collection };

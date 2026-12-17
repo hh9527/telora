@@ -246,3 +246,195 @@ fn example_workspace_zero_exec_check_and_full_eval_with_cache_and_demand_diagnos
     assert!(rendered.contains("nonexistent"), "{rendered}");
     assert!(rendered.contains("app"), "{rendered}");
 }
+
+#[test]
+fn builtin_std_fmt_display_auto_impl_supports_nested_generic_and_diagnostics() {
+    let source = r#"
+use std::fmt as fmt;
+
+type Tag = struct { raw: String };
+impl fmt::Display for Tag {
+    fmt: fn(self, f) {
+        fmt::write_str(fmt::write_str(f, "tag:"), self.raw)
+    },
+};
+
+@fmt::Display::by("{host}:{port}")
+type Endpoint = struct { host: String, port: Int };
+
+@fmt::Display
+type Pair(A, B) = struct { first: A, second: B };
+
+@fmt::Display::by("{name}@{endpoint} {{ok}} {flag}")
+type Service = struct { name: String, endpoint: Endpoint, flag: Bool };
+
+@fmt::Display
+type Status = enum { Ready, Degraded(String) };
+
+pub def answer: Array(String) = {
+    let ep: Endpoint = { host: "10.0.0.1", port: 8443 };
+    let pair: Pair(Tag, Endpoint) = { first: { raw: "edge" }, second: ep };
+    let svc: Service = { name: "auth", endpoint: ep, flag: True };
+    [
+        fmt::to_string(svc),
+        fmt::to_string(pair),
+        fmt::to_string(Status::Ready),
+        fmt::to_string(Status::Degraded("slow")),
+    ]
+};
+"#;
+    let bytes = super::compile(source).unwrap();
+    let mut session = Session::load(&bytes, 10_000_000).unwrap();
+    session.initialize().unwrap();
+    let val = session.eval().unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!([
+            "auth@10.0.0.1:8443 {ok} True",
+            "Pair(first=tag:edge, second=10.0.0.1:8443)",
+            "Ready",
+            "Degraded(slow)",
+        ])
+    );
+
+    let bad_field = super::try_graph(
+        r#"
+use std::fmt as fmt;
+@fmt::Display::by("{missing}")
+type Bad = struct { value: Int };
+pub def answer: Int = 1;
+"#,
+    )
+    .err()
+    .expect("expected unknown field error");
+    assert!(bad_field.contains("unknown field") && bad_field.contains("missing"), "{bad_field}");
+
+    let bad_template = super::try_graph(
+        r#"
+use std::fmt as fmt;
+@fmt::Display::by("{unclosed")
+type Bad = struct { value: Int };
+pub def answer: Int = 1;
+"#,
+    )
+    .err()
+    .expect("expected unclosed template error");
+    assert!(bad_template.contains("unclosed Display template field"), "{bad_template}");
+}
+
+#[test]
+fn builtin_std_service_collection_and_http_routes_are_orthogonal() {
+    use crate::transform_service::{SourceInput, TransformSession};
+    use telora_core::data_plan::Format;
+
+    let full_source = r#"
+use std::http as http;
+use std::transform_service as service;
+use std::_entry::collection as entry;
+use std::value::{Value};
+
+@service::ServiceSources::source("prefix")
+type Echo = struct { prefix: String };
+impl service::TransformService for Echo {
+    init: fn(ctx) {
+        match ctx.sources["prefix"] {
+            Value::String(s) => { prefix: s }.ty!(Self),
+            _ => fail!("expected string prefix"),
+        }
+    },
+    transform: fn(self, input) {
+        Value::Array([Value::String(self.prefix), input])
+    },
+};
+
+type UserInfo = struct {};
+impl service::TransformService for UserInfo {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) {
+        match input {
+            Value::Object(req) => Value::Object({ path: req["path"], query: req["query"] }),
+            _ => Value::None,
+        }
+    },
+};
+
+@service::ServiceCollection
+type App = struct {
+    @service::ServiceCollection::slot("echo")
+    @http::Routes::post("/echo")
+    echo: Echo,
+    @service::ServiceCollection::slot("user")
+    @http::Routes::get("/users/{id}")
+    user: UserInfo,
+};
+
+pub def answer: entry::Plan = entry::prepare(App.type);
+"#;
+    let mir = super::graph(full_source);
+    let export = mir
+        .exports
+        .iter()
+        .flatten()
+        .copied()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .unwrap();
+    let built = crate::codegen::compile_service_build(&mir.seal_export(export).unwrap()).unwrap();
+    let mut service = TransformSession::new(Session::load(&built.bytes, 50_000_000).unwrap()).unwrap();
+    let init = service
+        .initialize(&[SourceInput {
+            name: "prefix",
+            data: b"\"hi\"",
+            format: Format::Json,
+        }])
+        .unwrap();
+    assert!(init.success, "{}", init.diagnostics);
+    service.seal_initialization().unwrap();
+
+    let echo_bytes = service
+        .transform(br#"{"method": "echo", "input": 123}"#)
+        .unwrap();
+    let echo_reply: serde_json::Value = serde_json::from_slice(&echo_bytes).unwrap();
+    assert_eq!(echo_reply["ok"], serde_json::json!(["hi", 123]));
+
+    let http_bytes = service
+        .transform(br#"{"http": {"method": "GET", "path": "/users/42", "query": {"v": "1"}}, "input": null}"#)
+        .unwrap();
+    let http_get: serde_json::Value = serde_json::from_slice(&http_bytes).unwrap();
+    assert_eq!(
+        http_get["ok"],
+        serde_json::json!({"path": {"id": "42"}, "query": {"v": "1"}})
+    );
+
+    let not_found_bytes = service
+        .transform(br#"{"http": {"method": "GET", "path": "/nope", "query": {}}, "input": null}"#)
+        .unwrap();
+    let not_found: serde_json::Value = serde_json::from_slice(&not_found_bytes).unwrap();
+    assert_eq!(not_found["httpStatus"], serde_json::json!(404));
+
+    // Verify a JSONL-only ServiceCollection does NOT trigger std/_meta/http plugin execution.
+    let jsonl_only = r#"
+use std::transform_service as service;
+use std::_entry::collection as entry;
+use std::value::{Value};
+
+type Ping = struct {};
+impl service::TransformService for Ping {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) { input },
+};
+
+type JsonlApp = struct {
+    @service::ServiceCollection::slot("ping")
+    ping: Ping,
+};
+
+pub def answer: entry::Plan = entry::prepare(JsonlApp.type);
+"#;
+    let jsonl_mir = super::graph(jsonl_only);
+    let plugins_used: BTreeSet<&str> = jsonl_mir
+        .auto_impls
+        .iter()
+        .map(|r| r.plugin_entry.as_str())
+        .collect();
+    assert_eq!(plugins_used, BTreeSet::from(["std/_meta/transform_service:expand_collection"]));
+}

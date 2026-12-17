@@ -82,7 +82,12 @@ impl Solver<'_> {
                 }
             }
             let compiler_fallback =
-                self.compiler_codec_fallback(SymbolId(index as u32), trait_type, &requirements);
+                self.compiler_codec_fallback(SymbolId(index as u32), trait_type, &requirements)
+                    || self.is_auto_impl_default_blanket(
+                        SymbolId(index as u32),
+                        trait_type,
+                        &requirements,
+                    );
             self.mir.trait_implementations.push(TraitImplementation {
                 symbol: SymbolId(index as u32),
                 trait_type,
@@ -333,6 +338,38 @@ impl Solver<'_> {
                 self.mir.types[ty.arguments[0].index()].constructor,
                 TypeConstructor::Parameter(_)
             )
+    }
+
+    fn is_auto_impl_default_blanket(
+        &self,
+        impl_symbol: SymbolId,
+        trait_type: TypeId,
+        requirements: &[(SymbolId, TypeId)],
+    ) -> bool {
+        if !requirements.is_empty() {
+            return false;
+        }
+        let ty = &self.mir.types[trait_type.index()];
+        let TypeConstructor::Nominal(trait_symbol) = ty.constructor else {
+            return false;
+        };
+        if ty.arguments.len() != 1
+            || !matches!(
+                self.mir.types[ty.arguments[0].index()].constructor,
+                TypeConstructor::Parameter(_)
+            )
+        {
+            return false;
+        }
+        let trait_module = self.mir.symbols[trait_symbol.index()].module;
+        let impl_module = self.mir.symbols[impl_symbol.index()].module;
+        trait_module.is_some()
+            && trait_module == impl_module
+            && self
+                .mir
+                .auto_impl_traits
+                .iter()
+                .any(|spec| spec.trait_symbol == trait_symbol)
     }
 
     fn fallback_rank(&self, implementation: &TraitImplementation) -> u8 {

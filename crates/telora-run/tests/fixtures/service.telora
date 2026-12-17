@@ -7,7 +7,7 @@ data constants = import(json) "@src/constants.json";
 def spin: Fn(Int) -> Int = fn(value) { spin(value) };
 def grow: Fn(Array(Int)) -> Int = fn(values) { grow([...values, ...values]) };
 
-@service::source("model")
+@service::ServiceSources::source("model")
 type Model = struct {prefix: Value, pattern: regex::Regex, constant: Value};
 impl service::TransformService for Model {
     init: fn(ctx) {
@@ -27,5 +27,5 @@ impl service::TransformService for Model {
         }
     },
 };
-@service::collection
-pub type MainService = struct { @service::slot("transform") @http::post("/transform") service: Model };
+@service::ServiceCollection
+pub type MainService = struct { @service::ServiceCollection::slot("transform") @http::Routes::post("/transform") service: Model };

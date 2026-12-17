@@ -1,6 +1,7 @@
-use std::fmt as fmt;
+@property(PropertyTarget::Type)
+type Marker = struct {};
 type Plain = struct {value: Int};
-def accept: for(T: Property(fmt::DisplayBy)) Fn(TypeOf(T)) -> String = fn(target) {
+def accept: for(T: Property(Marker)) Fn(TypeOf(T)) -> String = fn(target) {
     "accepted"
 };
 pub def invalid = accept((Plain).type);

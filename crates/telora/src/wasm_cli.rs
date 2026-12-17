@@ -335,9 +335,7 @@ pub(crate) fn solve_and_expand_modules(
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            sealed
-                .seal_modules(&modules)
-                .map(|exe| exe.auto_impls().to_vec())
+            sealed.auto_impls_in_modules(&modules)
         }
         fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
             self.inventory.append_generated_source(target_module, snippet)

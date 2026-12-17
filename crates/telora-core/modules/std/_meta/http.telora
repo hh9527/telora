@@ -1,0 +1,143 @@
+use std::array as array;
+use std::http as http;
+use std::meta as meta;
+use std::string as string;
+
+def first_string_arg: Fn(meta::AttrInstance) -> Option(String) = fn(attr) {
+    match array::get(attr.args, 0) {
+        Some(arg) => match arg {
+            meta::AttrArg::String(s) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+};
+
+def validate_path: Fn(String, meta::Loc) -> Result((), meta::Diagnostic) = fn(path, loc) {
+    if path == "" {
+        Err({ message: "HTTP service path must not be empty", loc: Some(loc) })
+    } else if !string::starts_with(path, "/") || string::contains(path, "?") || string::contains(path, "#") {
+        Err({ message: "invalid HTTP service path", loc: Some(loc) })
+    } else {
+        let state = array::fold(string::split(path, "/"), Ok([].ty!(Array(String))), fn(acc, segment) {
+            match acc {
+                Err(e) => Err(e),
+                Ok(names) => match http::path_parameter(segment) {
+                    Some(name) => if array::any(names, fn(prev) { prev == name }) {
+                        Err({ message: "duplicate HTTP path parameter", loc: Some(loc) })
+                    } else {
+                        Ok(array::push(names, name))
+                    },
+                    None => if string::contains(segment, "{") || string::contains(segment, "}") {
+                        Err({ message: "invalid HTTP path parameter", loc: Some(loc) })
+                    } else {
+                        Ok(names)
+                    },
+                },
+            }
+        });
+        match state {
+            Err(e) => Err(e),
+            Ok(names) => if array::all(names, fn(n) { n != "" }) {
+                Ok(())
+            } else {
+                Err({ message: "invalid HTTP path parameter", loc: Some(loc) })
+            },
+        }
+    }
+};
+
+def path_overlaps: Fn(String, String) -> Bool = fn(left, right) {
+    match array::zip(string::split(left, "/"), string::split(right, "/")) {
+        Some(parts) => array::all(parts, fn(pair) {
+            pair.0 == pair.1 ||
+                (match http::path_parameter(pair.0) { Some(_) => True, None => False }) ||
+                (match http::path_parameter(pair.1) { Some(_) => True, None => False })
+        }),
+        None => False,
+    }
+};
+
+type CollectedRoute = struct { method: String, path: String, expr: meta::Expr };
+
+def expand_routes: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) =
+    fn(input) {
+        match input.target.kind {
+            meta::TypeKind::Struct => {
+                let route_spec_sym: meta::Sym = { module: "std/http", name: "RouteSpec" };
+                let init: Result(Array(CollectedRoute), meta::Diagnostic) = Ok([]);
+                let collected = array::fold(array::enumerate(input.target.fields), init, fn(acc, pair) {
+                    match acc {
+                        Err(e) => Err(e),
+                        Ok(entries) => {
+                            let idx = pair.0;
+                            let field = pair.1;
+                            let route_attrs = array::filter(field.attrs, fn(a) {
+                                a.attr.name == "get" || a.attr.name == "post"
+                            });
+                            match array::get(route_attrs, 0) {
+                                None => Ok(entries),
+                                Some(attr) => match array::get(route_attrs, 1) {
+                                    Some(dup) => Err({
+                                        message: "duplicate HTTP service route declaration",
+                                        loc: Some(dup.loc),
+                                    }),
+                                    None => {
+                                        let method = if attr.attr.name == "get" { "GET" } else { "POST" };
+                                        match first_string_arg(attr) {
+                                            None => Err({
+                                                message: "HTTP route attribute expects a String path",
+                                                loc: Some(attr.loc),
+                                            }),
+                                            Some(path) => match validate_path(path, attr.loc) {
+                                                Err(e) => Err(e),
+                                                Ok(_) => {
+                                                    let overlaps = array::any(entries, fn(existing) {
+                                                        existing.method == method && path_overlaps(existing.path, path)
+                                                    });
+                                                    if overlaps {
+                                                        Err({
+                                                            message: "duplicate HTTP service route",
+                                                            loc: Some(attr.loc),
+                                                        })
+                                                    } else {
+                                                        let expr = meta::Expr::RecordLit((route_spec_sym, [
+                                                            ("slot_index", meta::Expr::LitInt(idx)),
+                                                            ("field_name", meta::Expr::LitString(field.name)),
+                                                            ("method", meta::Expr::LitString(method)),
+                                                            ("path", meta::Expr::LitString(path)),
+                                                        ]));
+                                                        Ok(array::push(entries, { method, path, expr }))
+                                                    }
+                                                },
+                                            },
+                                        }
+                                    },
+                                },
+                            }
+                        },
+                    }
+                });
+                match collected {
+                    Err(e) => Err(e),
+                    Ok(entries) => {
+                        let exprs = array::map(entries, fn(e) { e.expr });
+                        let bounds: Array(meta::ImplBound) = [];
+                        Ok({
+                            bounds: bounds,
+                            methods: [{
+                                name: "routes",
+                                body: meta::Expr::Lambda(([], meta::Expr::ArrayLit(exprs))),
+                            }],
+                        })
+                    },
+                }
+            },
+            _ => Err({
+                message: "http::Routes requires a struct type",
+                loc: Some(input.target.loc),
+            }),
+        }
+    };
+
+pub use self::{ expand_routes };

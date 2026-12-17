@@ -146,10 +146,10 @@ type Diagnostic = struct {
     loc: Option(Loc),
 };
 
-decl auto_impl: Fn(String) -> Unit;
-decl auto_impl_params: Fn(ParamMode) -> Unit;
-decl attr: Fn(TargetSite) -> Unit;
-decl attr_for: Fn(Type, TargetSite, Attr) -> Unit;
+def auto_impl: Fn(String) -> Unit = fn(_entry) { () };
+def auto_impl_params: Fn(ParamMode) -> Unit = fn(_mode) { () };
+def attr: Fn(TargetSite) -> Unit = fn(_site) { () };
+def attr_for: Fn(Type, TargetSite, Attr) -> Unit = fn(_trait_ty, _site, _attr) { () };
 
 pub use self::{
     Loc,

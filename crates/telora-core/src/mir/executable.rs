@@ -238,6 +238,31 @@ impl<'a> SealedMir<'a> {
         self.publish_execution(node, roots, properties, checks)
     }
 
+    /// Collect all AutoImpls reachable from `modules` plus any declared on non-std
+    /// types in those modules (for module-wide checking and test harnesses).
+    pub fn auto_impls_in_modules(
+        self,
+        modules: &[ModuleId],
+    ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let exe = self.seal_modules(modules)?;
+        let mut ids = exe.auto_impls().to_vec();
+        let mut seen: BTreeSet<AutoImplId> = ids.iter().copied().collect();
+        let module_set: BTreeSet<ModuleId> = modules.iter().copied().collect();
+        for (idx, record) in mir.auto_impls.iter().enumerate() {
+            if let Some(m) = mir.symbols[record.target_symbol.index()].module
+                && module_set.contains(&m)
+                && !mir.modules[m.index()].name.starts_with("std")
+            {
+                let id = AutoImplId(idx as u32);
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     fn publish_execution(
         self,
         node: HirId,

@@ -1,13 +1,17 @@
 use std::array as array;
 use std::dict as dict;
-use std::dyn as dyn;
+use std::http as http;
 use std::json as json;
 use std::_rt as rt;
 use std::_entry::transform::{Plan};
-use std::transform_service::{Context, ServiceCollection, Slot, path_captures, path_matches, routing};
-use std::type_desc as type_desc;
-use std::type_property::{get_field_prop};
+use std::transform_service::{Context, ServiceCollection};
 use std::value::{Value};
+
+type RouteEntry = struct {
+    index: Int,
+    method: String,
+    http: Option(http::RouteSpec),
+};
 
 def http_failure: Fn(Int, String) -> String = fn(status, allow) {
     json::stringify(Value::Object({
@@ -20,42 +24,29 @@ def http_failure: Fn(Int, String) -> String = fn(status, allow) {
     }))
 };
 
-def prepare: for(C: ServiceCollection + dyn::FromDynFields) Fn(TypeOf(C)) -> Plan = fn(target) {
-    let routes = routing(target);
-    let slots = array::map(type_desc::fields(target), fn(field) {
-        match get_field_prop(target, field.index, Slot.type) {
-            Some(slot) => slot,
-            None => fail!("service field has no static adapter", field.name),
-        }
+def prepare: for(C: ServiceCollection + http::Routes) Fn(TypeOf(C)) -> Plan = fn(target) {
+    let names = ServiceCollection(C).sources();
+    let http_routes = http::Routes(C).routes();
+    let routes = array::map(ServiceCollection(C).slot_names(), fn(slot) {
+        let idx = slot.0;
+        let method = slot.1;
+        let spec = array::find(http_routes, fn(r) { r.slot_index == idx });
+        { index: idx, method, http: spec }.ty!(RouteEntry)
     });
-    let names = array::fold(slots, [].ty!(Array(String)), fn(names, slot) {
-        array::fold(slot.sources, names, fn(names, name) {
-            if array::any(names, fn(existing) { existing == name }) {
-                names
-            } else {
-                array::push(names, name)
-            }
-        })
-    });
-    let names = dict::keys(dict::from_pairs(array::map(names, fn(name) { (name, ()) })));
     (names, fn(ctx: Context) {
-        let fields = array::map(slots, fn(slot) { slot.init(ctx) });
-        let state: C = match dyn::construct@[C](fields) {
-            Ok(value) => value,
-            Err(_) => fail!("service collection fields do not match the declared types"),
-        };
+        let state: C = ServiceCollection(C).init_collection(ctx);
         let observe = rt::with_diagnostics(fn(input: Value) {
             match input {
                 Value::Object(request) => {
                     let payload = request["input"];
                     let selected = match dict::get(request, "http") {
-                        Some(Value::Object(http)) => {
-                            let verb = http["method"];
-                            let path = http["path"];
+                        Some(Value::Object(http_obj)) => {
+                            let verb = http_obj["method"];
+                            let path = http_obj["path"];
                             array::find(routes, fn(route) {
                                 match route.http {
                                     Some(endpoint) => verb == Value::String(endpoint.method) &&
-                                        (match path { Value::String(actual) => path_matches(endpoint.path, actual), _ => False }),
+                                        (match path { Value::String(actual) => http::path_matches(endpoint.path, actual), _ => False }),
                                     None => False,
                                 }
                             })
@@ -68,14 +59,13 @@ def prepare: for(C: ServiceCollection + dyn::FromDynFields) Fn(TypeOf(C)) -> Pla
                     };
                     match selected {
                         Some(route) => {
-                            let instance = dyn::get_field_value(dyn::pack(target, state), route.index);
                             let payload = match dict::get(request, "http") {
-                                Some(Value::Object(http)) => match route.http {
+                                Some(Value::Object(http_obj)) => match route.http {
                                     Some(endpoint) => if endpoint.method == "GET" {
-                                        let path = match http["path"] { Value::String(path) => path, _ => fail!("invalid HTTP path") };
+                                        let path = match http_obj["path"] { Value::String(path) => path, _ => fail!("invalid HTTP path") };
                                         Value::Object({
-                                            path: Value::Object(path_captures(endpoint.path, path)),
-                                            query: match dict::get(http, "query") { Some(query) => query, None => Value::Object({}) },
+                                            path: Value::Object(http::path_captures(endpoint.path, path)),
+                                            query: match dict::get(http_obj, "query") { Some(query) => query, None => Value::Object({}) },
                                             body: payload,
                                         })
                                     } else { payload },
@@ -83,7 +73,7 @@ def prepare: for(C: ServiceCollection + dyn::FromDynFields) Fn(TypeOf(C)) -> Pla
                                 },
                                 _ => payload,
                             };
-                            json::stringify(slots[route.index].transform(instance, payload))
+                            json::stringify(ServiceCollection(C).dispatch_slot(state, route.index, payload))
                         },
                         None => fail!("unknown service route"),
                     }
@@ -94,13 +84,13 @@ def prepare: for(C: ServiceCollection + dyn::FromDynFields) Fn(TypeOf(C)) -> Pla
         fn(input: Value) {
             let transport = match input {
                 Value::Object(request) => match dict::get(request, "http") {
-                    Some(Value::Object(http)) => {
-                        let verb = http["method"];
-                        let path = http["path"];
+                    Some(Value::Object(http_obj)) => {
+                        let verb = http_obj["method"];
+                        let path = http_obj["path"];
                         let matching_path = array::filter(routes, fn(route) {
                             match route.http {
                                 Some(endpoint) => match path {
-                                    Value::String(actual) => path_matches(endpoint.path, actual),
+                                    Value::String(actual) => http::path_matches(endpoint.path, actual),
                                     _ => False,
                                 },
                                 None => False,

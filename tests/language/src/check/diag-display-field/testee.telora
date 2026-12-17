@@ -1,4 +1,4 @@
 use std::fmt as fmt;
-@fmt::display_by("{missing}")
+@fmt::Display::by("{missing}")
 type Bad = struct {value: Int};
 pub use self::{Bad};

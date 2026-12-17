@@ -18,5 +18,5 @@ impl entry::TransformService for LegacyService {
     init: fn(ctx) { {}.ty!(Self) },
     transform: fn(self, input) {codec::encode(functions.1(4, 7))},
 };
-@entry::collection
-pub type MainService = struct { @entry::slot("transform") service: LegacyService };
+@entry::ServiceCollection
+pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };
