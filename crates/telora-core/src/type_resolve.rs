@@ -187,8 +187,9 @@ struct Solver<'a> {
     administrative: Vec<bool>,
     scheme_references: Vec<bool>,
     type_uses: Vec<bool>,
-    decorator_contexts: Vec<Option<TypeSlotId>>,
-    property_declarations: Vec<(TypeSlotId, PropertySite, HirId)>,
+    builtin_type_decorators: Vec<bool>,
+    builtin_decorator_arg_types: Vec<Option<TypeSlotId>>,
+    regex_parser_declarations: Vec<(TypeSlotId, HirId, HirId)>,
     check_declarations: Vec<(TypeSlotId, PropertySite, HirId)>,
     expanded_auto_impls: BTreeSet<(String, String)>,
     auto_impl_decorators: Vec<bool>,
@@ -331,7 +332,7 @@ pub fn resolve_with_expanded(
     }
     solver.reject_expanding_families();
     solver.validate_diverging_branches();
-    solver.finalize_properties();
+    solver.finalize_regex_parsers();
     solver.finalize_checks();
     solver.materialize_layouts();
     solver.prepare_parse_adapters();
@@ -378,7 +379,6 @@ pub fn resolve_with_expanded(
         }
     }
     solver.validate_patterns();
-    solver.mir.build_property_admissions();
     solver.mir.build_type_schemes();
     for (index, &publishes_scheme) in solver.scheme_references.iter().enumerate() {
         if !publishes_scheme {
@@ -434,8 +434,9 @@ impl Solver<'_> {
             administrative: vec![false; mir.hir.len()],
             scheme_references: vec![false; mir.hir.len()],
             type_uses: vec![false; mir.hir.len()],
-            decorator_contexts: vec![None; mir.hir.len()],
-            property_declarations: vec![],
+            builtin_type_decorators: vec![false; mir.hir.len()],
+            builtin_decorator_arg_types: vec![None; mir.hir.len()],
+            regex_parser_declarations: vec![],
             check_declarations: vec![],
             expanded_auto_impls: BTreeSet::new(),
             auto_impl_decorators: vec![false; mir.hir.len()],
@@ -607,13 +608,11 @@ impl Solver<'_> {
                 self.same(node, operand.ty());
             }
             HirKind::OptionalBound => {
-                let operand = self.child(node, Role::Operand).unwrap();
-                let property = self.fresh();
-                let required = self.structure(TypeConstructor::PropertyBound, vec![property]);
-                self.assign(operand, TypeConstructor::Meta, vec![required]);
-                let optional =
-                    self.structure(TypeConstructor::OptionalPropertyBound, vec![property]);
-                self.assign(node, TypeConstructor::Meta, vec![optional]);
+                self.mir.required_types[node.index()] = false;
+                self.mir.diagnostics.push(Diagnostic::error(
+                    "optional bounds are not supported",
+                    self.mir.hir[node.index()].location,
+                ));
             }
             HirKind::Int(_) => self.assign(node, TypeConstructor::Int, vec![]),
             HirKind::Float(_) => self.assign(node, TypeConstructor::Float, vec![]),
@@ -933,45 +932,24 @@ impl Solver<'_> {
                     });
                 }
             }
-            HirKind::Decorator { configured } => {
+            HirKind::Decorator { .. } => {
                 if self.auto_impl_decorators[node.index()] {
                     self.check_auto_impl_decorator(node);
                     return;
                 }
-                let configured = *configured;
-                if self.decorator_contexts[node.index()].is_none() {
-                    self.mir.diagnostics.push(Diagnostic::error(
-                        "decorators require concrete nominal type declarations; aliases cannot own properties",
-                        self.mir.hir[node.index()].location,
-                    ));
-                }
-                let callee = self.child(node, Role::Callee).unwrap().ty();
-                let provider = if configured {
-                    // Configuration is a function call: argument values fit
-                    // the provider's parameter contracts, rather than making
-                    // those contracts equal to each argument's narrow type.
-                    let mut arguments = vec![];
-                    for argument in self.children(node, Role::Argument) {
-                        let parameter = self.fresh();
-                        self.fit(argument, parameter, argument.ty());
-                        arguments.push(parameter);
+                self.mir.required_types[node.index()] = false;
+                if self.builtin_type_decorators[node.index()] {
+                    if let Some(expected) = self.builtin_decorator_arg_types[node.index()] {
+                        for arg in self.children(node, Role::Argument) {
+                            self.fit(arg, expected, arg.ty());
+                        }
                     }
-                    let provider = self.fresh();
-                    arguments.push(provider);
-                    let factory = self.structure(TypeConstructor::Function, arguments);
-                    self.equal(callee, factory, Some(self.mir.hir[node.index()].location));
-                    provider
-                } else {
-                    callee
-                };
-                let context = self.decorator_contexts[node.index()]
-                    .unwrap_or_else(|| self.structure(TypeConstructor::Type, vec![]));
-                let previous = self.structure(TypeConstructor::Option, vec![node.ty()]);
-                self.tasks.push(Task::Call {
-                    node,
-                    callee: provider,
-                    arguments: vec![context, previous],
-                });
+                    return;
+                }
+                self.mir.diagnostics.push(Diagnostic::error(
+                    "unsupported decorator",
+                    self.mir.hir[node.index()].location,
+                ));
             }
             HirKind::ConstructionCheck { configured } => {
                 if !*configured || self.children(node, Role::Argument).len() != 1 {

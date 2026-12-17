@@ -1,17 +1,7 @@
 use std::transform_service as entry;
 use std::value::{Value};
 data data = import(json) "@src/input.json";
-use std::type_property::{get_type_prop};
-
-@property(PropertyTarget::Type)
-type SourceInfo = struct {value: Value};
-def source_info: Fn(Type, Option(SourceInfo)) -> SourceInfo = fn(owner, previous) { {value: data} };
-@source_info
-type Loaded = struct {};
-def from_metadata: Value = match get_type_prop(Loaded.type, SourceInfo.type) {
-    Some(info) => info.value,
-    None => Value::None,
-};
+def from_metadata: Value = data;
 
 pub def answer: Value = Value::Array([data, Value::Int(42)]);
 

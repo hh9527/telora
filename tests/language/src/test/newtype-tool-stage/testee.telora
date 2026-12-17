@@ -1,7 +1,6 @@
 use std::test as test;
 use std::codec as codec;
 use std::value::{ Value };
-use std::type_property as props;
 use crate::test_support::{ expect };
 use self::generic::{ Box as ImportedBox };
 
@@ -20,25 +19,6 @@ def typed_make: Fn(Type) -> Wrapped = do {
     let make: Fn(Type) -> Wrapped = Wrapped;
     make
 };
-
-type Count = struct(Int);
-@property(PropertyTarget::Type)
-type Stamp = struct { value: Int };
-def stamp: Fn(Count) -> Fn(Type, Option(Stamp)) -> Stamp = fn(count) {
-    fn(target, previous) {
-        let result: Stamp = { value: count.0 };
-        result
-    }
-};
-@stamp(Count(45))
-type Annotated = struct { value: Int };
-
-pub def decorator_argument: test::Test = test::should_ok(fn() {
-    expect(match props::get_type_prop(Annotated.type, Stamp.type) {
-        Some(stamp) => stamp.value == 45,
-        None => False,
-    })
-});
 
 pub def metadata_helpers: test::Test = test::should_ok(fn() {
     let direct = Wrapped(Int.type).0;

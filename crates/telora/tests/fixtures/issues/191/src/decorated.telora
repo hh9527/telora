@@ -1,5 +1,8 @@
 use crate::text::{ decorate };
 
-@decorate({en: "Hello", zh: "你好"}, {})
+@check(fn(value) {
+    let ignored = decorate({en: "Hello", zh: "你好"}, {});
+    Ok(())
+})
 type Item = struct { value: Int };
 pub use self::{ Item };

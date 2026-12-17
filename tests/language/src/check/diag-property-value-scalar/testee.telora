@@ -1,3 +1,0 @@
-def deco: Fn(Type, Option(Int)) -> Int = fn(target, previous) { 1 };
-@deco type Target = struct {};
-pub use self::{Target};

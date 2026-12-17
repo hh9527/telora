@@ -19,14 +19,14 @@ impl Solver<'_> {
                 let Some(owner) = self.term(value.ty()).map(|t| t.arguments[0]) else {
                     continue;
                 };
-                self.attach_properties(declaration, owner, PropertySite::Type, None);
-                for (index, &(member, payload)) in members.iter().enumerate() {
+                self.attach_properties(declaration, symbol, owner, PropertySite::Type);
+                for (index, &(member, _payload)) in members.iter().enumerate() {
                     let site = if operation == TypeOperation::Enum {
                         PropertySite::Variant(index as u32)
                     } else {
                         PropertySite::Field(index as u32)
                     };
-                    self.attach_properties(member, owner, site, payload);
+                    self.attach_properties(member, symbol, owner, site);
                 }
             }
         }
@@ -35,9 +35,9 @@ impl Solver<'_> {
     fn attach_properties(
         &mut self,
         syntax: HirId,
+        type_symbol: SymbolId,
         owner: TypeSlotId,
         site: PropertySite,
-        payload: Option<TypeSlotId>,
     ) {
         for decorator in self.children(syntax, Role::Decorator) {
             if self.auto_impl_decorators[decorator.index()] {
@@ -52,41 +52,122 @@ impl Solver<'_> {
                 self.constraint_origin = previous;
                 continue;
             }
-            let context = match site {
-                PropertySite::Type => self.structure(TypeConstructor::Type, vec![]),
-                PropertySite::Field(_) | PropertySite::Variant(_) => {
-                    let mut fields = vec![];
-                    for (name, constructor) in [
-                        ("index", TypeConstructor::Int),
-                        ("name", TypeConstructor::String),
-                        ("owner", TypeConstructor::Type),
-                    ] {
-                        fields.push((name.to_owned(), self.structure(constructor, vec![])));
-                    }
-                    let ty = match (site, payload) {
-                        (PropertySite::Field(_), Some(payload)) => {
-                            self.structure(TypeConstructor::TypeOf, vec![payload])
-                        }
-                        _ => self.structure(TypeConstructor::Type, vec![]),
-                    };
-                    let field = if matches!(site, PropertySite::Variant(_)) {
-                        (
-                            "payload".to_owned(),
-                            self.structure(TypeConstructor::Option, vec![ty]),
-                        )
-                    } else {
-                        ("ty".to_owned(), ty)
-                    };
-                    fields.push(field);
-                    fields.sort_by(|a, b| a.0.cmp(&b.0));
-                    self.structure(
-                        TypeConstructor::Record(fields.iter().map(|f| f.0.clone()).collect()),
-                        fields.into_iter().map(|f| f.1).collect(),
-                    )
-                }
+            let HirKind::Decorator { configured } = self.mir.hir[decorator.index()].kind else {
+                continue;
             };
-            self.decorator_contexts[decorator.index()] = Some(context);
-            self.property_declarations.push((owner, site, decorator));
+            let Some(callee) = self.child(decorator, Role::Callee) else {
+                continue;
+            };
+            let Some(callee_sym) = self.resolve_bound_symbol(callee) else {
+                continue;
+            };
+            let info = &self.mir.symbols[callee_sym.index()];
+            let module_id = info
+                .module
+                .and_then(|m| self.mir.modules[m.index()].native.as_ref().map(|n| n.id));
+            let name = info.name.clone();
+            let loc = self.mir.hir[decorator.index()].location;
+            let arguments = self.children(decorator, Role::Argument);
+
+            match (module_id, name.as_str()) {
+                (Some(4), "rename_all") => {
+                    self.builtin_type_decorators[decorator.index()] = true;
+                    if site != PropertySite::Type {
+                        self.mark_subtree_administrative(decorator);
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@json::rename_all is only valid on type declarations",
+                            loc,
+                        ));
+                        continue;
+                    }
+                    if !configured || arguments.len() != 1 {
+                        self.mark_subtree_administrative(decorator);
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@json::rename_all expects one RenameCase argument",
+                            loc,
+                        ));
+                        continue;
+                    }
+                    self.mark_subtree_administrative(callee);
+                    self.mir.required_types[decorator.index()] = false;
+                    if let Some(rename_case) = self.builtin_symbol(4, "RenameCase", BindingKind::Type)
+                    {
+                        let expected =
+                            self.structure(TypeConstructor::Nominal(rename_case), vec![]);
+                        self.builtin_decorator_arg_types[decorator.index()] = Some(expected);
+                    }
+                    let attrs = self.mir.codec_attrs.entry(type_symbol).or_default();
+                    attrs.rename_all = true;
+                    attrs.marker_nodes.push(decorator);
+                }
+                (Some(4), "untagged") | (Some(7), "encode_by_display" | "decode_by_parse") => {
+                    self.builtin_type_decorators[decorator.index()] = true;
+                    self.mark_subtree_administrative(decorator);
+                    if site != PropertySite::Type {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            format!("@{name} is only valid on type declarations"),
+                            loc,
+                        ));
+                        continue;
+                    }
+                    if configured || !arguments.is_empty() {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            format!("@{name} takes no arguments"),
+                            loc,
+                        ));
+                        continue;
+                    }
+                    let attrs = self.mir.codec_attrs.entry(type_symbol).or_default();
+                    match name.as_str() {
+                        "untagged" => attrs.untagged = true,
+                        "encode_by_display" => attrs.encode_by_display = true,
+                        "decode_by_parse" => attrs.decode_by_parse = true,
+                        _ => unreachable!(),
+                    }
+                    attrs.marker_nodes.push(decorator);
+                }
+                (Some(19), "parse_by") => {
+                    self.builtin_type_decorators[decorator.index()] = true;
+                    if site != PropertySite::Type {
+                        self.mark_subtree_administrative(decorator);
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@regex::parse_by is only valid on type declarations",
+                            loc,
+                        ));
+                        continue;
+                    }
+                    if !configured || arguments.len() != 1 {
+                        self.mark_subtree_administrative(decorator);
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@regex::parse_by expects one Regex argument",
+                            loc,
+                        ));
+                        continue;
+                    }
+                    if self
+                        .regex_parser_declarations
+                        .iter()
+                        .any(|(other, _, _)| *other == owner)
+                    {
+                        self.mark_subtree_administrative(decorator);
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "duplicate @regex::parse_by on the same type declaration",
+                            loc,
+                        ));
+                        continue;
+                    }
+                    self.mark_subtree_administrative(callee);
+                    self.mir.required_types[decorator.index()] = false;
+                    let expected = self.structure(
+                        TypeConstructor::Native(NativeTypeId { module: 19, slot: 0 }),
+                        vec![],
+                    );
+                    self.builtin_decorator_arg_types[decorator.index()] = Some(expected);
+                    self.regex_parser_declarations
+                        .push((owner, decorator, arguments[0]));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -201,40 +282,21 @@ impl Solver<'_> {
             .then(|| ty.arguments[0])
     }
 
-    pub(super) fn finalize_properties(&mut self) {
-        let mut records = BTreeMap::<(TypeId, PropertySite, TypeId), Vec<HirId>>::new();
-        for &(owner, site, provider) in &self.property_declarations {
-            let (Some(owner), Some(property)) = (self.known(owner), self.known(provider.ty()))
-            else {
+    pub(super) fn finalize_regex_parsers(&mut self) {
+        self.mir.regex_parsers.clear();
+        for &(owner, decorator, regex_expr) in &self.regex_parser_declarations {
+            let Some(owner) = self.known(owner) else {
                 continue;
             };
-            if !matches!(
-                self.mir.types[property.index()].constructor,
-                TypeConstructor::Nominal(_)
-            ) {
-                self.mir.diagnostics.push(Diagnostic::error(
-                    "decorator result must be a nominal property type",
-                    self.mir.hir[provider.index()].location,
-                ));
-                continue;
-            }
-            records
-                .entry((owner, site, property))
-                .or_default()
-                .push(provider);
-        }
-        self.mir.properties = records
-            .into_iter()
-            .map(|((owner, site, property), providers)| PropertyRecord {
+            let concrete = !self.contains_parameter(owner);
+            self.mir.regex_parsers.push(RegexParseBinding {
                 owner,
-                site,
-                property,
-                providers,
-                concrete: !self.contains_parameter(owner) && !self.contains_parameter(property),
+                decorator,
+                regex_expr,
+                concrete,
                 instance: None,
-                admission: None,
-            })
-            .collect();
+            });
+        }
     }
 
     pub(super) fn direct_evidence(&self, subject: TypeId, bound: TypeId) -> Option<BoundState> {
@@ -247,37 +309,7 @@ impl Solver<'_> {
                 }
             }
         }
-        let raw = self.meta_type(bound)?;
-        let ty = &self.mir.types[raw.index()];
-        let optional = ty.constructor == TypeConstructor::OptionalPropertyBound;
-        if !matches!(
-            ty.constructor,
-            TypeConstructor::PropertyBound | TypeConstructor::OptionalPropertyBound
-        ) || ty.arguments.len() != 1
-        {
-            return None;
-        }
-        let property = ty.arguments[0];
-        for (index, fact) in self.mir.properties.iter().enumerate() {
-            if fact.site != PropertySite::Type {
-                continue;
-            }
-            let mut substitutions = BTreeMap::new();
-            if self.match_type(fact.owner, subject, &mut substitutions)
-                && self.match_type(fact.property, property, &mut substitutions)
-            {
-                return Some(if optional {
-                    BoundState::OptionalProperty(index)
-                } else {
-                    BoundState::Property(index)
-                });
-            }
-        }
-        Some(if optional {
-            BoundState::OptionalAbsent
-        } else {
-            BoundState::Rejected
-        })
+        None
     }
 
     /// Match a declaration skeleton, retaining equality of repeated parameters.

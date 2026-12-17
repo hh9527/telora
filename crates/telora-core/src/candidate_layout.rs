@@ -154,9 +154,6 @@ fn constructor_name(c: &T) -> &'static str {
         T::Option => "Option",
         T::Result => "Result",
         T::FoldControl => "FoldControl",
-        T::PropertyTarget => "PropertyTarget",
-        T::PropertyBound => "PropertyBound",
-        T::OptionalPropertyBound => "OptionalPropertyBound",
         T::Unchecked => "Unchecked",
         T::TypeFunction(_) => "TypeFunction",
         T::Nominal(_) => "Nominal",
@@ -185,8 +182,6 @@ fn compile_time(c: &T) -> bool {
             | T::Namespace(_)
             | T::TypeFunction(_)
             | T::TypeList
-            | T::PropertyBound
-            | T::OptionalPropertyBound
             | T::Bound(_)
     )
 }
@@ -292,7 +287,7 @@ impl<'a> Builder<'a> {
                         ));
                     }
                 }
-                T::Option | T::Result | T::FoldControl | T::PropertyTarget => {
+                T::Option | T::Result | T::FoldControl => {
                     for index in 0..6 {
                         if let Some((name, _)) =
                             crate::type_image::builtin_variant(&ty.constructor, index)
@@ -465,7 +460,7 @@ impl<'a> Builder<'a> {
     }
     fn is_enum(&self, i: usize) -> bool {
         match self.image.types[i].constructor {
-            T::Enum(_) | T::Option | T::Result | T::FoldControl | T::PropertyTarget => true,
+            T::Enum(_) | T::Option | T::Result | T::FoldControl => true,
             T::Nominal(s) => self
                 .image
                 .definition(s)

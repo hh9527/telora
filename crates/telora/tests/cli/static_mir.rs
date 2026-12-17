@@ -188,12 +188,11 @@ fn static_mir_check_injects_data_and_blocks_execution_after_type_errors() {
         r#"
         data data = import(json) "./data.json";
         use std::value::{ Value };
-        @property(PropertyTarget.Type) type Mark = struct { value: Int };
-        def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) {
-            match data { Value.Int(n) => { value: n }, _ => fail!("data must precede property") }
+        def checked_data: Int = match data {
+            Value.Int(n) => n,
+            _ => fail!("data must precede global"),
         };
-        @mark type Item = struct { value: Int };
-        pub use self::{Item};
+        pub def answer: Int = checked_data;
     "#,
     )
     .unwrap();
@@ -248,10 +247,6 @@ fn static_mir_check_executes_session_roots_after_static_solving() {
             "def unused: Fn() -> Int = fn() { fail!(\"not called\") }; pub def answer: Int = 42;",
             None,
         ),
-        (
-            "@property(PropertyTarget.Type) type Mark = struct { value: Int }; def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { fail!(\"check property sentinel\") }; @mark type Item = struct { value: Int }; pub use self::{Item};",
-            Some("check property sentinel"),
-        ),
     ] {
         fs::write(cwd.join("src/main.telora"), source).unwrap();
         for types_only in [true, false] {
@@ -288,85 +283,6 @@ fn static_mir_check_executes_session_roots_after_static_solving() {
             }
         }
     }
-    fs::remove_dir_all(cwd).unwrap();
-}
-
-#[test]
-fn static_mir_eval_property_initialization_precedes_both_entry_modes() {
-    let cwd = fixture();
-    for (mode, fail, queried_type, succeeds) in [
-        ("eval", false, "Item", true),
-        ("eval", true, "Int", false),
-        ("eval", true, "Item", false),
-    ] {
-        let body = format!(
-            "match query({queried_type}.type, Mark.type) {{ Some(property) => Value.Int(property.value), None => Value.Int(42) }}"
-        );
-        let entry = if mode == "eval" {
-            format!("do {{ {body} }}")
-        } else {
-            format!("main({{ sources: [], envs: [], args: False }}, fn(ctx) {{ {body} }})")
-        };
-        let entry_type = if mode == "eval" { "Value" } else { "Eval" };
-        let provider = if fail {
-            "fail!(\"property-query-sentinel\")"
-        } else {
-            "{ value: config }"
-        };
-        fs::write(
-            cwd.join("src/main.telora"),
-            format!(
-                r#"
-            use std::value::{{ Value }};
-            use std::type_property::{{ get_type_prop as query }};
-            @property(PropertyTarget.Type) type Mark = struct {{ value: Int }};
-            def config: Int = 42;
-            def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) {{ {provider} }};
-            @mark type Item = struct {{ value: Int }};
-            pub def answer: {entry_type} = {entry};
-        "#
-            ),
-        )
-        .unwrap();
-        let output = telora(&cwd)
-            .args([mode, "@src/main:answer"])
-            .output()
-            .unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.success(), succeeds, "{mode}: {error}");
-        if succeeds {
-            assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-                serde_json::json!(42)
-            );
-        } else {
-            assert!(output.stdout.is_empty());
-            assert!(error.contains("property-query-sentinel"), "{error}");
-        }
-    }
-    fs::remove_dir_all(cwd).unwrap();
-}
-
-#[test]
-fn static_mir_eval_initializes_properties_before_reading_type_metadata() {
-    let cwd = fixture();
-    fs::write(cwd.join("src/main.telora"), r#"
-        use std::value::{ Value };
-        @property(PropertyTarget.Type)
-        type Mark = struct { value: Int };
-        def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { fail!("initialization sentinel") };
-        @mark
-        type Item = struct { value: Int };
-        type Alias = Item;
-        pub def answer: Value = Value.Int(if Item.type == Alias.type { 42 } else { 0 });
-    "#).unwrap();
-    let output = telora(&cwd)
-        .args(["eval", "@src/main:answer"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("initialization sentinel"));
     fs::remove_dir_all(cwd).unwrap();
 }
 
@@ -603,11 +519,11 @@ fn static_mir_proves_trait_property_dependencies_without_executing_functions() {
     fs::write(
         cwd.join("src/model.telora"),
         r#"
-        @property(PropertyTarget.Type) type Tag = struct { value: Int };
-        def tag: Fn(Type, Option(Tag)) -> Tag = fn(owner, previous) { fail!("provider executed") };
-        @tag type Item = struct { value: Int };
+        trait Tag {};
+        type Item = struct { value: Int };
+        impl Tag for Item {};
         trait Named { name: Fn(Self) -> String };
-        impl(T: Property(Tag)) Named for T { name: fn(value) { fail!("impl executed") } };
+        impl(T: Tag) Named for T { name: fn(value) { fail!("impl executed") } };
         def name: for(T: Named) Fn(T) -> String = fn(value) { Named.name(value) };
         pub use self::{ Item, name };
     "#,
@@ -646,7 +562,7 @@ fn static_mir_proves_trait_property_dependencies_without_executing_functions() {
         assert!(
             !records
                 .iter()
-                .any(|r| r["message"] == "provider executed" || r["message"] == "impl executed")
+                .any(|r| r["message"] == "impl executed")
         );
     }
     fs::remove_dir_all(cwd).unwrap();
@@ -1137,7 +1053,7 @@ fn concrete_layouts_close_recursive_wrapped_and_callable_types() {
     for row in entries {
         if matches!(
             row["entry"]["constructor"].as_str(),
-            Some("Meta" | "Namespace" | "TypeList" | "PropertyBound" | "TypeFunction" | "Bound")
+            Some("Meta" | "Namespace" | "TypeList" | "TypeFunction" | "Bound")
         ) {
             assert_eq!(row["entry"]["layout"]["status"], "compile_time");
         }

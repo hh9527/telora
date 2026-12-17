@@ -66,14 +66,6 @@ for testee in "${testees[@]}"; do
             cp "$workspace/src/test/check-result/provider.telora" "$child_root/provider.telora"
             declarations+=("mod provider;")
             ;;
-        check/diag-check-result-tool-stage)
-            cp "$workspace/src/check/check-result-tool-stage/provider.telora" "$child_root/provider.telora"
-            declarations+=("mod provider;")
-            ;;
-        test/properties)
-            cp "$workspace/src/eval/properties/model.telora" "$child_root/model.telora"
-            declarations+=("mod model;")
-            ;;
         test/module-interfaces)
             while IFS= read -r companion; do
                 base=$(basename "$companion" .telora)

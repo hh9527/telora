@@ -118,203 +118,6 @@ fn deferred_check_conflicts_retain_language_fixture_context() {
 }
 
 #[test]
-fn decorators_on_aliases_are_diagnosed_and_cannot_be_silently_dropped() {
-    for declaration in [
-        "type Prop = Int;",
-        "type Base = struct {value: Int}; @property(PropertyTarget.Type) type Prop = Base;",
-    ] {
-        let source = if declaration.starts_with("type Prop") {
-            format!("@property(PropertyTarget.Type) {declaration} pub def independent: Int = 42;")
-        } else {
-            format!("{declaration} pub def independent: Int = 42;")
-        };
-        let mut mir = graph(&[("@src/main", &source)]);
-        resolve(&mut mir);
-        assert!(
-            mir.diagnostics
-                .iter()
-                .any(|d| d.message.contains("aliases cannot own properties")),
-            "{}",
-            mir.dump()
-        );
-        assert!(matches!(
-            symbol_type(&mir, "independent"),
-            TypeState::Known(_)
-        ));
-        mir.diagnostics.clear();
-        assert!(
-            mir.seal().is_err(),
-            "seal must reject unrecorded decorators independently of diagnostics"
-        );
-    }
-    let mut mir = graph(&[(
-        "@src/main",
-        "@property(PropertyTarget.Type) type Mark = struct {value: Int}; pub use self::{Mark};",
-    )]);
-    resolve(&mut mir);
-    mir.seal()
-        .unwrap_or_else(|d| panic!("{d:?}\n{}", mir.dump()));
-    mir.properties.clear();
-    assert!(
-        mir.seal().is_err(),
-        "removing all property records must not erase the obligations"
-    );
-}
-
-#[test]
-fn property_admission_links_capabilities_without_evaluating_targets() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        use std::prelude::{property as marker};
-        def attach: Fn(PropertyTarget) -> Fn(Type, Option(PropertyAttr)) -> PropertyAttr = marker;
-        def choose: Fn() -> PropertyTarget = fn() { fail!("must not execute in type solving") };
-        @attach(choose()) type Mark = struct { value: Int };
-        def property: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { {value: 42} };
-        @property type Item = struct { value: Int };
-        pub def answer: TypeOf(Item) = Item.type;
-    "#,
-    )]);
-    resolve(&mut mir);
-    mir.seal()
-        .unwrap_or_else(|d| panic!("{d:?}\n{}", mir.dump()));
-    let index = mir
-        .properties
-        .iter()
-        .position(|record| matches!(record.admission, Some(PropertyAdmission::Require { .. })))
-        .unwrap();
-    let Some(PropertyAdmission::Require {
-        capability,
-        targets,
-    }) = mir.properties[index].admission
-    else {
-        unreachable!()
-    };
-    assert_eq!(targets, 3);
-    assert_eq!(
-        mir.properties[capability.index()].owner,
-        mir.properties[index].property
-    );
-    assert_eq!(
-        mir.properties[capability.index()].admission,
-        Some(PropertyAdmission::Capability)
-    );
-    mir.properties[index].admission = Some(PropertyAdmission::Capability);
-    assert!(mir.seal().is_err());
-}
-
-#[test]
-fn property_admission_rejects_missing_and_forged_capability_records() {
-    for (source, expected) in [
-        (
-            "type Mark = struct {value: Int}; def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { {value: 42} }; @mark type Item = struct {value: Int}; pub def answer: TypeOf(Item) = Item.type;",
-            "no @property capability declaration",
-        ),
-        (
-            "def forged: Fn(Type, Option(PropertyAttr)) -> PropertyAttr = fn(owner, previous) { {bits: 63} }; @forged type Mark = struct {value: Int}; pub def answer: TypeOf(Mark) = Mark.type;",
-            "reserved for @property capability records",
-        ),
-    ] {
-        let mut mir = graph(&[("@src/main", source)]);
-        resolve(&mut mir);
-        assert!(
-            mir.diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message.contains(expected)),
-            "{}",
-            mir.dump()
-        );
-        assert!(mir.seal().is_err());
-    }
-}
-
-#[test]
-fn generic_properties_close_provider_instances_before_sealing() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Mark(T) = struct { witness: TypeOf(T) };
-        def mark: for(T) Fn(TypeOf(T)) -> Fn(Type, Option(Mark(T))) -> Mark(T) = fn(witness) {
-            fn(owner, previous) { {witness: witness} }
-        };
-        @mark(T.type) type Box(T) = struct { value: T };
-        type Outer(T) = struct { value: Box(Array(T)) };
-        pub def answer: (TypeOf(Box(Int)), TypeOf(Box(String)), TypeOf(Outer(Int))) = (Box(Int).type, Box(String).type, Outer(Int).type);
-    "#,
-    )]);
-    resolve(&mut mir);
-    mir.seal()
-        .unwrap_or_else(|d| panic!("{d:?}\n{}", mir.dump()));
-    let box_symbol = mir
-        .symbols
-        .iter()
-        .position(|symbol| {
-            symbol.name == "Box" && symbol.kind == SymbolKind::Declaration(BindingKind::Type)
-        })
-        .unwrap();
-    let records = mir
-        .properties
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            record.concrete
-                && mir.types[record.owner.index()].constructor
-                    == TypeConstructor::Nominal(SymbolId(box_symbol as u32))
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), 3);
-    for &index in &records {
-        let record = &mir.properties[index];
-        let instance = &mir.generic_instances[record.instance.unwrap().index()];
-        assert!(instance.concrete);
-        assert_eq!(instance.ty(record.providers[0]), Some(record.property));
-        assert_eq!(
-            mir.types[record.owner.index()].arguments,
-            mir.types[record.property.index()].arguments
-        );
-    }
-    let instance = mir.properties[records[0]].instance.take();
-    assert!(mir.seal().is_err());
-    mir.properties[records[0]].instance = instance;
-    mir.properties.remove(records[0]);
-    assert!(mir.seal().is_err());
-}
-
-#[test]
-fn property_target_members_use_native_identity_and_ordinary_resolution() {
-    let mut mir = graph(&[(
-        "@src/main",
-        "use std::prelude::{PropertyTarget as Target}; use Target::{Member as Both}; def target: Fn(Bool) -> Target = fn(enabled) { if enabled { Target.StructType } else { Target.EnumType } }; @property(target(True)) type Mark = struct {value: Int}; pub def answer: (Target, Target, Target, Target, Target, Target) = (Target.Type, Target.StructType, Target.EnumType, Both, Target.Field, Target.Variant);",
-    )]);
-    resolve(&mut mir);
-    mir.seal()
-        .unwrap_or_else(|d| panic!("{d:?}\n{}", mir.dump()));
-    let TypeState::Known(tuple) = symbol_type(&mir, "answer") else {
-        panic!("closed targets")
-    };
-    assert_eq!(mir.types[tuple.index()].arguments.len(), 6);
-    for &target in &mir.types[tuple.index()].arguments {
-        assert_eq!(
-            mir.types[target.index()].constructor,
-            TypeConstructor::PropertyTarget
-        );
-    }
-    for source in [
-        "type PropertyTarget = enum {Type}; @property(PropertyTarget.Type) type Mark = struct {value: Int}; pub def answer: Int = 42;",
-        "use self::other as property; @property(PropertyTarget.Type) type Mark = struct {value: Int}; pub def answer: Int = 42;",
-    ] {
-        let mut mir = graph(&[
-            ("@src/main", source),
-            ("@src/other", "pub def value: Int = 42;"),
-        ]);
-        resolve(&mut mir);
-        assert!(mir.seal().is_err(), "{source}");
-        assert!(!mir.type_conflicts.is_empty(), "{source}");
-    }
-}
-
-#[test]
 fn checked_return_closes_the_callable_signature_before_instantiation() {
     let mut mir = graph(&[(
         "@src/main",
@@ -459,11 +262,8 @@ fn construction_checks_are_separate_closed_contracts_without_execution() {
     assert!(mir.diagnostics.is_empty(), "{}", mir.dump());
     mir.seal().unwrap();
     assert_eq!(mir.construction_checks.len(), 4);
-    assert!(mir.properties.iter().all(|property| {
-        !mir.construction_checks
-            .iter()
-            .any(|check| check.owner == property.owner)
-    }));
+    assert!(mir.regex_parsers.is_empty());
+    assert!(mir.codec_attrs.is_empty());
     for check in &mir.construction_checks {
         let signature = &mir.types[check.signature.index()];
         assert_eq!(signature.constructor, TypeConstructor::Function);
@@ -509,56 +309,6 @@ fn construction_checks_reject_wrong_boundaries_and_signatures() {
         assert!(!mir.diagnostics.is_empty(), "{source}");
         assert!(mir.seal().is_err(), "{source}");
     }
-}
-
-#[test]
-fn never_returning_provider_preserves_its_declared_nominal_result() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct { value: Int };
-        def provider: Fn(Type, Option(Tag)) -> Tag = fn(owner, previous) { fail!("deferred") };
-        @provider type Item = struct { value: Int };
-        pub def answer: TypeOf(Item) = Item.type;
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    mir.seal().unwrap();
-    let TypeState::Known(signature) = symbol_type(&mir, "provider") else {
-        panic!("provider signature");
-    };
-    let result = *mir.types[signature.index()].arguments.last().unwrap();
-    let TypeConstructor::Nominal(symbol) = mir.types[result.index()].constructor else {
-        panic!("declared result lost");
-    };
-    assert_eq!(mir.symbols[symbol.index()].name, "Tag");
-    assert!(
-        mir.properties
-            .iter()
-            .any(|property| property.property == result)
-    );
-}
-
-#[test]
-fn configured_decorators_use_factory_and_provider_signatures() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type)
-        type Label = struct { value: String };
-        def make_label: Fn(String) -> Fn(Type, Option(Label)) -> Label = fn(text) {
-            fn(owner, previous) { { value: text } }
-        };
-        @make_label("name")
-        type Item = struct { value: Int };
-        pub def item: Item = { value: 1 };
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    assert!(mir.type_conflicts.is_empty(), "{:?}", mir.type_conflicts);
-    assert!(mir.type_unknowns.is_empty(), "{}", mir.dump());
 }
 
 #[test]
@@ -644,104 +394,6 @@ fn service_collection_entry_uses_instantiated_field_types() {
 }
 
 #[test]
-fn property_presence_proves_signature_bounds_without_running_providers() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type)
-        type Label = struct { text: String };
-        def label: Fn(Type, Option(Label)) -> Label = fn(owner, previous) { fail!("must not run") };
-        @label @label
-        type Item = struct { value: Int };
-        native inspect: for(P, T: Property(P)) Fn(TypeOf(T), TypeOf(P)) -> P;
-        def read: for(T: Property(Label)) Fn(TypeOf(T)) -> Label = fn(target) { inspect(target, Label.type) };
-        pub def answer: Label = read(Item.type);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    assert!(mir.type_unknowns.is_empty(), "{}", mir.dump());
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|b| matches!(b.state, BoundState::Assumed(_)))
-    );
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|b| matches!(b.state, BoundState::Property(_)))
-    );
-    assert_eq!(
-        mir.properties
-            .iter()
-            .filter(|p| p.providers.len() == 2)
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn missing_property_bound_is_rejected_with_all_type_slots_known() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type)
-        type Label = struct { text: String };
-        native requires: for(T: Property(Label)) Fn(TypeOf(T)) -> Bool;
-        pub def answer: Bool = requires(Int.type);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.type_unknowns.is_empty(), "{}", mir.dump());
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|b| b.state == BoundState::Rejected)
-    );
-    assert!(
-        mir.diagnostics
-            .iter()
-            .any(|d| d.message.contains("no static evidence") && !d.locs.is_empty())
-    );
-}
-
-#[test]
-fn trait_implementations_consume_property_evidence_and_lexical_bounds() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type)
-        type Label = struct { text: String };
-        def label: Fn(Type, Option(Label)) -> Label = fn(owner, previous) { fail!("not executed") };
-        @label type Item = struct { value: Int };
-        trait Named { name: Fn(Self) -> String };
-        impl(T: Property(Label)) Named for T { name: fn(value) { "named" } };
-        def name: for(T: Named) Fn(T) -> String = fn(value) { Named.name(value) };
-        def item: Item = { value: 1 };
-        pub def answer: String = name(item);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(
-        mir.diagnostics.is_empty(),
-        "{:?}\n{}",
-        mir.diagnostics,
-        mir.dump()
-    );
-    assert!(mir.type_unknowns.is_empty(), "{}", mir.dump());
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|b| matches!(b.state, BoundState::Implementation(_)))
-    );
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|b| matches!(b.state, BoundState::Assumed(_)))
-    );
-}
-
-#[test]
 fn trait_evidence_rejects_missing_cycles_overlap_and_wrong_member_signatures() {
     for (source, message) in [
         (
@@ -769,109 +421,6 @@ fn trait_evidence_rejects_missing_cycles_overlap_and_wrong_member_signatures() {
             mir.diagnostics
         );
     }
-}
-
-#[test]
-fn member_properties_keep_separate_presence_records_and_structural_contexts() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Field) type Mark = struct { value: Int };
-        type Ctx = struct { owner: Type, index: Int, name: String, ty: Type };
-        def mark: Fn(Ctx, Option(Mark)) -> Mark = fn(ctx, previous) { { value: ctx.index } };
-        type Item = struct { @mark first: Int, @mark second: String };
-        pub def item: Item = { first: 1, second: "ok" };
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    assert!(
-        mir.properties
-            .iter()
-            .any(|p| p.site == PropertySite::Field(0))
-    );
-    assert!(
-        mir.properties
-            .iter()
-            .any(|p| p.site == PropertySite::Field(1))
-    );
-}
-
-#[test]
-fn exact_impl_wins_over_property_blanket_without_specializing_function_names() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct { value: Int };
-        def tag: Fn(Type, Option(Tag)) -> Tag = fn(owner, previous) { { value: 1 } };
-        @tag type Item = struct { value: Int };
-        trait Label { label: Fn(Self) -> String };
-        impl(T: Property(Tag)) Label for T { label: fn(value) { "generic" } };
-        impl Label for Item { label: fn(value) { "exact" } };
-        impl Label for Int { label: fn(value) { "primitive" } };
-        def item: Item = { value: 1 };
-        pub def answer: String = Label.label(item);
-        pub def number: String = Label.label(1);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    for requirement in &mir.bound_requirements {
-        let BoundState::Implementation(symbol) = requirement.state else {
-            continue;
-        };
-        assert!(mir.symbol_generics[symbol.index()].is_empty());
-    }
-}
-
-#[test]
-fn structural_impl_wins_over_property_blanket() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct {};
-        def tag: Fn(Type, Option(Tag)) -> Tag = fn(owner, previous) { {} };
-        trait Label { label: Fn(Self) -> String };
-        type Box(T) = struct { value: T };
-        impl(T: Label) Label for Box(T) { label: fn(value) { "box" } };
-        impl(T: Property(Tag)) Label for T { label: fn(value) { "property" } };
-        impl Label for Int { label: fn(value) { "int" } };
-        @tag type Item = struct { value: Int };
-        def boxed: Box(Int) = { value: 1 };
-        def item: Item = { value: 1 };
-        pub def a: String = Label.label(boxed);
-        pub def b: String = Label.label(item);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-}
-
-#[test]
-fn optional_property_bounds_close_as_present_or_absent() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct {};
-        def tag: Fn(Type, Option(Tag)) -> Tag = fn(owner, previous) { {} };
-        @tag type Item = struct {};
-        def accepts: for(T: ?Property(Tag)) Fn(TypeOf(T)) -> Bool = fn(target) { True };
-        pub def present: Bool = accepts(Item.type);
-        pub def absent: Bool = accepts(Int.type);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    assert!(
-        mir.bound_requirements
-            .iter()
-            .any(|bound| matches!(bound.state, BoundState::OptionalProperty(_)))
-    );
-    assert!(
-        mir.evidence
-            .iter()
-            .any(|evidence| evidence.state == BoundState::OptionalAbsent)
-    );
 }
 
 #[test]
@@ -911,9 +460,9 @@ fn codec_text_bridge_is_selected_by_property_and_requires_its_trait_capabilities
     assert!(mir.diagnostics.is_empty(), "{}", mir.dump());
 
     assert!(
-        mir.evidence
-            .iter()
-            .any(|evidence| matches!(evidence.state, BoundState::Property(_)))
+        mir.codec_attrs
+            .values()
+            .any(|attrs| attrs.encode_by_display && attrs.decode_by_parse)
     );
     assert!(
         mir.evidence
@@ -945,62 +494,46 @@ fn codec_text_bridge_is_selected_by_property_and_requires_its_trait_capabilities
 }
 
 #[test]
-fn optional_property_requirement_does_not_reject_a_blanket_impl() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct {};
-        trait Label { label: Fn(Self) -> String };
-        impl(T: ?Property(Tag)) Label for T { label: fn(value) { "fallback" } };
-        pub def answer: String = Label.label(1);
-    "#,
-    )]);
+fn closed_codec_and_regex_attrs_record_metadata_and_reject_unsupported_decorators() {
+    let source = r#"
+        use std::json as json;
+        use std::regex as regex;
+        @json::rename_all(json::RenameCase::CamelCase)
+        @json::untagged
+        type Choice = enum { FirstItem(Int) };
+        @regex::parse_by(regex::compile(r"^(?P<value>\d+)$"))
+        type Parsed = struct { value: Int };
+        pub use self::{Choice, Parsed};
+    "#;
+    let mut sources = vec![("@src/main", source)];
+    sources.extend_from_slice(crate::static_sources::BUILTINS);
+    let mut mir = graph(&sources);
     resolve(&mut mir);
-    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    assert!(mir.diagnostics.is_empty(), "{}", mir.dump());
+    mir.seal().unwrap();
     assert!(
-        mir.evidence
-            .iter()
-            .any(|evidence| evidence.state == BoundState::OptionalAbsent)
+        mir.codec_attrs
+            .values()
+            .any(|attrs| attrs.rename_all && attrs.untagged)
     );
-}
+    assert_eq!(mir.regex_parsers.len(), 1);
 
-#[test]
-fn optional_property_requirement_does_not_specialize_an_impl() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Tag = struct {};
-        trait Label { label: Fn(Self) -> String };
-        impl(T: ?Property(Tag)) Label for T { label: fn(value) { "blanket" } };
-        impl Label for Int { label: fn(value) { "exact" } };
-        pub def answer: String = Label.label(1);
-    "#,
-    )]);
+    let invalid = r#"
+        def custom: Fn(Int) -> Int = fn(x) { x };
+        @custom
+        type Bad = struct { value: Int };
+        pub use self::{Bad};
+    "#;
+    let mut sources = vec![("@src/main", invalid)];
+    sources.extend_from_slice(crate::static_sources::BUILTINS);
+    let mut mir = graph(&sources);
     resolve(&mut mir);
-    assert!(mir.diagnostics.iter().any(|diagnostic| {
-        diagnostic
-            .message
-            .contains("overlapping trait implementations")
-    }));
-}
-
-#[test]
-fn different_optional_property_bounds_do_not_disambiguate_blanket_impls() {
-    let mut mir = graph(&[(
-        "@src/main",
-        r#"
-        @property(PropertyTarget.Type) type Left = struct {};
-        @property(PropertyTarget.Type) type Right = struct {};
-        trait Label { label: Fn(Self) -> String };
-        impl(T: ?Property(Left)) Label for T { label: fn(value) { "left" } };
-        impl(T: ?Property(Right)) Label for T { label: fn(value) { "right" } };
-        pub def answer: String = Label.label(1);
-    "#,
-    )]);
-    resolve(&mut mir);
-    assert!(mir.diagnostics.iter().any(|diagnostic| {
-        diagnostic
-            .message
-            .contains("overlapping trait implementations")
-    }));
+    assert!(
+        mir.diagnostics
+            .iter()
+            .any(|d| d.message.contains("unsupported decorator")),
+        "{:?}",
+        mir.diagnostics
+    );
+    assert!(mir.seal().is_err());
 }

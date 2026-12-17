@@ -29,14 +29,14 @@ impl Emitter<'_> {
         let args = self.mir.types[self.ty(self.key.node)?.index()]
             .arguments
             .clone();
-        if args.len() != 4
-            || self.mir.types[args[1].index()].constructor != T::TypeOf
-            || self.mir.types[args[1].index()].arguments != [args[3]]
+        if args.len() != 3
+            || self.mir.types[args[0].index()].constructor != T::TypeOf
+            || self.mir.types[args[0].index()].arguments != [args[2]]
         {
             return Err("Wasm: codec encode signature mismatch".into());
         }
-        let input = self.parameter(2);
-        self.codec_encode_call(args[2], args[3], input)
+        let input = self.parameter(1);
+        self.codec_encode_call(args[1], args[2], input)
     }
 
     pub(crate) fn codec_encode_scalar(
@@ -152,7 +152,7 @@ impl Emitter<'_> {
             self.extend([I::LocalGet(absent), I::LocalSet(output), I::End]);
             return Ok(output);
         }
-        if matches!(kind, T::Result | T::FoldControl | T::PropertyTarget) {
+        if matches!(kind, T::Result | T::FoldControl) {
             return self.codec_encode_enum(source, target, input);
         }
         // The codec API accepts these closed inputs, but defines a language

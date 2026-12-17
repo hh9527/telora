@@ -1,3 +1,0 @@
-@property(PropertyTarget::Type)
-type Prop(T) = struct {value: T};
-pub use self::{Prop};

@@ -32,22 +32,11 @@ pub(crate) fn regex_fallback(mir: &Mir, evidence: usize) -> bool {
     let Some(symbol) = mir.evidence[evidence].implementation else {
         return false;
     };
-    let Some(implementation) = mir
-        .trait_implementations
-        .iter()
-        .find(|implementation| implementation.symbol == symbol)
-    else {
-        return false;
-    };
-    let Some(property) = crate::regex_property::property_type(mir) else {
-        return false;
-    };
-    implementation.requirements.iter().any(|(_, bound)| {
-        let bound = &mir.types[bound.index()];
-        bound.constructor == T::Meta && bound.arguments.len() == 1 && {
-            let raw = &mir.types[bound.arguments[0].index()];
-            raw.constructor == T::PropertyBound && raw.arguments == [property]
-        }
+    mir.symbols[symbol.index()].module.is_some_and(|module| {
+        mir.modules[module.index()]
+            .native
+            .as_ref()
+            .is_some_and(|native| native.id == 19)
     })
 }
 

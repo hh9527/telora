@@ -1,36 +1,4 @@
 type RenameCase = enum {CamelCase};
-
-@property(PropertyTarget::Type)
-type CodecProp = struct {
-    rename_all: Option(RenameCase),
-    untagged: Bool,
-};
-
-def default_prop: CodecProp = {
-    rename_all: None,
-    untagged: False,
-};
-
-def rename_all: Fn(RenameCase) -> Fn(Type, Option(CodecProp)) -> CodecProp = fn(case) {
-    fn(target, previous) {
-        if case == RenameCase::CamelCase {
-            let property = match previous {
-                Some(property) => property,
-                None => default_prop,
-            };
-            property <~ {rename_all: Some(case)}
-        } else {
-            fail!("std/json.rename_all expects RenameCase::CamelCase")
-        }
-    }
-};
-
-def untagged: Fn(Type, Option(CodecProp)) -> CodecProp = fn(target, previous) {
-    let property = match previous {
-        Some(property) => property,
-        None => default_prop,
-    };
-    property <~ {untagged: True}
-};
-
-pub use self::{RenameCase, CodecProp, default_prop, rename_all, untagged};
+def rename_all: Fn(RenameCase) -> Unit = fn(_case) { () };
+def untagged: Unit = ();
+pub use self::{RenameCase, rename_all, untagged};

@@ -13,18 +13,18 @@ impl Emitter<'_> {
         let args = self.mir.types[self.ty(self.key.node)?.index()]
             .arguments
             .clone();
-        if args.len() != 4
-            || self.mir.types[args[1].index()].constructor != T::TypeOf
-            || self.mir.types[args[3].index()].constructor != T::Result
+        if args.len() != 3
+            || self.mir.types[args[0].index()].constructor != T::TypeOf
+            || self.mir.types[args[2].index()].constructor != T::Result
         {
             return Err("Wasm: codec decode signature mismatch".into());
         }
-        let target = self.mir.types[args[1].index()].arguments[0];
-        let result_types = self.mir.types[args[3].index()].arguments.clone();
+        let target = self.mir.types[args[0].index()].arguments[0];
+        let result_types = self.mir.types[args[2].index()].arguments.clone();
         if result_types[0] != target {
             return Err("Wasm: codec decode result mismatch".into());
         }
-        let input = self.parameter(2);
+        let input = self.parameter(1);
         let context = self.alloc(32);
         let path = self.text_as(self.key.node, self.string_type()?, b"$")?;
         let error = self.alloc(12);
@@ -39,20 +39,20 @@ impl Emitter<'_> {
             I::LocalGet(error),
             I::I32Store(memory(28, 2)),
         ]);
-        let decoded = self.codec_decode_call(args[2], target, input, context)?;
+        let decoded = self.codec_decode_call(args[1], target, input, context)?;
         self.extend([I::LocalGet(decoded), I::If(BlockType::Empty)]);
-        let ok = self.enum_value(self.key.node, args[3], 1, Some(decoded))?;
+        let ok = self.enum_value(self.key.node, args[2], 1, Some(decoded))?;
         self.extend([I::LocalGet(ok), I::Return, I::End]);
         let blame = self.read32(error, 8);
         self.extend([I::LocalGet(blame), I::If(BlockType::Empty)]);
-        let rejected = self.enum_value(self.key.node, args[3], 0, Some(blame))?;
+        let rejected = self.enum_value(self.key.node, args[2], 0, Some(blame))?;
         self.extend([I::LocalGet(rejected), I::Return, I::End]);
         let message = self.read32(error, 0);
         // No rejection means evaluation already failed; preserve that failure.
         self.checked(message);
         let subject = self.read32(error, 4);
         let blame = self.codec_blame(result_types[1], message, subject)?;
-        self.enum_value(self.key.node, args[3], 0, Some(blame))
+        self.enum_value(self.key.node, args[2], 0, Some(blame))
     }
 
     pub(crate) fn codec_decode_call(
@@ -131,7 +131,7 @@ impl Emitter<'_> {
         }
         if matches!(
             self.mir.types[target.index()].constructor,
-            T::Result | T::FoldControl | T::PropertyTarget
+            T::Result | T::FoldControl
         ) {
             return self.codec_decode_enum(source, target, input, false);
         }

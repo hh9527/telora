@@ -63,9 +63,7 @@ fn sealed_full_build_is_independent_of_inventory_enumeration_order() {
                 def selected: for(B) Fn(Int, B) -> Int = choose@[Int, _]; \
                 def seed: Int = selected(0, \"seed\"); \
                 def other: Int = selected(0, True); \
-                @property(PropertyTarget::Type) type Mark = struct { value: Int }; \
-                def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { {value: seed} }; \
-                @mark \
+                @check(fn(value) { Ok(()) }) type Box = struct(Int); \
                 type Tree = enum { Leaf(Int), Branch((Tree, Tree)) }; \
                 pub def answer: Int = fold(map([1, 2, 3], fn(x) { identity(x * 7) }), seed + other, fn(a, b) { a + b });";
     let math = "pub def identity: for(T) Fn(T) -> T = fn(x) { x }; \

@@ -6,6 +6,12 @@ mod queue;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodecBridge {
+    Display,
+    FromStr,
+}
+
 impl Solver<'_> {
     pub(super) fn is_trait(&self, symbol: SymbolId) -> bool {
         self.mir.symbols[symbol.index()].kind == SymbolKind::Declaration(BindingKind::Trait)
@@ -165,19 +171,7 @@ impl Solver<'_> {
                 let requirement = &self.mir.bound_requirements[index];
                 let subject = self.diagnostic_type(requirement.subject);
                 let bound = self.diagnostic_bound(requirement.bound);
-                let property_bound = self
-                    .known(requirement.bound)
-                    .and_then(|ty| self.meta_type(ty))
-                    .is_some_and(|ty| {
-                        matches!(
-                            self.mir.types[ty.index()].constructor,
-                            TypeConstructor::PropertyBound | TypeConstructor::OptionalPropertyBound
-                        )
-                    });
                 let message = match state {
-                    BoundState::Rejected if property_bound => {
-                        format!("{subject} does not satisfy {bound}: no static evidence")
-                    }
                     BoundState::Rejected => {
                         format!("{subject} does not implement {bound}: no static evidence")
                     }
@@ -238,29 +232,79 @@ impl Solver<'_> {
         !self.contains_parameter(implementation.trait_type)
     }
 
-    fn property_blanket(&self, implementation: &TraitImplementation) -> bool {
+    pub(super) fn compiler_codec_bridge(
+        &self,
+        implementation: &TraitImplementation,
+    ) -> Option<CodecBridge> {
+        let module = self.mir.symbols[implementation.symbol.index()].module?;
+        if self.mir.modules[module.index()]
+            .native
+            .as_ref()
+            .map(|native| native.id)
+            != Some(13)
+        {
+            return None;
+        }
         let ty = &self.mir.types[implementation.trait_type.index()];
-        let required = implementation
-            .requirements
-            .iter()
-            .filter(|(_, bound)| {
-                !self.meta_type(*bound).is_some_and(|raw| {
-                    self.mir.types[raw.index()].constructor
-                        == TypeConstructor::OptionalPropertyBound
-                })
-            })
-            .collect::<Vec<_>>();
-        ty.arguments.len() == 1
+        let TypeConstructor::Nominal(trait_symbol) = ty.constructor else {
+            return None;
+        };
+        if ty.arguments.len() != 1
+            || !matches!(
+                self.mir.types[ty.arguments[0].index()].constructor,
+                TypeConstructor::Parameter(_)
+            )
+            || implementation.requirements.len() != 1
+        {
+            return None;
+        }
+        let req_meta = self.meta_type(implementation.requirements[0].1)?;
+        let TypeConstructor::Nominal(req_trait) = self.mir.types[req_meta.index()].constructor
+        else {
+            return None;
+        };
+        let req_module = self.mir.symbols[req_trait.index()]
+            .module
+            .and_then(|m| self.mir.modules[m.index()].native.as_ref().map(|n| n.id));
+        match (
+            self.mir.symbols[trait_symbol.index()].name.as_str(),
+            req_module,
+            self.mir.symbols[req_trait.index()].name.as_str(),
+        ) {
+            ("Encode", Some(20), "Display") => Some(CodecBridge::Display),
+            ("Decode", Some(27), "FromStr") => Some(CodecBridge::FromStr),
+            _ => None,
+        }
+    }
+
+    pub(super) fn compiler_regex_parse_bridge(
+        &self,
+        implementation: &TraitImplementation,
+    ) -> bool {
+        if !implementation.requirements.is_empty() {
+            return false;
+        }
+        let Some(module) = self.mir.symbols[implementation.symbol.index()].module else {
+            return false;
+        };
+        if self.mir.modules[module.index()]
+            .native
+            .as_ref()
+            .map(|native| native.id)
+            != Some(19)
+        {
+            return false;
+        }
+        let ty = &self.mir.types[implementation.trait_type.index()];
+        let TypeConstructor::Nominal(trait_symbol) = ty.constructor else {
+            return false;
+        };
+        self.mir.symbols[trait_symbol.index()].name == "FromStr"
+            && ty.arguments.len() == 1
             && matches!(
                 self.mir.types[ty.arguments[0].index()].constructor,
                 TypeConstructor::Parameter(_)
             )
-            && !required.is_empty()
-            && required.into_iter().any(|(_, bound)| {
-                self.meta_type(*bound).is_some_and(|raw| {
-                    self.mir.types[raw.index()].constructor == TypeConstructor::PropertyBound
-                })
-            })
     }
 
     fn compiler_codec_fallback(
@@ -332,7 +376,9 @@ impl Solver<'_> {
     fn fallback_rank(&self, implementation: &TraitImplementation) -> u8 {
         if implementation.compiler_fallback {
             0
-        } else if self.property_blanket(implementation) {
+        } else if self.compiler_codec_bridge(implementation).is_some()
+            || self.compiler_regex_parse_bridge(implementation)
+        {
             1
         } else {
             2

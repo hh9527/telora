@@ -1,1 +1,0 @@
-Plain does not satisfy Property(Marker): no static evidence

@@ -2,35 +2,26 @@
 use crate::{abi::*, emit::Emitter};
 use telora_core::{
     candidate_layout::State,
-    mir::{Mir, TypeConstructor as T, TypeId, TypeState},
+    mir::{TypeConstructor as T, TypeId},
 };
 use wasm_encoder::{Instruction as I, ValType};
 
-pub(crate) fn property_type(mir: &Mir) -> Option<TypeId> {
-    mir.symbols.iter().find_map(|symbol| {
-        let module = symbol.module?;
-        if symbol.name != "parse_by" || mir.modules[module.index()].native.as_ref()?.id != 19 {
-            return None;
-        }
-        let &node = symbol.declarations.first()?;
-        let TypeState::Known(signature) = mir.ty_slots[node.ty().index()] else {
-            return None;
-        };
-        let provider = *mir.types[signature.index()].arguments.last()?;
-        let shape = &mir.types[provider.index()];
-        (shape.constructor == T::Function).then(|| *shape.arguments.last().unwrap())
-    })
-}
-
 impl Emitter<'_> {
-    pub(crate) fn regex_validate_property(
+    pub(crate) fn regex_parser_init(&mut self, index: usize) -> Result<u32, String> {
+        let expr = self.mir.regex_parsers[index].regex_expr;
+        let regex = self.expression(expr)?;
+        self.regex_validate_parser(index, regex)?;
+        Ok(regex)
+    }
+
+    pub(crate) fn regex_validate_parser(
         &mut self,
         index: usize,
-        property: u32,
+        regex: u32,
     ) -> Result<(), String> {
-        let record = &self.mir.properties[index];
-        let node = record.providers[0];
-        let owner = record.owner;
+        let binding = &self.mir.regex_parsers[index];
+        let node = binding.decorator;
+        let owner = binding.owner;
         if !matches!(
             self.mir.types[owner.index()].constructor,
             T::Nominal(_) | T::Record(_)
@@ -40,35 +31,10 @@ impl Emitter<'_> {
         ) {
             return self.regex_property_error(
                 node,
-                property,
+                regex,
                 "std/regex.parse_by requires a struct type",
             );
         }
-        let property_layout = self.plan.layouts[record.property.index()]
-            .object
-            .as_ref()
-            .ok_or("Wasm: regex property layout missing")?;
-        let regex_field = property_layout
-            .members
-            .iter()
-            .find(|field| {
-                field.type_id.is_some_and(|ty| {
-                    matches!(self.mir.types[ty].constructor, T::Native(id) if (id.module,id.slot)==(19,0))
-                })
-            })
-            .ok_or("Wasm: regex property has no Regex field")?;
-        let contents = self.table_data(RECORDS, property, DATA);
-        let regex = self.local(ValType::I32);
-        self.extend([
-            I::LocalGet(contents),
-            I::I32Const(
-                regex_field
-                    .offset
-                    .ok_or("Wasm: regex field offset missing")? as i32,
-            ),
-            I::I32Add,
-            I::LocalSet(regex),
-        ]);
         let regex_id = self.read32(regex, DATA);
         let packet = self.regex_contract_packet(owner)?;
         let error = self.local(ValType::I32);
@@ -84,7 +50,7 @@ impl Emitter<'_> {
         let message = self.text_span_value(self.string_type()?, error)?;
         let count = self.local(ValType::I32);
         self.extend([I::I32Const(1), I::LocalSet(count)]);
-        self.report(node, message, property, count, false);
+        self.report(node, message, regex, count, false);
         self.emit(I::End);
         Ok(())
     }

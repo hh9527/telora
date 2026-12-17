@@ -91,11 +91,10 @@ impl Plan {
                 special: Special::Normal,
             };
             let args = &mir.types[key.ty(mir, root.node)?.index()].arguments;
-            if args.len() != 4 || mir.types[args[1].index()].constructor != T::TypeOf {
+            if args.len() != 3 || mir.types[args[0].index()].constructor != T::TypeOf {
                 return Err("Wasm: decoder signature mismatch".into());
             }
-            self.record_codec_property_type(mir, args[0])?;
-            pending.push((args[2], mir.types[args[1].index()].arguments[0]));
+            pending.push((args[1], mir.types[args[0].index()].arguments[0]));
         }
         while let Some((source, target)) = pending.pop() {
             let key = Key {
@@ -179,11 +178,10 @@ impl Plan {
                 special: Special::Normal,
             };
             let args = &mir.types[key.ty(mir, root.node)?.index()].arguments;
-            if args.len() != 4 {
+            if args.len() != 3 {
                 return Err("Wasm: encoder signature mismatch".into());
             }
-            self.record_codec_property_type(mir, args[0])?;
-            pending.push((args[2], args[3]));
+            pending.push((args[1], args[2]));
         }
         while let Some((source, target)) = pending.pop() {
             let key = Key {
@@ -226,20 +224,6 @@ impl Plan {
                     .map(|id| (self.layouts[id].id(), target)),
             );
         }
-        Ok(())
-    }
-
-    fn record_codec_property_type(&mut self, mir: &Mir, witness: TypeId) -> Result<(), String> {
-        let witness = self.layouts[witness.index()].id();
-        let ty = &mir.types[witness.index()];
-        if ty.constructor != T::TypeOf || ty.arguments.len() != 1 {
-            return Err("Wasm: codec property witness must be TypeOf".into());
-        }
-        let found = ty.arguments[0];
-        if self.codec_property_type.is_some_and(|known| known != found) {
-            return Err("Wasm: inconsistent codec property identity".into());
-        }
-        self.codec_property_type = Some(found);
         Ok(())
     }
 }

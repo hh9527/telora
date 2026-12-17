@@ -145,7 +145,21 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
     let execution_started = Instant::now();
     let mut execution_diagnostics = vec![];
     let mut initialization_roots = vec![];
-    if let Some(sealed) = sealed.filter(|_| !types_only && !roots.is_empty()) {
+    let has_execution = match &sealed {
+        Some(sealed) if !types_only && !roots.is_empty() => {
+            let modules = sealed
+                .mir()
+                .hir
+                .iter()
+                .map(|node| node.module)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            sealed.has_module_roots(&modules)
+        }
+        _ => false,
+    };
+    if let (Some(sealed), true) = (sealed, has_execution) {
         {
             match crate::wasm_cli::compile_check(sealed, inventory.runtime_options()) {
                 Ok(mut session) => {
@@ -169,7 +183,7 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
             }
         }
     }
-    let execution_seconds = if types_only || static_failed || roots.is_empty() {
+    let execution_seconds = if !has_execution {
         0.0
     } else {
         execution_started.elapsed().as_secs_f64()
@@ -197,7 +211,7 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
             && inventory.entries.get(&m.name).is_some_and(|entry| entry.origin != "builtin")
             && roots.binary_search(&m.name).is_err()).count(),
         "unknown_types": mir.type_unknowns.len(), "type_conflicts": mir.type_conflicts.len(),
-        "property_records": mir.properties.len(), "bound_requirements": mir.bound_requirements.len(), "unproven_bounds": unproven_bounds,
+        "bound_requirements": mir.bound_requirements.len(), "unproven_bounds": unproven_bounds,
         "check_seconds": check_seconds, "static_seconds": static_seconds, "execution_seconds": execution_seconds,
         "catalog_seconds": catalog_seconds}),
     )?;

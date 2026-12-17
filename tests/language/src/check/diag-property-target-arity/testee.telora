@@ -1,3 +1,0 @@
-@property(PropertyTarget::Type, PropertyTarget::Field)
-type Mark = struct { value: Int };
-pub use self::{ Mark };

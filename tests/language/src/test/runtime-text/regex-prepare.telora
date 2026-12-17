@@ -1,5 +1,5 @@
 use std::regex as regex;
-use std::type_property as property;
+use std::string as string;
 use std::array as array;
 use std::value::{ Value };
 @regex::parse_by(regex::compile("^(?P<value>[0-9]+)$"))
@@ -13,15 +13,15 @@ type Maybe = struct { x: Option(String) };
 @regex::parse_by(regex::compile("(?P<x>a)+"))
 type Many = struct { x: String };
 pub def checks: Fn() -> Array(Bool) = fn() {
-    let inner = property::get_type_prop(Inner.type, regex::ParseBy.type);
-    let outer = property::get_type_prop(Outer.type, regex::ParseBy.type);
-    let empty = property::get_type_prop(Empty.type, regex::ParseBy.type);
-    let alternative = property::get_type_prop(Maybe.type, regex::ParseBy.type);
-    let repeated = property::get_type_prop(Many.type, regex::ParseBy.type);
-    [match inner { Some(p) => regex::is_match(p.regex, "123"), None => False },
-     match outer { Some(p) => regex::is_match(p.regex, "123-label") && regex::is_match(p.regex, "123"), None => False },
-     match empty { Some(p) => regex::is_match(p.regex, ""), None => False },
-     match alternative { Some(p) => regex::is_match(p.regex, "b"), None => False },
-     match repeated { Some(p) => regex::is_match(p.regex, "aaa"), None => False }]
+    let inner = string::parse@[Inner]("123");
+    let outer = string::parse@[Outer]("123-label");
+    let empty = string::parse@[Empty]("");
+    let alternative = string::parse@[Maybe]("b");
+    let repeated = string::parse@[Many]("aaa");
+    [match inner { Ok(p) => p.value == 123, Err(_) => False },
+     match outer { Ok(p) => p.inner.value == 123 && p.label == Some("label"), Err(_) => False },
+     match empty { Ok(_) => True, Err(_) => False },
+     match alternative { Ok(p) => p.x == None, Err(_) => False },
+     match repeated { Ok(p) => p.x == "a", Err(_) => False }]
 };
 pub def answer: Value = Value::Array(array::map(checks(), fn(value) { if value { Value::True } else { Value::False } }));

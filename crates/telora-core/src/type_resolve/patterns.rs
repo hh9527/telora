@@ -38,7 +38,6 @@ impl Solver<'_> {
                 return Some(vec![("False".into(), false), ("True".into(), false)]);
             }
             TypeConstructor::Option | TypeConstructor::Result | TypeConstructor::FoldControl => 2,
-            TypeConstructor::PropertyTarget => 6,
             TypeConstructor::Nominal(symbol) => {
                 let definition = &self.mir.type_definitions[self.nominal_index[symbol.index()]?];
                 return (definition.operation == TypeOperation::Enum).then(|| {

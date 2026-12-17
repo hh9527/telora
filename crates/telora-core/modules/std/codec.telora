@@ -1,11 +1,11 @@
-use std::_codec::{RenameCase, CodecProp};
+use std::_codec::{RenameCase};
 use std::value::{Value};
 use std::blame::{BlameError};
 use std::fmt::{ Display };
-use std::string::{DecodeByParse, EncodeByDisplay, FromStr};
+use std::string::{FromStr};
 
-native decode_with: for(A) Fn(TypeOf(CodecProp), TypeOf(A), Value) -> Result(A, BlameError);
-native encode_with: for(A) Fn(TypeOf(CodecProp), TypeOf(Value), A) -> Value;
+native decode_with: for(A) Fn(TypeOf(A), Value) -> Result(A, BlameError);
+native encode_with: for(A) Fn(TypeOf(Value), A) -> Value;
 
 trait Encode {
     encode: Fn(Self) -> Value,
@@ -15,20 +15,20 @@ trait Decode {
     decode: Fn(Value) -> Result(Self, BlameError),
 };
 
-impl(A: Property(EncodeByDisplay) + Display) Encode for A {
-    encode: fn(value) { encode_with(CodecProp.type, Value.type, value) },
+impl(A: Display) Encode for A {
+    encode: fn(value) { encode_with(Value.type, value) },
 };
 
 impl(A) Encode for A {
-    encode: fn(value) { encode_with(CodecProp.type, Value.type, value) },
+    encode: fn(value) { encode_with(Value.type, value) },
 };
 
-impl(A: Property(DecodeByParse) + FromStr) Decode for A {
-    decode: fn(value) { decode_with(CodecProp.type, A.type, value) },
+impl(A: FromStr) Decode for A {
+    decode: fn(value) { decode_with(A.type, value) },
 };
 
 impl(A) Decode for A {
-    decode: fn(value) { decode_with(CodecProp.type, A.type, value) },
+    decode: fn(value) { decode_with(A.type, value) },
 };
 
 def decode: for(A: Decode) Fn(Value) -> Result(A, BlameError) = fn(value) {
@@ -41,7 +41,6 @@ pub use self::{
     Value,
     BlameError,
     RenameCase,
-    CodecProp,
     Encode,
     Decode,
     decode,

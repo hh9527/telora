@@ -146,10 +146,6 @@ impl Solver<'_> {
             TypeConstructor::Meta | TypeConstructor::TypeOf => {
                 format!("TypeOf({})", args.join(", "))
             }
-            TypeConstructor::PropertyBound => format!("Property({})", args.join(", ")),
-            TypeConstructor::OptionalPropertyBound => {
-                format!("?Property({})", args.join(", "))
-            }
             TypeConstructor::Nominal(symbol) | TypeConstructor::Parameter(symbol) => {
                 let name = &self.mir.symbols[symbol.index()].name;
                 if args.is_empty() {

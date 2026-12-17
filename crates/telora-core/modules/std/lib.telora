@@ -27,7 +27,6 @@ pub mod test;
 pub mod toml;
 pub mod transform_service;
 pub mod pipeline;
-pub mod type_property;
 pub mod uri;
 pub mod value;
 pub mod yaml;

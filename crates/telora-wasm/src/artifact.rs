@@ -171,7 +171,7 @@ impl Manifest {
                         T::Array => Kind::Array,
                         T::Dict => Kind::Dict,
                         T::Option => Kind::Option,
-                        T::Result | T::FoldControl | T::PropertyTarget | T::Enum(_) => Kind::Enum,
+                        T::Result | T::FoldControl | T::Enum(_) => Kind::Enum,
                         T::Newtype => Kind::Newtype,
                         T::Type | T::TypeOf => Kind::Metadata,
                         T::Tuple => Kind::Tuple,

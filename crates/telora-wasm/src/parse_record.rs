@@ -22,41 +22,10 @@ impl Emitter<'_> {
             .as_ref()
             .ok_or("Wasm: parse record layout missing")?
             .members;
-        let property = crate::regex_property::property_type(self.mir)
-            .ok_or("Wasm: regex parse property type missing")?;
-        if let Some((&index, &key)) = self.plan.properties.iter().find(|(index, _)| {
-            let record = &self.mir.properties[**index];
-            record.owner == target
-                && record.property == property
-                && record.site == PropertySite::Type
+        if let Some((&_index, &key)) = self.plan.regex_parsers.iter().find(|(index, _)| {
+            self.mir.regex_parsers[**index].owner == target
         }) {
-            let record = &self.mir.properties[index];
-            let property_layout = self.plan.layouts[record.property.index()]
-                .object
-                .as_ref()
-                .ok_or("Wasm: regex property layout missing")?;
-            let regex_field = property_layout
-                .members
-                .iter()
-                .find(|field| {
-                    field.type_id.is_some_and(|ty| {
-                        matches!(self.mir.types[ty].constructor, T::Native(id) if (id.module,id.slot)==(19,0))
-                    })
-                })
-                .ok_or("Wasm: regex property has no Regex field")?;
-            let capability = self.call_key(key)?;
-            let object = self.table_data(RECORDS, capability, DATA);
-            let regex = self.local(ValType::I32);
-            self.extend([
-                I::LocalGet(object),
-                I::I32Const(
-                    regex_field
-                        .offset
-                        .ok_or("Wasm: regex field offset missing")? as i32,
-                ),
-                I::I32Add,
-                I::LocalSet(regex),
-            ]);
+            let regex = self.call_key(key)?;
             let regex_id = self.read32(regex, DATA);
             let contract = self.regex_contract_packet(target)?;
             let error = self.local(ValType::I32);

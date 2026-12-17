@@ -12,7 +12,6 @@ mod declaration_contracts;
 mod executable;
 mod function_dependencies;
 mod materializations;
-mod properties;
 mod record_boundaries;
 mod resolution;
 mod seal;
@@ -76,7 +75,6 @@ pub enum SchemeNode {
 }
 id!(TypeTermId, TypeConflictId);
 id!(GenericInstanceId);
-id!(PropertyId);
 id!(AutoImplId);
 id!(FuncId, FuncProtoId);
 
@@ -321,9 +319,6 @@ pub enum TypeConstructor {
     Option,
     Result,
     FoldControl,
-    PropertyTarget,
-    PropertyBound,
-    OptionalPropertyBound,
     Unchecked,
     TypeFunction(TypeFunction),
     Nominal(SymbolId),
@@ -359,7 +354,6 @@ pub enum TypeFunction {
     Unchecked,
     Tuple,
     Func,
-    Property,
 }
 
 #[derive(Debug)]
@@ -418,33 +412,25 @@ pub enum PropertySite {
     Variant(u32),
 }
 
-/// One static presence fact. Providers are retained in declaration/reduce order;
-/// their code is executed only by the subsequent metadata stage.
-#[derive(Clone, Debug)]
-pub struct PropertyRecord {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodecAttrs {
+    pub rename_all: bool,
+    pub untagged: bool,
+    pub encode_by_display: bool,
+    pub decode_by_parse: bool,
+    pub marker_nodes: Vec<HirId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegexParseBinding {
     pub owner: TypeId,
-    pub site: PropertySite,
-    pub property: TypeId,
-    pub providers: Vec<HirId>,
-    /// Templates prove presence; only closed applications become VM tasks.
+    pub decorator: HirId,
+    pub regex_expr: HirId,
     pub concrete: bool,
-    /// Solved provider node types and references for this applied owner.
     pub instance: Option<GenericInstanceId>,
-    /// Static applicability obligation; capability values remain VM work.
-    pub admission: Option<PropertyAdmission>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropertyAdmission {
-    /// The admitted native marker bootstraps capability records themselves.
-    Capability,
-    Require {
-        capability: PropertyId,
-        targets: i64,
-    },
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone)]
 pub struct ConstructionCheck {
     pub owner: TypeId,
     pub site: PropertySite,
@@ -460,9 +446,6 @@ pub struct ConstructionCheck {
 pub enum BoundState {
     Pending,
     Assumed(SymbolId),
-    Property(usize),
-    OptionalProperty(usize),
-    OptionalAbsent,
     Implementation(SymbolId),
     Ambiguous,
     Unresolved,
@@ -471,14 +454,7 @@ pub enum BoundState {
 
 impl BoundState {
     pub fn is_proven(self) -> bool {
-        matches!(
-            self,
-            Self::Assumed(_)
-                | Self::Property(_)
-                | Self::OptionalProperty(_)
-                | Self::OptionalAbsent
-                | Self::Implementation(_)
-        )
+        matches!(self, Self::Assumed(_) | Self::Implementation(_))
     }
 }
 
@@ -525,7 +501,7 @@ pub struct EvidenceNode {
 #[derive(Debug)]
 pub struct ParseAdapter {
     pub target: TypeId,
-    pub property: usize,
+    pub parser: usize,
     pub requirement: usize,
 }
 #[derive(Clone, Debug)]
@@ -771,7 +747,8 @@ pub struct Mir {
     pub member_selections: Vec<Option<MemberSelection>>,
     pub value_materializations: Vec<Option<ValueMaterialization>>,
     pub type_definitions: Vec<TypeDefinition>,
-    pub properties: Vec<PropertyRecord>,
+    pub codec_attrs: std::collections::BTreeMap<SymbolId, CodecAttrs>,
+    pub regex_parsers: Vec<RegexParseBinding>,
     pub construction_checks: Vec<ConstructionCheck>,
     /// Implicit construction boundaries; the source expression retains its own type.
     pub value_adjustments: Vec<Option<TypeSlotId>>,
@@ -922,8 +899,8 @@ impl Mir {
         for definition in &self.type_definitions {
             writeln!(out, "type-definition {definition:?}").unwrap();
         }
-        for (id, property) in self.properties.iter().enumerate() {
-            writeln!(out, "property {id} {property:?}").unwrap();
+        for (id, parser) in self.regex_parsers.iter().enumerate() {
+            writeln!(out, "regex-parser {id} {parser:?}").unwrap();
         }
         for (id, check) in self.construction_checks.iter().enumerate() {
             writeln!(out, "construction-check {id} {check:?}").unwrap();

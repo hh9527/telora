@@ -1,13 +1,7 @@
 use std::codec::{decode, encode, Decode, Value};
-use std::_codec::{rename_all, RenameCase, CodecProp, default_prop};
+use std::_codec::{rename_all, RenameCase};
 
-def rename: Fn(Type, Option(CodecProp)) -> CodecProp = fn(owner, previous) {
-    let warning: Option(Int) = warn!("rename property evaluated");
-    let property = match previous {Some(property) => property, None => default_prop};
-    property <~ {rename_all: Some(RenameCase::CamelCase)}
-};
-
-@rename
+@rename_all(RenameCase::CamelCase)
 @check(fn(value) {
     if value.some_field > 0 { Ok(()) } else { Err(blame!("positive field required", value.some_field)) }
 })

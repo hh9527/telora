@@ -61,23 +61,21 @@ impl Solver<'_> {
             for implementation in implementations {
                 let mut substitutions = BTreeMap::new();
                 if self.match_type(implementation.trait_type, raw, &mut substitutions) {
-                    let requirements = implementation.requirements.clone();
                     let mut applicable = true;
-                    for (parameter, bound) in &requirements {
-                        let Some(&subject) = substitutions.get(parameter) else {
-                            continue;
-                        };
-                        let bound = self.substitute_resolved(*bound, &substitutions, canonical);
-                        let property = self.meta_type(bound).is_some_and(|raw| {
-                            self.mir.types[raw.index()].constructor
-                                == TypeConstructor::PropertyBound
+                    if let Some(bridge) = self.compiler_codec_bridge(&implementation) {
+                        applicable = matches!(
+                            self.mir.types[subject.index()].constructor,
+                            TypeConstructor::Nominal(sym)
+                                if self.mir.codec_attrs.get(&sym).is_some_and(|attrs| match bridge {
+                                    CodecBridge::Display => attrs.encode_by_display,
+                                    CodecBridge::FromStr => attrs.decode_by_parse,
+                                })
+                        );
+                    } else if self.compiler_regex_parse_bridge(&implementation) {
+                        applicable = self.mir.regex_parsers.iter().any(|parser| {
+                            let mut sub = BTreeMap::new();
+                            self.match_type(parser.owner, subject, &mut sub)
                         });
-                        if property
-                            && self.direct_evidence(subject, bound) == Some(BoundState::Rejected)
-                        {
-                            applicable = false;
-                            break;
-                        }
                     }
                     if applicable {
                         candidates.push((implementation, substitutions));

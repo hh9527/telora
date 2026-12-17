@@ -80,9 +80,8 @@ impl Pass<'_> {
                 *slot == id.slot
                     && matches!(
                         rule,
-                        NativeTypeRule::Primitive(
-                            TypeConstructor::Bool | TypeConstructor::PropertyTarget
-                        ) | NativeTypeRule::Constructor(
+                        NativeTypeRule::Primitive(TypeConstructor::Bool)
+                            | NativeTypeRule::Constructor(
                             TypeFunction::Option | TypeFunction::Result | TypeFunction::FoldControl
                         )
                     )

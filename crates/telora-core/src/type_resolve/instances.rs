@@ -107,16 +107,16 @@ impl Solver<'_> {
         let mut next = 0;
         let mut next_type = 0;
         let mut check_templates = BTreeMap::<SymbolId, Vec<ConstructionCheck>>::new();
-        let mut property_templates = BTreeMap::<SymbolId, Vec<PropertyRecord>>::new();
-        for record in &self.mir.properties {
-            if !record.concrete
+        let mut regex_parser_templates = BTreeMap::<SymbolId, Vec<RegexParseBinding>>::new();
+        for binding in &self.mir.regex_parsers {
+            if !binding.concrete
                 && let TypeConstructor::Nominal(symbol) =
-                    self.mir.types[record.owner.index()].constructor
+                    self.mir.types[binding.owner.index()].constructor
             {
-                property_templates
+                regex_parser_templates
                     .entry(symbol)
                     .or_default()
-                    .push(record.clone());
+                    .push(binding.clone());
             }
         }
         for check in &self.mir.construction_checks {
@@ -160,7 +160,7 @@ impl Solver<'_> {
                     continue;
                 };
                 if !check_templates.contains_key(&symbol)
-                    && !property_templates.contains_key(&symbol)
+                    && !regex_parser_templates.contains_key(&symbol)
                 {
                     continue;
                 }
@@ -181,15 +181,13 @@ impl Solver<'_> {
                     continue;
                 };
                 let substitutions = arguments.into_iter().collect();
-                for record in property_templates.get(&symbol).into_iter().flatten() {
-                    let property =
-                        self.substitute_resolved(record.property, &substitutions, &mut canonical);
-                    self.mir.properties.push(PropertyRecord {
+                for binding in regex_parser_templates.get(&symbol).into_iter().flatten() {
+                    self.mir.regex_parsers.push(RegexParseBinding {
                         owner,
-                        property,
-                        concrete: !self.contains_parameter(property),
+                        decorator: binding.decorator,
+                        regex_expr: binding.regex_expr,
+                        concrete: true,
                         instance: Some(instance),
-                        ..record.clone()
                     });
                 }
                 for check in check_templates.get(&symbol).into_iter().flatten() {

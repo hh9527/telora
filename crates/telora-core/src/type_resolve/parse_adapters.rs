@@ -7,29 +7,26 @@ impl Solver<'_> {
         let Some(from_str) = self.builtin_symbol(27, "FromStr", BindingKind::Trait) else {
             return;
         };
-        let regex = self.provider_property(19, "parse_by");
         let mut targets = BTreeSet::new();
-        for (property, record) in self.mir.properties.iter().enumerate() {
-            if !record.concrete {
+        for (parser, binding) in self.mir.regex_parsers.iter().enumerate() {
+            if !binding.concrete {
                 continue;
             }
-            if Some(record.property) == regex {
-                let Some(layout) = self
-                    .mir
-                    .type_layouts
-                    .get(record.owner.index())
-                    .and_then(Option::as_ref)
-                else {
-                    continue;
-                };
-                targets.extend(
-                    layout
-                        .members
-                        .iter()
-                        .flatten()
-                        .map(|&target| (property, target)),
-                );
-            }
+            let Some(layout) = self
+                .mir
+                .type_layouts
+                .get(binding.owner.index())
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            targets.extend(
+                layout
+                    .members
+                    .iter()
+                    .flatten()
+                    .map(|&target| (parser, target)),
+            );
         }
         let mut canonical = self
             .mir
@@ -43,7 +40,7 @@ impl Solver<'_> {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        for (property, target) in targets {
+        for (parser, target) in targets {
             let raw = Self::canonical_type(
                 self.mir,
                 &mut canonical,
@@ -54,7 +51,7 @@ impl Solver<'_> {
                 Self::canonical_type(self.mir, &mut canonical, TypeConstructor::Meta, vec![raw]);
             let subject = self.known_slot(target);
             let bound = self.known_slot(bound);
-            let reference = self.mir.properties[property].providers[0];
+            let reference = self.mir.regex_parsers[parser].decorator;
             let requirement = self.mir.bound_requirements.len();
             self.mir.bound_requirements.push(BoundRequirement {
                 subject,
@@ -65,7 +62,7 @@ impl Solver<'_> {
             });
             self.mir.parse_adapters.push(ParseAdapter {
                 target,
-                property,
+                parser,
                 requirement,
             });
         }
@@ -94,7 +91,12 @@ impl Solver<'_> {
         })
     }
 
-    fn builtin_symbol(&self, module: u32, name: &str, kind: BindingKind) -> Option<SymbolId> {
+    pub(super) fn builtin_symbol(
+        &self,
+        module: u32,
+        name: &str,
+        kind: BindingKind,
+    ) -> Option<SymbolId> {
         self.mir
             .symbols
             .iter()
@@ -110,28 +112,5 @@ impl Solver<'_> {
                     }))
                 .then_some(SymbolId(index as u32))
             })
-    }
-
-    fn provider_property(&self, module: u32, name: &str) -> Option<TypeId> {
-        let symbol = self.mir.symbols.iter().find(|symbol| {
-            symbol.name == name
-                && symbol.module.is_some_and(|id| {
-                    self.mir.modules[id.index()]
-                        .native
-                        .as_ref()
-                        .is_some_and(|native| native.id == module)
-                })
-        })?;
-        let &node = symbol.declarations.first()?;
-        let TypeState::Known(mut ty) = self.mir.ty_slots[node.ty().index()] else {
-            return None;
-        };
-        loop {
-            let shape = &self.mir.types[ty.index()];
-            if shape.constructor != TypeConstructor::Function {
-                return Some(ty);
-            }
-            ty = *shape.arguments.last()?;
-        }
     }
 }

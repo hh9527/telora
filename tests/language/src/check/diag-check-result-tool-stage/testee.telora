@@ -1,6 +1,0 @@
-use self::provider::{ Count, stamp };
-
-@stamp(Count(0))
-type Item = struct {value: Int};
-
-pub use self::{Item};

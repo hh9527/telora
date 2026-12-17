@@ -1,21 +1,14 @@
 use std::test as test;
 use std::eq as eq;
-use std::type_property::{get_type_prop};
 use crate::test_support::{expect};
 
 type Item = struct {x: Int};
 type Swap(A, B) = struct {next: Swap(B, A)};
-@property(PropertyTarget::Type)
-type Prop(T) = struct {value: T};
-def mark: Fn(Type, Option(Prop(Int))) -> Prop(Int) = fn(owner, previous) { {value: 42} };
-@mark type Marked = struct(Int);
 trait Printable { print: Fn(Self) -> String };
 impl Printable for Int { print: fn(value) { "int" } };
 def bounded_identity: for(T: Printable) Fn(T) -> T = fn(value) { value };
-def property_identity: for(T: Property(Prop(Int))) Fn(T) -> T = fn(value) { value };
 def choose_left: for(A, B) Fn(A, B) -> A = fn(left, right) { left };
 def choose_int_global: for(B) Fn(Int, B) -> Int = choose_left@[Int, B];
-def choose_bounded: for(A: Printable, B: Property(Prop(Int))) Fn(A, B) -> A = fn(left, right) { left };
 def make_identity: for(T) Fn() -> Fn(T) -> T = fn() { fn(value) { value } };
 def phantom_identity: for(Tag) Fn(Int) -> Int = fn(value) { value };
 type Message(T) = enum {Data(T), Empty};
@@ -34,8 +27,7 @@ pub def phantom_specialization: test::Test = test::should_ok(fn() {
 });
 
 pub def bounded_function_value: test::Test = test::should_ok(fn() {
-    expect(eq::equal(bounded_identity@[Int], bounded_identity@[Int])
-        && eq::equal(property_identity@[Marked], property_identity@[Marked]))
+    expect(eq::equal(bounded_identity@[Int], bounded_identity@[Int]))
 });
 
 pub def partially_applied_function: test::Test = test::should_ok(fn() {
@@ -46,9 +38,7 @@ pub def partially_applied_function: test::Test = test::should_ok(fn() {
         && eq::equal(choose_int_global@[String], choose_left@[Int, String])
         && choose_int_global(42, "global") == 42
         && choose_int_global(43, True) == 43
-        && eq::equal(choose_left@[Int, String], choose_left@[Int, String])
-        && eq::equal(choose_bounded@[Int, Marked], choose_bounded@[Int, Marked])
-        && choose_bounded(42, Marked(1)) == 42)
+        && eq::equal(choose_left@[Int, String], choose_left@[Int, String]))
 });
 
 pub def returned_function: test::Test = test::should_ok(fn() {
@@ -77,13 +67,6 @@ pub def captured_generic_value: test::Test = test::should_ok(fn() {
     let inspect = fn() { eq::equal(identity@[Int], alias) };
     let use = fn() { identity(42) == 42 && alias(43) == 43 && identity("text") == "text" };
     expect(inspect() && use())
-});
-
-pub def generic_property_value: test::Test = test::should_ok(fn() {
-    expect(match get_type_prop(Marked.type, Prop(Int).type) {
-        Some(property) => property.value == 42,
-        None => False,
-    })
 });
 
 pub def struct_spread_context: test::Test = test::should_ok(fn() {

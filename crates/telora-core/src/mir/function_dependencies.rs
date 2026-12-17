@@ -13,7 +13,7 @@ pub enum FunctionDependencyFallback {
 pub enum FunctionBodyDependency {
     Function(FuncId),
     TopLevel(SymbolId),
-    Property(PropertyId),
+    RegexParser(usize),
     Conservative(FunctionDependencyFallback),
 }
 
@@ -121,8 +121,8 @@ impl FunctionBodyDependencyGraph {
                     FunctionBodyDependency::TopLevel(symbol) => {
                         let _ = writeln!(output, "  top-level {}", symbol.index());
                     }
-                    FunctionBodyDependency::Property(property) => {
-                        let _ = writeln!(output, "  property {}", property.index());
+                    FunctionBodyDependency::RegexParser(parser) => {
+                        let _ = writeln!(output, "  regex-parser {}", parser);
                     }
                     FunctionBodyDependency::Conservative(
                         FunctionDependencyFallback::Parameter { symbol, signature },
@@ -167,11 +167,11 @@ impl FunctionBodyDependencyGraph {
         root: FuncId,
     ) -> (
         Vec<SymbolId>,
-        Vec<PropertyId>,
+        Vec<usize>,
         Vec<FunctionDependencyFallback>,
     ) {
         let mut globals = BTreeSet::new();
-        let mut properties = BTreeSet::new();
+        let mut parsers = BTreeSet::new();
         let mut conservative = BTreeSet::new();
         for id in self.reachable_functions(root) {
             let Some(function) = self.function(id) else {
@@ -182,8 +182,8 @@ impl FunctionBodyDependencyGraph {
                     FunctionBodyDependency::TopLevel(symbol) => {
                         globals.insert(*symbol);
                     }
-                    FunctionBodyDependency::Property(property) => {
-                        properties.insert(*property);
+                    FunctionBodyDependency::RegexParser(parser) => {
+                        parsers.insert(*parser);
                     }
                     FunctionBodyDependency::Conservative(fallback) => {
                         conservative.insert(*fallback);
@@ -194,7 +194,7 @@ impl FunctionBodyDependencyGraph {
         }
         (
             globals.into_iter().collect(),
-            properties.into_iter().collect(),
+            parsers.into_iter().collect(),
             conservative.into_iter().collect(),
         )
     }
@@ -203,7 +203,7 @@ impl FunctionBodyDependencyGraph {
         mir: &Mir,
         closure: &ExecutionClosure,
         globals: &BTreeSet<SymbolId>,
-        properties: &[usize],
+        regex_parsers: &[usize],
     ) -> Self {
         let roots = closure
             .nodes()
@@ -220,7 +220,7 @@ impl FunctionBodyDependencyGraph {
             .enumerate()
             .map(|(index, node)| (node, FuncProtoId(index as u32)))
             .collect::<BTreeMap<_, _>>();
-        let admitted_properties = properties.iter().copied().collect::<BTreeSet<_>>();
+        let admitted_parsers = regex_parsers.iter().copied().collect::<BTreeSet<_>>();
         let mut requirement_evidence = BTreeMap::<HirId, Vec<usize>>::new();
         for requirement in &mir.bound_requirements {
             let Some(root) = requirement.evidence else {
@@ -271,9 +271,9 @@ impl FunctionBodyDependencyGraph {
                     );
                 }
                 dependencies.extend(
-                    evidence_properties(mir, &evidence, &admitted_properties)
+                    evidence_regex_parsers(mir, &evidence, &admitted_parsers)
                         .into_iter()
-                        .map(FunctionBodyDependency::Property),
+                        .map(FunctionBodyDependency::RegexParser),
                 );
                 if let Some(symbol) = resolved_symbol(mir, node) {
                     if globals.contains(&symbol) {
@@ -342,27 +342,37 @@ impl FunctionBodyDependencyGraph {
     }
 }
 
-fn evidence_properties(
+fn evidence_regex_parsers(
     mir: &Mir,
     roots: &[usize],
     admitted: &BTreeSet<usize>,
-) -> BTreeSet<PropertyId> {
+) -> BTreeSet<usize> {
     let mut pending = roots.to_vec();
     let mut seen = BTreeSet::new();
-    let mut properties = BTreeSet::new();
+    let mut parsers = BTreeSet::new();
     while let Some(index) = pending.pop() {
         if !seen.insert(index) {
             continue;
         }
         let evidence = &mir.evidence[index];
         pending.extend(evidence.dependencies.iter().copied());
-        if let BoundState::Property(index) | BoundState::OptionalProperty(index) = evidence.state
-            && admitted.contains(&index)
-        {
-            properties.insert(PropertyId(index as u32));
+        let is_regex_bridge = evidence.implementation.is_some_and(|symbol| {
+            mir.symbols[symbol.index()].module.is_some_and(|module| {
+                mir.modules[module.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| native.id == 19)
+            })
+        });
+        if is_regex_bridge {
+            for (parser_index, binding) in mir.regex_parsers.iter().enumerate() {
+                if admitted.contains(&parser_index) && binding.owner == evidence.subject {
+                    parsers.insert(parser_index);
+                }
+            }
         }
     }
-    properties
+    parsers
 }
 
 #[derive(Clone, Debug)]

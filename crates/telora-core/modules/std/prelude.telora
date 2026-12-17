@@ -6,7 +6,6 @@ native type Float @5;
 native type String @6;
 native type Bytes @7;
 native type Bool @8;
-native type PropertyTarget @9;
 native type Array @10;
 native type Map @11;
 type Dict(V) = Map(String, V);
@@ -17,18 +16,11 @@ native type Func @15;
 native type Option @16;
 native type Result @17;
 native type FoldControl @18;
-native type Property @19;
-
-native property: Fn(PropertyTarget) -> Fn(Type, Option(PropertyAttr)) -> PropertyAttr;
 
 pub use self::{ Type, Never, Unit, Int, Float, String, Bytes, Bool,
-    PropertyTarget, Array, Map, Dict, TypeOf, Unchecked, Tuple, Func,
-    Option, Result, FoldControl, Property, property };
+    Array, Map, Dict, TypeOf, Unchecked, Tuple, Func,
+    Option, Result, FoldControl };
 
-@property(PropertyTarget::Type)
-type PropertyAttr = struct { bits: Int };
-
-pub use self::{ PropertyAttr };
 pub use Bool::{True, False};
 pub use Option::{Some, None};
 pub use Result::{Ok, Err};

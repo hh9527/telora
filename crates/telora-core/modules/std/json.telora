@@ -1,6 +1,6 @@
 use std::value::{ Value };
 use std::codec as codec;
-use std::codec::{ BlameError, RenameCase, CodecProp };
+use std::codec::{ BlameError, RenameCase };
 use std::_codec::{rename_all, untagged};
 
 native parse_raw: Fn(TypeOf(Value), String) -> Result(Value, BlameError);
@@ -22,7 +22,6 @@ pub use self::{
     stringify,
     stringify_pretty,
     RenameCase,
-    CodecProp,
     rename_all,
     untagged,
 };

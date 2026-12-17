@@ -1,7 +1,0 @@
-type Prop = struct {};
-def deco: Fn(Type, Option(Prop)) -> Prop = fn(target, previous) {
-    let value: Prop = {};
-    value
-};
-@deco type Target = struct {};
-pub use self::{Prop, Target};

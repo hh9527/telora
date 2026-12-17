@@ -2,14 +2,8 @@ use std::codec as codec;
 use std::json as json;
 use std::value::{ Value };
 use std::_rt as rt;
-@property(PropertyTarget::Type)
-type Unrelated = struct { rename_all: Bool, untagged: Int };
-def unrelated: Fn(Type, Option(Unrelated)) -> Unrelated = fn(owner, previous) {
-    {rename_all: True, untagged: 1}
-};
 @json::rename_all(json::RenameCase::CamelCase)
 type Collision = struct { a_b: Int, aB: Int };
-@unrelated
 type Plain = struct { a_b: Int, aB: Int };
 pub def answer: Fn() -> (rt::Diagnostic, Value) = fn() {
     let bad: Collision = {a_b: 1, aB: 2};

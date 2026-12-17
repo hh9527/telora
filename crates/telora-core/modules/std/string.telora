@@ -12,22 +12,11 @@ native ensure_trailing_newline: Fn(String) -> String;
 native trim_margin: Fn(String, String) -> String;
 use std::_parse::{ FromStr, ParseError };
 
-@property(PropertyTarget::Type)
-type DecodeByParse = struct {};
-
-@property(PropertyTarget::Type)
-type EncodeByDisplay = struct {};
+def decode_by_parse: Unit = ();
+def encode_by_display: Unit = ();
 
 def parse: for(A: FromStr) Fn(String) -> Result(A, ParseError) = fn(input) {
     FromStr::from_str(input)
 };
-def decode_by_parse: Fn(Type, Option(DecodeByParse)) -> DecodeByParse = fn(target, previous) {
-    let property: DecodeByParse = {};
-    property
-};
-def encode_by_display: Fn(Type, Option(EncodeByDisplay)) -> EncodeByDisplay = fn(target, previous) {
-    let property: EncodeByDisplay = {};
-    property
-};
 
-pub use self::{ length, join, join_lines, split, lines, starts_with, ends_with, contains, replace, indent, ensure_trailing_newline, trim_margin, parse, FromStr, ParseError, DecodeByParse, EncodeByDisplay, decode_by_parse, encode_by_display };
+pub use self::{ length, join, join_lines, split, lines, starts_with, ends_with, contains, replace, indent, ensure_trailing_newline, trim_margin, parse, FromStr, ParseError, decode_by_parse, encode_by_display };

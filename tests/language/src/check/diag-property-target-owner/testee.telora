@@ -1,4 +1,0 @@
-type Fake = enum { Type, StructType, EnumType, Member, Field, Variant };
-@property(Fake::Type)
-type Mark = struct { value: Int };
-pub use self::{ Mark };

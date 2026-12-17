@@ -123,19 +123,6 @@ impl Solver<'_> {
                     Some(MemberSelection::Boolean(name == "True"));
                 None
             }
-            TypeConstructor::PropertyTarget if metadata => {
-                let Some(index) = crate::type_image::PROPERTY_TARGET_VARIANTS
-                    .iter()
-                    .position(|member| *member == name)
-                else {
-                    self.bad_member(node, receiver, &name);
-                    return None;
-                };
-                self.mir.member_selections[node.index()] = Some(MemberSelection::EnumVariant {
-                    index: index as u32,
-                });
-                None
-            }
             TypeConstructor::Option if metadata => match name.as_str() {
                 "Some" => {
                     self.mir.member_selections[node.index()] =

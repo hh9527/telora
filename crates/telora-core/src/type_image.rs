@@ -6,17 +6,6 @@ use crate::{
     source::Diagnostic,
 };
 
-/// Native algebraic families have a fixed representation, independent of their
-/// type parameters. The type pass has already selected the variant index.
-pub(crate) const PROPERTY_TARGET_VARIANTS: [&str; 6] = [
-    "EnumType",
-    "Field",
-    "Member",
-    "StructType",
-    "Type",
-    "Variant",
-];
-
 pub(crate) fn builtin_variant(
     constructor: &crate::mir::TypeConstructor,
     index: u32,
@@ -29,7 +18,6 @@ pub(crate) fn builtin_variant(
         (T::Result, 1) => ("Ok", true),
         (T::FoldControl, 0) => ("Break", true),
         (T::FoldControl, 1) => ("Continue", true),
-        (T::PropertyTarget, index) => (*PROPERTY_TARGET_VARIANTS.get(index as usize)?, false),
         _ => return None,
     })
 }

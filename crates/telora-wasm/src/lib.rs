@@ -72,7 +72,6 @@ mod path_ops;
 mod patterns;
 pub mod pinned;
 mod plan;
-mod properties;
 mod quote;
 mod records;
 mod regex_ops;

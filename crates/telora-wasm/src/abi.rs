@@ -60,7 +60,6 @@ pub const ERROR_DIVISION: u32 = 2;
 pub const ERROR_CYCLE: u32 = 3;
 pub const ERROR_INDEX: u32 = 4;
 pub const ERROR_KEY: u32 = 5;
-pub const ERROR_PROPERTY: u32 = 6;
 pub const ERROR_MATCH: u32 = 7;
 pub const ERROR_DATA: u32 = 8;
 pub const ERROR_USER: u32 = 9;

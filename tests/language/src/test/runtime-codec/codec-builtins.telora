@@ -12,8 +12,6 @@ pub def inspect: Fn() -> Array(Bool) = fn() {
      codec::decode@[(Result(Int, String))](codec::encode(failure)) == Ok(failure),
      codec::decode@[(FoldControl(Int, String))](codec::encode(continued)) == Ok(continued),
      codec::decode@[(FoldControl(Int, String))](codec::encode(completed)) == Ok(completed),
-     codec::encode(PropertyTarget::Type) == Value::String("Type"),
-     codec::decode@[PropertyTarget](Value::String("Type")) == Ok(PropertyTarget::Type),
      codec::decode@[(Array(Result(Int, String)))](Value::Array([Value::Object({Ok: Value::Int(42)})])) == Ok([success])]
 };
 pub def answer: Value = Value::Array(array::map(inspect(), fn(value) {if value {Value::True} else {Value::False}}));

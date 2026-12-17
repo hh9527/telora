@@ -14,7 +14,7 @@ impl Solver<'_> {
         symbol
     }
 
-    fn resolve_bound_symbol(&self, node: HirId) -> Option<SymbolId> {
+    pub(super) fn resolve_bound_symbol(&self, node: HirId) -> Option<SymbolId> {
         let slot = self.mir.hir.get(node.index())?.resolution?;
         match self.mir.resolve_slots.get(slot.index())? {
             ResolveState::Bound(symbol) => Some(self.canonical_symbol(*symbol)),
@@ -34,7 +34,7 @@ impl Solver<'_> {
             })
     }
 
-    fn mark_subtree_administrative(&mut self, root: HirId) {
+    pub(super) fn mark_subtree_administrative(&mut self, root: HirId) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if self.administrative[node.index()] {

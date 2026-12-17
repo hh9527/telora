@@ -753,11 +753,6 @@ fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
         @check(fn(value) { if value > minimum { Ok(()) } else { Err(blame!("positive required", value)) } })
         type Id = struct(Int);
         def offsets: Array(Int) = [10, 20];
-        use std::type_property as props;
-        @property(PropertyTarget.Type) type Mark = struct { value: Int };
-        def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { {value: 0} };
-        @mark type Tagged = struct {};
-        type Untagged = struct {};
         def even: Fn(Int) -> Bool = fn(n) { if n == 0 { True } else { odd(n - 1) } };
         def odd: Fn(Int) -> Bool = fn(n) { if n == 0 { False } else { even(n - 1) } };
         type Model = struct { kind: Type, offset: Int, choices: Array(Fn(Int) -> Bool) };
@@ -765,9 +760,8 @@ fn specialized_snapshot_preserves_type_identity_and_runtime_checks() {
             init: fn(ctx) { {kind: Id.type, offset: offsets[1], choices: [even, odd]}.ty!(Self) },
             transform: fn(self, input) {
                 match codec::decode@[Id](input) {
-                    Ok(id) => if self.kind == Id.type && self.choices[0](4) && self.choices[1](3)
-                        && props::optional@[Mark, Untagged]() == None {
-                        Value::Int(id.0 + self.offset + props::required@[Mark, Tagged]().value)
+                    Ok(id) => if self.kind == Id.type && self.choices[0](4) && self.choices[1](3) {
+                        Value::Int(id.0 + self.offset)
                     } else { fail!("type identity or captured behavior changed") },
                     Err(_) => Value::False,
                 }
@@ -893,9 +887,9 @@ fn snapshot_specialization_preserves_conservative_provider_failures() {
     let cwd = service_fixture();
     let mut source = fs::read_to_string(cwd.join("src/main.telora")).unwrap();
     source.push_str(r#"
-        @property(PropertyTarget.Type) type Mark = struct { value: Int };
-        def mark: Fn(Type, Option(Mark)) -> Mark = fn(owner, previous) { fail!("provider must run in A") };
-        @mark type Unused = struct {};
+        use std::regex as regex;
+        @regex::parse_by(regex::compile(fail!("provider must run in A")))
+        type Unused = struct {};
     "#);
     fs::write(cwd.join("src/main.telora"), source).unwrap();
     for mode in ["--snapshot", "--snapshot=full"] {

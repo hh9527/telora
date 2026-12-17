@@ -16,7 +16,7 @@ pub(crate) struct Key {
 pub(crate) enum Special {
     Normal,
     Configured,
-    Property(usize),
+    RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
     Json(TypeId),
@@ -71,7 +71,7 @@ impl Key {
             | Special::Encode(_, target)
             | Special::Decode(_, target)
             | Special::DecodeVariant(_, target, _) => target,
-            Special::Property(index) => mir.properties[index].property,
+            Special::RegexParser(index) => self.ty(mir, mir.regex_parsers[index].regex_expr)?,
             Special::Normal | Special::Configured if self.callable => {
                 let signature = self.ty(mir, self.node)?;
                 *mir.types[signature.index()]
@@ -107,7 +107,7 @@ pub(crate) struct Plan {
     pub local_instances: BTreeSet<GenericInstanceId>,
     pub layouts: Vec<telora_core::candidate_layout::Entry>,
     pub root: Key,
-    pub properties: BTreeMap<usize, Key>,
+    pub regex_parsers: BTreeMap<usize, Key>,
     pub checks: BTreeMap<usize, Key>,
     pub comparisons: BTreeMap<TypeId, Key>,
     pub parsers: BTreeMap<TypeId, Key>,
@@ -115,7 +115,6 @@ pub(crate) struct Plan {
     pub display_evidence: BTreeMap<TypeId, usize>,
     pub parse_codecs: BTreeSet<TypeId>,
     pub display_codecs: BTreeSet<TypeId>,
-    pub codec_property_type: Option<TypeId>,
     pub origins: crate::value_origins::OriginConstants,
     pub native_signatures: BTreeSet<TypeId>,
     /// Transitive demand roots indexed by generated function-table ordinal.
@@ -148,7 +147,7 @@ impl Plan {
             local_instances: BTreeSet::new(),
             layouts,
             root,
-            properties: BTreeMap::new(),
+            regex_parsers: BTreeMap::new(),
             checks: BTreeMap::new(),
             comparisons: BTreeMap::new(),
             parsers: BTreeMap::new(),
@@ -156,7 +155,6 @@ impl Plan {
             display_evidence: BTreeMap::new(),
             parse_codecs: BTreeSet::new(),
             display_codecs: BTreeSet::new(),
-            codec_property_type: None,
             origins: Default::default(),
             native_signatures: BTreeSet::new(),
             function_demand_roots: vec![],
@@ -250,7 +248,7 @@ impl Plan {
                 );
                 if matches!(
                     crate::natives::identity(mir, root.node),
-                    Some((18, "property") | (17, "stringify_pretty") | (19, "parse_by"))
+                    Some((17, "stringify_pretty"))
                 ) {
                     plan.functions.insert(
                         Key {
@@ -262,19 +260,15 @@ impl Plan {
                 }
             }
         }
-        for &index in executable.properties() {
-            let property = &mir.properties[index];
-            let node = *property
-                .providers
-                .first()
-                .ok_or("Wasm: property has no provider")?;
+        for &index in executable.regex_parsers() {
+            let parser = &mir.regex_parsers[index];
             let key = Key {
-                node,
-                instance: property.instance,
+                node: parser.regex_expr,
+                instance: parser.instance,
                 callable: false,
-                special: Special::Property(index),
+                special: Special::RegexParser(index),
             };
-            plan.properties.insert(index, key);
+            plan.regex_parsers.insert(index, key);
             plan.functions.insert(key, 0);
             plan.demands.insert(key, 0);
         }
@@ -506,12 +500,12 @@ impl Plan {
                             ));
                         }
                     }
-                    FunctionBodyDependency::Property(property) => {
-                        if !self.properties.contains_key(&property.index()) {
+                    FunctionBodyDependency::RegexParser(parser) => {
+                        if !self.regex_parsers.contains_key(parser) {
                             return Err(format!(
-                                "Wasm: sealed function {} depends on unplanned property {}",
+                                "Wasm: sealed function {} depends on unplanned regex parser {}",
                                 function.id.index(),
-                                property.index()
+                                parser
                             ));
                         }
                     }
@@ -552,7 +546,7 @@ impl Plan {
                 .checked_sub(crate::abi::FIRST_FUNCTION)
                 .ok_or("Wasm: invalid generated function index")?
                 as usize;
-            let (globals, properties, _) = graph.reachable_state(function.id);
+            let (globals, parsers, _) = graph.reachable_state(function.id);
             let mut roots = BTreeSet::new();
             for symbol in globals {
                 if let Some(&key) = self.globals.get(&symbol)
@@ -561,8 +555,8 @@ impl Plan {
                     roots.insert(index);
                 }
             }
-            for property in properties {
-                if let Some(&key) = self.properties.get(&property.index())
+            for parser in parsers {
+                if let Some(&key) = self.regex_parsers.get(&parser)
                     && let Some(index) = demand_index(key)?
                 {
                     roots.insert(index);

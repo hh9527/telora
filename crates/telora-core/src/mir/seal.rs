@@ -65,7 +65,7 @@ impl Mir {
 
     fn valid_parse_adapters(&self) -> bool {
         self.parse_adapters.iter().all(|adapter| {
-            let Some(property) = self.properties.get(adapter.property) else {
+            let Some(parser) = self.regex_parsers.get(adapter.parser) else {
                 return false;
             };
             let Some(requirement) = self.bound_requirements.get(adapter.requirement) else {
@@ -77,7 +77,7 @@ impl Mir {
             ) else {
                 return false;
             };
-            if !property.concrete
+            if !parser.concrete
                 || *subject != adapter.target
                 || adapter.target.index() >= self.types.len()
                 || !requirement.state.is_proven()
@@ -334,18 +334,26 @@ impl Mir {
         expected == recorded
     }
 
-    fn valid_properties(&self) -> bool {
-        let mut keys = std::collections::BTreeSet::new();
+    fn valid_decorators_and_regex_parsers(&self) -> bool {
+        let mut owners = std::collections::BTreeSet::new();
         let mut recorded = vec![false; self.hir.len()];
-        for record in &self.properties {
-            if record.owner.index() >= self.types.len()
-                || record.property.index() >= self.types.len()
-                || record.providers.is_empty()
-                || !keys.insert((record.owner, record.site, record.property))
+        for binding in &self.regex_parsers {
+            if binding.owner.index() >= self.types.len()
+                || !owners.insert(binding.owner)
             {
                 return false;
             }
-            let mut pending = vec![record.owner, record.property];
+            let Some(node) = self.hir.get(binding.decorator.index()) else {
+                return false;
+            };
+            if !matches!(node.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            if self.hir.get(binding.regex_expr.index()).is_none() {
+                return false;
+            }
+            recorded[binding.decorator.index()] = true;
+            let mut pending = vec![binding.owner];
             let mut seen = std::collections::BTreeSet::new();
             let mut concrete = true;
             while let Some(ty) = pending.pop() {
@@ -358,10 +366,10 @@ impl Mir {
                 concrete &= !matches!(ty.constructor, TypeConstructor::Parameter(_));
                 pending.extend(ty.arguments.iter().copied());
             }
-            if concrete != record.concrete {
+            if concrete != binding.concrete {
                 return false;
             }
-            let instance = if let Some(id) = record.instance {
+            if let Some(id) = binding.instance {
                 let Some(instance) = self.generic_instances.get(id.index()) else {
                     return false;
                 };
@@ -370,48 +378,21 @@ impl Mir {
                 };
                 if !instance.concrete
                     || signature.constructor != TypeConstructor::Meta
-                    || signature.arguments != [record.owner]
+                    || signature.arguments != [binding.owner]
                 {
                     return false;
                 }
-                Some(instance)
-            } else {
-                None
-            };
-            if record.providers.iter().any(|provider| {
-                let Some(node) = self.hir.get(provider.index()) else {
-                    return true;
-                };
-                if !matches!(node.kind, HirKind::Decorator { .. }) {
-                    return true;
-                }
-                recorded[provider.index()] = true;
-                let ty = if let Some(instance) = instance {
-                    instance.ty(*provider)
-                } else {
-                    match self.ty_slots.get(provider.index()) {
-                        Some(TypeState::Known(ty)) => Some(*ty),
-                        _ => None,
-                    }
-                };
-                ty != Some(record.property)
-            }) {
-                return false;
             }
-            if let PropertySite::Field(index) | PropertySite::Variant(index) = record.site {
-                let Some(layout) = self
-                    .type_layouts
-                    .get(record.owner.index())
-                    .and_then(Option::as_ref)
-                else {
+        }
+        for attrs in self.codec_attrs.values() {
+            for &node in &attrs.marker_nodes {
+                let Some(hir) = self.hir.get(node.index()) else {
                     return false;
                 };
-                if index as usize >= layout.members.len()
-                    || matches!(record.site, PropertySite::Field(_))
-                        && layout.members[index as usize].is_none()
-                {
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
                     return false;
                 }
+                recorded[node.index()] = true;
             }
         }
         for spec in &self.auto_impl_traits {
@@ -456,9 +437,9 @@ impl Mir {
             return false;
         }
         for template in self
-            .properties
+            .regex_parsers
             .iter()
-            .filter(|record| !record.concrete && record.instance.is_none())
+            .filter(|binding| !binding.concrete && binding.instance.is_none())
         {
             let TypeConstructor::Nominal(symbol) = self.types[template.owner.index()].constructor
             else {
@@ -474,12 +455,10 @@ impl Mir {
                 {
                     return false;
                 }
-                if !self.properties.iter().any(|record| {
-                    record.concrete
-                        && record.owner == signature.arguments[0]
-                        && record.site == template.site
-                        && record.providers == template.providers
-                        && instance.ty(template.providers[0]) == Some(record.property)
+                if !self.regex_parsers.iter().any(|binding| {
+                    binding.concrete
+                        && binding.owner == signature.arguments[0]
+                        && binding.decorator == template.decorator
                 }) {
                     return false;
                 }
@@ -595,10 +574,9 @@ impl Mir {
                 })
             || !self.valid_type_schemes()
             || !self.valid_generic_references()
-            || !self.valid_properties()
+            || !self.valid_decorators_and_regex_parsers()
             || !self.valid_parse_adapters()
             || !self.valid_check_coverage()
-            || !self.valid_property_admissions()
             || self.hir.iter().enumerate().any(|(node, _)| {
                 matches!(self.ty_slots.get(node), Some(TypeState::Known(ty))
                 if self.value_shape_error(HirId(node as u32), *ty, &construction_inputs).is_some())

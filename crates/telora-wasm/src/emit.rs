@@ -1109,7 +1109,7 @@ fn compile_mode(
             I::I32Store(memory(0, 2)),
         ]);
         let value = match key.special {
-            Special::Property(index) => emit.property_chain(index)?,
+            Special::RegexParser(index) => emit.regex_parser_init(index)?,
             _ => emit.expression(key.node)?,
         };
         emit.emit(I::LocalGet(value));

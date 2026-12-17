@@ -48,7 +48,7 @@ impl<'a> FunctionNames<'a> {
             Special::Normal if key.callable => "call".to_owned(),
             Special::Normal => "demand".to_owned(),
             Special::Configured => "configured".to_owned(),
-            Special::Property(id) => format!("property[{id}]"),
+            Special::RegexParser(id) => format!("regex_parser[{id}]"),
             Special::Equal(ty) => format!("equal[{}#{}]", query.type_name(ty), ty.index()),
             Special::Parse(ty) => format!("parse[{}#{}]", query.type_name(ty), ty.index()),
             Special::Json(ty) => format!("json[{}#{}]", query.type_name(ty), ty.index()),

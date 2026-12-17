@@ -26,7 +26,7 @@ pub struct SealedExecutable<'a> {
     root: HirId,
     globals: Vec<SymbolId>,
     instances: BTreeSet<GenericInstanceId>,
-    properties: Vec<usize>,
+    regex_parsers: Vec<usize>,
     checks: Vec<usize>,
     auto_impls: Vec<AutoImplId>,
     closure: ExecutionClosure,
@@ -46,8 +46,8 @@ impl<'a> SealedExecutable<'a> {
     pub fn instances(&self) -> &BTreeSet<GenericInstanceId> {
         &self.instances
     }
-    pub fn properties(&self) -> &[usize] {
-        &self.properties
+    pub fn regex_parsers(&self) -> &[usize] {
+        &self.regex_parsers
     }
     pub fn checks(&self) -> &[usize] {
         &self.checks
@@ -107,22 +107,20 @@ impl<'a> SealedMir<'a> {
             node,
             instance: None,
         }];
-        // Metadata initialization retains the session-wide semantics. Only
-        // ordinary value exports are pruned by the selected entry at present.
-        let properties: Vec<usize> = mir
-            .properties
+        let regex_parsers: Vec<usize> = mir
+            .regex_parsers
             .iter()
             .enumerate()
-            .filter(|(_, property)| property.concrete)
-            .map(|(index, property)| {
-                roots.extend(property.providers.iter().map(|&node| ExecutionRoot {
-                    node,
-                    instance: property.instance,
-                }));
+            .filter(|(_, parser)| parser.concrete)
+            .map(|(index, parser)| {
+                roots.push(ExecutionRoot {
+                    node: parser.regex_expr,
+                    instance: parser.instance,
+                });
                 index
             })
             .collect();
-        parse_adapter_roots(mir, &properties, &mut roots);
+        parse_adapter_roots(mir, &regex_parsers, &mut roots);
         let checks = mir
             .construction_checks
             .iter()
@@ -136,7 +134,40 @@ impl<'a> SealedMir<'a> {
                 index
             })
             .collect();
-        self.publish_execution(node, roots, properties, checks)
+        self.publish_execution(node, roots, regex_parsers, checks)
+    }
+
+    pub fn has_module_roots(&self, modules: &[ModuleId]) -> bool {
+        let mir = self.mir();
+        let modules = modules.iter().copied().collect::<BTreeSet<_>>();
+        for (index, symbol) in mir.symbols.iter().enumerate() {
+            if matches!(
+                symbol.kind,
+                SymbolKind::Declaration(
+                    BindingKind::Let | BindingKind::Def | BindingKind::Decl | BindingKind::Native
+                )
+            ) && !symbol
+                .declarations
+                .iter()
+                .any(|node| mir.value_materializations[node.index()].is_some())
+                && symbol.module.is_some_and(|module| {
+                    modules.contains(&module)
+                        && symbol.scope.is_some()
+                        && symbol.scope == mir.module_scopes[module.index()]
+                })
+                && (mir.symbol_generics[index].is_empty()
+                    || mir
+                        .generic_instances()
+                        .any(|(_, instance)| instance.concrete && instance.symbol == SymbolId(index as u32)))
+            {
+                return true;
+            }
+        }
+        mir.regex_parsers.iter().any(|parser| {
+            parser.concrete && modules.contains(&mir.hir[parser.decorator.index()].module)
+        }) || mir.construction_checks.iter().any(|check| {
+            check.concrete && modules.contains(&mir.hir[check.checker.index()].module)
+        })
     }
 
     /// Module checking initializes every concrete declaration in its module set.
@@ -180,13 +211,6 @@ impl<'a> SealedMir<'a> {
                 );
             }
         }
-        let Some(node) = roots.first().map(|root| root.node) else {
-            return Err(vec![Diagnostic {
-                severity: crate::source::Severity::Error,
-                message: "module execution plan has no concrete root".into(),
-                locs: vec![],
-            }]);
-        };
         for (id, instance) in mir.generic_instances() {
             if instance.concrete && globals.contains(&instance.symbol) {
                 roots.extend(
@@ -200,26 +224,22 @@ impl<'a> SealedMir<'a> {
                 );
             }
         }
-        let properties: Vec<usize> = mir
-            .properties
+        let regex_parsers: Vec<usize> = mir
+            .regex_parsers
             .iter()
             .enumerate()
-            .filter(|(_, property)| {
-                property.concrete
-                    && property
-                        .providers
-                        .iter()
-                        .any(|node| modules.contains(&mir.hir[node.index()].module))
+            .filter(|(_, parser)| {
+                parser.concrete && modules.contains(&mir.hir[parser.decorator.index()].module)
             })
-            .map(|(index, property)| {
-                roots.extend(property.providers.iter().map(|&node| ExecutionRoot {
-                    node,
-                    instance: property.instance,
-                }));
+            .map(|(index, parser)| {
+                roots.push(ExecutionRoot {
+                    node: parser.regex_expr,
+                    instance: parser.instance,
+                });
                 index
             })
             .collect();
-        parse_adapter_roots(mir, &properties, &mut roots);
+        parse_adapter_roots(mir, &regex_parsers, &mut roots);
         let checks = mir
             .construction_checks
             .iter()
@@ -235,7 +255,14 @@ impl<'a> SealedMir<'a> {
                 index
             })
             .collect();
-        self.publish_execution(node, roots, properties, checks)
+        let Some(node) = roots.first().map(|root| root.node) else {
+            return Err(vec![Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: "module execution plan has no concrete root".into(),
+                locs: vec![],
+            }]);
+        };
+        self.publish_execution(node, roots, regex_parsers, checks)
     }
 
     /// Collect all AutoImpls reachable from `modules` plus any declared on non-std
@@ -245,8 +272,11 @@ impl<'a> SealedMir<'a> {
         modules: &[ModuleId],
     ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
         let mir = self.mir();
-        let exe = self.seal_modules(modules)?;
-        let mut ids = exe.auto_impls().to_vec();
+        let mut ids = if self.has_module_roots(modules) {
+            self.seal_modules(modules)?.auto_impls().to_vec()
+        } else {
+            Vec::new()
+        };
         let mut seen: BTreeSet<AutoImplId> = ids.iter().copied().collect();
         let module_set: BTreeSet<ModuleId> = modules.iter().copied().collect();
         for (idx, record) in mir.auto_impls.iter().enumerate() {
@@ -267,7 +297,7 @@ impl<'a> SealedMir<'a> {
         self,
         node: HirId,
         roots: Vec<ExecutionRoot>,
-        properties: Vec<usize>,
+        regex_parsers: Vec<usize>,
         checks: Vec<usize>,
     ) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
         let mir = self.mir();
@@ -357,13 +387,13 @@ impl<'a> SealedMir<'a> {
         }
         let auto_impls = collect_reachable_auto_impls(mir, &closure, &instances);
         let function_dependencies =
-            FunctionBodyDependencyGraph::build(mir, &closure, &globals, &properties);
+            FunctionBodyDependencyGraph::build(mir, &closure, &globals, &regex_parsers);
         Ok(SealedExecutable {
             sealed: self,
             root: node,
             globals: globals.into_iter().collect(),
             instances,
-            properties,
+            regex_parsers,
             checks,
             auto_impls,
             closure,
@@ -426,12 +456,12 @@ fn collect_reachable_auto_impls(
     auto_impls.into_iter().collect()
 }
 
-fn parse_adapter_roots(mir: &Mir, properties: &[usize], roots: &mut Vec<ExecutionRoot>) {
-    let properties = properties.iter().copied().collect::<BTreeSet<_>>();
+fn parse_adapter_roots(mir: &Mir, regex_parsers: &[usize], roots: &mut Vec<ExecutionRoot>) {
+    let regex_parsers = regex_parsers.iter().copied().collect::<BTreeSet<_>>();
     let mut pending = mir
         .parse_adapters
         .iter()
-        .filter(|adapter| properties.contains(&adapter.property))
+        .filter(|adapter| regex_parsers.contains(&adapter.parser))
         .filter_map(|adapter| mir.bound_requirements[adapter.requirement].evidence)
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();

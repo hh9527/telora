@@ -1,3 +1,0 @@
-@property(PropertyTarget::Type)
-type Prop = Int;
-pub use self::{Prop};
