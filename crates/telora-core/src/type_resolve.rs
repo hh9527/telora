@@ -29,6 +29,7 @@ mod properties;
 mod quote;
 mod record_operations;
 mod sequence_spreads;
+mod staged_fn;
 #[cfg(test)]
 mod tests;
 mod type_facets;
@@ -198,6 +199,8 @@ struct Solver<'a> {
     auto_impl_attr_params: Vec<Vec<TypeSlotId>>,
     type_fn_evaluator: Option<&'a mut dyn crate::mir::TypeFnEvaluator>,
     type_fn_memo: std::collections::BTreeMap<String, crate::mir::MetaTypeData>,
+    staged_fn_memo: std::collections::BTreeMap<String, crate::mir::MetaStagedCallOutput>,
+    pending_staged_calls: Vec<staged_fn::PendingStagedCall>,
     computed_record_slots: Vec<TypeSlotId>,
     type_fn_decorators: Vec<bool>,
     quote_splice_nodes: Vec<HirId>,
@@ -262,6 +265,7 @@ pub fn resolve_with_hooks<'a>(
     solver.prepare_definitions();
     solver.prepare_type_uses();
     solver.prepare_type_fns();
+    solver.prepare_staged_fns();
     solver.prepare_generalization();
     for index in 0..solver.mir.symbols.len() {
         let slot = solver.mir.symbol_types[index];
@@ -338,10 +342,12 @@ pub fn resolve_with_hooks<'a>(
         }
     }
     solver.finish_unreduced_type_fns();
+    solver.finish_unreduced_staged_fns();
     solver.validate_field_projections();
     solver.resolve_constructor_patterns();
     solver.diagnose_pending_constraints();
     solver.finalize();
+    solver.finalize_staged_calls();
     solver.populate_computed_record_types();
     solver.finalize_quotes();
     if !solver.check_type_expansion(None) {
@@ -462,6 +468,8 @@ impl Solver<'_> {
             auto_impl_attr_params: vec![],
             type_fn_evaluator: None,
             type_fn_memo: std::collections::BTreeMap::new(),
+            staged_fn_memo: std::collections::BTreeMap::new(),
+            pending_staged_calls: vec![],
             computed_record_slots: vec![],
             type_fn_decorators: vec![false; mir.hir.len()],
             quote_splice_nodes: vec![],
@@ -936,7 +944,7 @@ impl Solver<'_> {
                         if *kind == BindingKind::Type {
                             // A type declaration names its initializer's identity;
                             // it is not a value conversion waiting in the Fit queue.
-                            if !self.is_staged_type_fn_rhs(value) {
+                            if !self.is_staged_type_fn_rhs(value) && !self.is_staged_fn_rhs(value) {
                                 self.same(node, value.ty());
                             }
                         } else {

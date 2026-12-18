@@ -1,12 +1,15 @@
 use crate::auto_impl::runner::{
     CompiledPlugin, PluginResolver, compile_stage0_plugin, plugin_engine, sha256_hex,
 };
-use crate::GcSession;
-use serde::Deserialize;
+use crate::{GcCompiled, GcSession};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use telora_core::mir::{MetaTypeData, MetaTypeDiagnostic, TypeFnEvalRequest, TypeFnEvaluator};
+use telora_core::mir::{
+    MetaStagedCallOutput, MetaTypeData, MetaTypeDiagnostic, StagedFnEvalRequest, TypeFnEvalRequest,
+    TypeFnEvaluator,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TypeFnStats {
@@ -21,10 +24,17 @@ enum PluginTypeFnResult {
     Err(MetaTypeDiagnostic),
 }
 
+#[derive(Debug, Deserialize)]
+enum PluginStagedFnResult {
+    Ok(MetaStagedCallOutput),
+    Err(MetaTypeDiagnostic),
+}
+
 pub struct WasmGcTypeFnEvaluator<'a> {
     resolver: &'a PluginResolver<'a>,
     plugins: BTreeMap<(String, String), CompiledPlugin>,
     outputs: BTreeMap<String, MetaTypeData>,
+    staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
     disk_dir: Option<PathBuf>,
     tmp_seq: usize,
     pub stats: TypeFnStats,
@@ -36,6 +46,7 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
             resolver,
             plugins: BTreeMap::new(),
             outputs: BTreeMap::new(),
+            staged_outputs: BTreeMap::new(),
             disk_dir: None,
             tmp_seq: 0,
             stats: TypeFnStats::default(),
@@ -69,14 +80,14 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
         Ok(compiled)
     }
 
-    fn read_disk_cache(&self, key: &str) -> Option<MetaTypeData> {
+    fn read_disk_cache_json<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let dir = self.disk_dir.as_ref()?;
         let path = dir.join(format!("{key}.json"));
         let bytes = fs::read(path).ok()?;
-        serde_json::from_slice::<MetaTypeData>(&bytes).ok()
+        serde_json::from_slice::<T>(&bytes).ok()
     }
 
-    fn write_disk_cache(&mut self, key: &str, value: &MetaTypeData) {
+    fn write_disk_cache_json<T: Serialize>(&mut self, key: &str, value: &T) {
         let Some(dir) = self.disk_dir.as_ref() else {
             return;
         };
@@ -92,6 +103,44 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(tmp, final_path);
         }
+    }
+
+    fn invoke_json_plugin(
+        &mut self,
+        compiled: &GcCompiled,
+        kind_label: &str,
+        plugin_entry: &str,
+        expected_desc: &str,
+        input: &impl Serialize,
+    ) -> Result<serde_json::Value, MetaTypeDiagnostic> {
+        let input_json = serde_json::to_value(input)
+            .map_err(|e| Self::diag(format!("failed to serialize {kind_label} input: {e}")))?;
+        let engine = plugin_engine().map_err(Self::diag)?;
+        let outcome =
+            GcSession::call_root_json(engine, compiled, &input_json).map_err(Self::diag)?;
+        self.stats.executions += 1;
+
+        if let Some(trap) = outcome.trap {
+            return Err(Self::diag(format!(
+                "Stage 0 {kind_label} `{plugin_entry}` trapped: {trap}"
+            )));
+        }
+        let Some(result_json) = outcome.json else {
+            let msg = outcome
+                .diagnostics
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Self::diag(if msg.is_empty() {
+                format!(
+                    "Stage 0 {kind_label} `{plugin_entry}` failed without returning {expected_desc}"
+                )
+            } else {
+                format!("Stage 0 {kind_label} `{plugin_entry}` failed: {msg}")
+            }));
+        };
+        Ok(result_json)
     }
 }
 
@@ -113,42 +162,19 @@ impl TypeFnEvaluator for WasmGcTypeFnEvaluator<'_> {
             self.stats.cache_hits += 1;
             return Ok(cached.clone());
         }
-        if let Some(cached) = self.read_disk_cache(&cache_key) {
+        if let Some(cached) = self.read_disk_cache_json::<MetaTypeData>(&cache_key) {
             self.stats.cache_hits += 1;
             self.outputs.insert(cache_key, cached.clone());
             return Ok(cached);
         }
 
-        let input_json = serde_json::to_value(&request.input)
-            .map_err(|e| Self::diag(format!("failed to serialize TypeEvalInput: {e}")))?;
-        let engine = plugin_engine().map_err(Self::diag)?;
-        let outcome = GcSession::call_root_json(engine, &plugin.compiled, &input_json)
-            .map_err(Self::diag)?;
-        self.stats.executions += 1;
-
-        if let Some(trap) = outcome.trap {
-            return Err(Self::diag(format!(
-                "Stage 0 type_fn `{}` trapped: {trap}",
-                request.plugin_entry
-            )));
-        }
-        let Some(result_json) = outcome.json else {
-            let msg = outcome
-                .diagnostics
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(Self::diag(if msg.is_empty() {
-                format!(
-                    "Stage 0 type_fn `{}` failed without returning Result(TypeData, Diagnostic)",
-                    request.plugin_entry
-                )
-            } else {
-                format!("Stage 0 type_fn `{}` failed: {msg}", request.plugin_entry)
-            }));
-        };
-
+        let result_json = self.invoke_json_plugin(
+            &plugin.compiled,
+            "type_fn",
+            &request.plugin_entry,
+            "Result(TypeData, Diagnostic)",
+            &request.input,
+        )?;
         let parsed = serde_json::from_value::<PluginTypeFnResult>(result_json).map_err(|e| {
             Self::diag(format!(
                 "Stage 0 type_fn `{}` returned incompatible Result(TypeData, Diagnostic): {e}",
@@ -159,10 +185,58 @@ impl TypeFnEvaluator for WasmGcTypeFnEvaluator<'_> {
         match parsed {
             PluginTypeFnResult::Ok(data) => {
                 self.outputs.insert(cache_key.clone(), data.clone());
-                self.write_disk_cache(&cache_key, &data);
+                self.write_disk_cache_json(&cache_key, &data);
                 Ok(data)
             }
             PluginTypeFnResult::Err(diag) => Err(diag),
+        }
+    }
+
+    fn eval_staged_fn(
+        &mut self,
+        request: &StagedFnEvalRequest,
+    ) -> Result<MetaStagedCallOutput, MetaTypeDiagnostic> {
+        let plugin = self
+            .compile_or_get(&request.declaring_crate, &request.plugin_entry)
+            .map_err(Self::diag)?;
+        let cache_key = sha256_hex(&[
+            b"telora.staged_fn.eval.v1",
+            plugin.sha256.as_bytes(),
+            request.cache_key.as_bytes(),
+        ]);
+
+        if let Some(cached) = self.staged_outputs.get(&cache_key) {
+            self.stats.cache_hits += 1;
+            return Ok(cached.clone());
+        }
+        if let Some(cached) = self.read_disk_cache_json::<MetaStagedCallOutput>(&cache_key) {
+            self.stats.cache_hits += 1;
+            self.staged_outputs.insert(cache_key, cached.clone());
+            return Ok(cached);
+        }
+
+        let result_json = self.invoke_json_plugin(
+            &plugin.compiled,
+            "staged_fn",
+            &request.plugin_entry,
+            "Result(StagedCallOutput, Diagnostic)",
+            &request.input,
+        )?;
+        let parsed = serde_json::from_value::<PluginStagedFnResult>(result_json).map_err(|e| {
+            Self::diag(format!(
+                "Stage 0 staged_fn `{}` returned incompatible Result(StagedCallOutput, Diagnostic): {e}",
+                request.plugin_entry
+            ))
+        })?;
+
+        match parsed {
+            PluginStagedFnResult::Ok(output) => {
+                self.staged_outputs
+                    .insert(cache_key.clone(), output.clone());
+                self.write_disk_cache_json(&cache_key, &output);
+                Ok(output)
+            }
+            PluginStagedFnResult::Err(diag) => Err(diag),
         }
     }
 }

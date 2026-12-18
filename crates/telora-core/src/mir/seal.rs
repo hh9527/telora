@@ -455,6 +455,15 @@ impl Mir {
             }
             recorded[spec.marker_node.index()] = true;
         }
+        for spec in &self.staged_fns {
+            let Some(hir) = self.hir.get(spec.marker_node.index()) else {
+                return false;
+            };
+            if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            recorded[spec.marker_node.index()] = true;
+        }
         for &marker_node in self.indexed_types.values() {
             let Some(hir) = self.hir.get(marker_node.index()) else {
                 return false;

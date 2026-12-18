@@ -1,0 +1,9 @@
+use std::meta as meta;
+use std::value::{ Value };
+
+pub type UserId = struct(String);
+pub type DateTimeUtc = struct(Int);
+pub type Table(Row) = struct(Array(Row));
+
+@meta::indexed
+pub type Query = struct(Value);

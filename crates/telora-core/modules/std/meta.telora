@@ -222,11 +222,34 @@ type TypeEvalInput = struct {
     call_loc: Loc,
 };
 
+type StagedFn = struct {
+    _tag: Int,
+};
+
+type StagedCallArg = struct {
+    ty: TypeData,
+    is_type: Bool,
+    const_val: Option(Value),
+};
+
+type StagedCallInput = struct {
+    args: Array(StagedCallArg),
+    arg_locs: Array(Loc),
+    decls: Dict(OpaqueTypeDecl),
+    call_loc: Loc,
+};
+
+type StagedCallOutput = struct {
+    result_type: TypeData,
+    plan: Value,
+};
+
 def auto_impl: Fn(String) -> Unit = fn(_entry) { () };
 def auto_impl_params: Fn(ParamMode) -> Unit = fn(_mode) { () };
 def attr: Fn(TargetSite) -> Unit = fn(_site) { () };
 def attr_for: Fn(Type, TargetSite, Attr) -> Unit = fn(_trait_ty, _site, _attr) { () };
 def type_fn: Fn(String) -> Unit = fn(_entry) { () };
+def staged_fn: Fn(String) -> Unit = fn(_entry) { () };
 def indexed: Unit = ();
 
 pub use self::{
@@ -260,10 +283,15 @@ pub use self::{
     OpaqueVariantDecl,
     OpaqueTypeDecl,
     TypeEvalInput,
+    StagedFn,
+    StagedCallArg,
+    StagedCallInput,
+    StagedCallOutput,
     auto_impl,
     auto_impl_params,
     attr,
     attr_for,
     type_fn,
+    staged_fn,
     indexed,
 };

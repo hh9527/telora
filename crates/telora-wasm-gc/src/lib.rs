@@ -14,6 +14,7 @@ pub mod emit_parse;
 pub mod emit_pat;
 pub mod emit_quote;
 pub mod emit_seq;
+pub mod emit_staged;
 pub mod host;
 pub mod host_abi;
 pub mod host_encode;

@@ -1,0 +1,304 @@
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+def type_to_val: Fn(meta::TypeData) -> Result(Value, String) = fn(ty) {
+    match ty {
+        meta::TypeData::Int => Ok(Value::Object({ tag: Value::String("Int") })),
+        meta::TypeData::String => Ok(Value::Object({ tag: Value::String("String") })),
+        meta::TypeData::Bool => Ok(Value::Object({ tag: Value::String("Bool") })),
+        meta::TypeData::Named(n) => Ok(Value::Object({
+            tag: Value::String("Named"),
+            name: Value::String(n.name),
+        })),
+        meta::TypeData::Opaque(o) => Ok(Value::Object({
+            tag: Value::String("Opaque"),
+            display_name: Value::String(o.display_name),
+        })),
+        _ => Err("unsupported column field type in query schema"),
+    }
+};
+
+def extract_struct_fields: Fn(meta::StagedCallInput, meta::TypeData) -> Result(Array((String, meta::TypeData)), String) = fn(input, target) {
+    match target {
+        meta::TypeData::Record(fields) => Ok(fields),
+        meta::TypeData::Opaque(opaque) => match dict::get(input.decls, `\{opaque.id}`) {
+            Some(decl) => match decl.kind {
+                meta::TypeKind::Struct => Ok(array::map(decl.fields, fn(f) { (f.name, f.ty) })),
+                _ => Err(`expected struct row type '\{decl.name}'`),
+            },
+            None => Err("missing opaque row type decl"),
+        },
+        _ => Err("expected struct or record row type"),
+    }
+};
+
+def extract_query_state: Fn(meta::StagedCallArg) -> Result(Dict(Value), String) = fn(arg) {
+    if arg.is_type {
+        Err("expected Query value, got type")
+    } else {
+        match arg.ty {
+            meta::TypeData::Named(n) => match n.index {
+                meta::TypeIndex::Data(Value::Object(state)) => Ok(state),
+                _ => Err("expected indexed Query value"),
+            },
+            _ => Err("expected Query value"),
+        }
+    }
+};
+
+def find_schema_col: Fn(Array(Value), String) -> Option(Dict(Value)) = fn(schema, col_name) {
+    match array::find(schema, fn(item) {
+        match item {
+            Value::Object(col) => match dict::get(col, "name") {
+                Some(Value::String(n)) => n == col_name,
+                _ => False,
+            },
+            _ => False,
+        }
+    }) {
+        Some(Value::Object(col)) => Some(col),
+        _ => None,
+    }
+};
+
+def make_query_type: Fn(Value) -> meta::TypeData = fn(state) {
+    meta::TypeData::Named({
+        name: "Query",
+        type_args: [],
+        index: meta::TypeIndex::Data(state),
+    })
+};
+
+def stage_from: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(arg) => if !arg.is_type {
+            Err({ message: "from expects a struct table type argument", loc: array::get(input.arg_locs, 0) })
+        } else {
+            match arg.ty {
+                meta::TypeData::Opaque(opaque) => match dict::get(input.decls, `\{opaque.id}`) {
+                    Some(decl) => match decl.kind {
+                        meta::TypeKind::Struct => {
+                            let schema_res = array::fold(decl.fields, Ok([]), fn(acc, f) {
+                                match acc {
+                                    Err(e) => Err(e),
+                                    Ok(items) => match type_to_val(f.ty) {
+                                        Ok(tval) => Ok(array::push(items, Value::Object({
+                                            name: Value::String(f.name),
+                                            ty: tval,
+                                        }))),
+                                        Err(e) => Err(e),
+                                    },
+                                }
+                            });
+                            match schema_res {
+                                Ok(schema) => {
+                                    let state = Value::Object({
+                                        schema: Value::Array(schema),
+                                        projected: Value::None,
+                                        limit: Value::None,
+                                        filters: Value::Array([]),
+                                    });
+                                    Ok({
+                                        result_type: make_query_type(state),
+                                        plan: Value::String(decl.name),
+                                    })
+                                },
+                                Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+                            }
+                        },
+                        _ => Err({ message: `from: '\{decl.name}' must be a struct type`, loc: array::get(input.arg_locs, 0) }),
+                    },
+                    None => Err({ message: "from: missing struct declaration", loc: array::get(input.arg_locs, 0) }),
+                },
+                _ => Err({ message: "from: expected struct type", loc: array::get(input.arg_locs, 0) }),
+            }
+        },
+        None => Err({ message: "from requires 1 type argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_filter_gt: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match (array::get(input.args, 0), array::get(input.args, 1), array::get(input.args, 2)) {
+        (Some(q_arg), Some(col_arg), Some(val_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match col_arg.const_val {
+                Some(Value::String(col_name)) => match dict::get(state, "schema") {
+                    Some(Value::Array(schema)) => match find_schema_col(schema, col_name) {
+                        None => Err({ message: `filter_gt: unknown column '\{col_name}'`, loc: array::get(input.arg_locs, 1) }),
+                        Some(col) => match (dict::get(col, "ty"), type_to_val(val_arg.ty)) {
+                            (Some(expected_tval), Ok(actual_tval)) => {
+                                if expected_tval == actual_tval {
+                                    let prev_filters = match dict::get(state, "filters") {
+                                        Some(Value::Array(fs)) => fs,
+                                        _ => [],
+                                    };
+                                    let next_filters = array::push(prev_filters, Value::String(col_name));
+                                    let next_state = Value::Object({
+                                        schema: Value::Array(schema),
+                                        projected: match dict::get(state, "projected") { Some(p) => p, None => Value::None },
+                                        limit: match dict::get(state, "limit") { Some(l) => l, None => Value::None },
+                                        filters: Value::Array(next_filters),
+                                    });
+                                    Ok({
+                                        result_type: make_query_type(next_state),
+                                        plan: Value::String(col_name),
+                                    })
+                                } else {
+                                    Err({
+                                        message: `filter_gt: type mismatch for column '\{col_name}'`,
+                                        loc: array::get(input.arg_locs, 2),
+                                    })
+                                }
+                            },
+                            _ => Err({ message: "filter_gt: unsupported comparison type", loc: array::get(input.arg_locs, 2) }),
+                        },
+                    },
+                    _ => Err({ message: "corrupt query schema", loc: array::get(input.arg_locs, 0) }),
+                },
+                _ => Err({ message: "filter_gt requires a constant column name String", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "filter_gt requires 3 arguments (query, col, value)", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_take: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(n_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match n_arg.const_val {
+                Some(Value::Int(n)) => {
+                    if n < 0 || n > 100 {
+                        Err({ message: "take limit must be in 0..=100", loc: array::get(input.arg_locs, 1) })
+                    } else {
+                        let next_state = Value::Object({
+                            schema: match dict::get(state, "schema") { Some(s) => s, None => Value::Array([]) },
+                            projected: match dict::get(state, "projected") { Some(p) => p, None => Value::None },
+                            limit: Value::Int(n),
+                            filters: match dict::get(state, "filters") { Some(f) => f, None => Value::Array([]) },
+                        });
+                        Ok({
+                            result_type: make_query_type(next_state),
+                            plan: Value::Int(n),
+                        })
+                    }
+                },
+                _ => Err({ message: "take requires a compile-time constant Int limit", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "take requires 2 arguments (query, limit)", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_project: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(cols_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match (dict::get(state, "schema"), cols_arg.const_val) {
+                (Some(Value::Array(schema)), Some(Value::Array(col_vals))) => {
+                    if array::length(col_vals) == 0 {
+                        Err({ message: "project requires at least one column", loc: array::get(input.arg_locs, 1) })
+                    } else {
+                        let proj_res = array::fold(col_vals, Ok([]), fn(acc, v) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(out) => match v {
+                                    Value::String(cname) => match find_schema_col(schema, cname) {
+                                        Some(col) => Ok(array::push(out, Value::Object(col))),
+                                        None => Err({ message: `project: unknown column '\{cname}'`, loc: array::get(input.arg_locs, 1) }),
+                                    },
+                                    _ => Err({ message: "project column names must be constant Strings", loc: array::get(input.arg_locs, 1) }),
+                                },
+                            }
+                        });
+                        match proj_res {
+                            Err(diag) => Err(diag),
+                            Ok(proj) => {
+                                let next_state = Value::Object({
+                                    schema: Value::Array(schema),
+                                    projected: Value::Array(proj),
+                                    limit: match dict::get(state, "limit") { Some(l) => l, None => Value::None },
+                                    filters: match dict::get(state, "filters") { Some(f) => f, None => Value::Array([]) },
+                                });
+                                Ok({
+                                    result_type: make_query_type(next_state),
+                                    plan: Value::Array(col_vals),
+                                })
+                            },
+                        }
+                    }
+                },
+                _ => Err({ message: "project requires a constant array of column names", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "project requires 2 arguments (query, cols)", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_execute: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(rows_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match rows_arg.ty {
+                meta::TypeData::Array(row_elem_ty) => match extract_struct_fields(input, row_elem_ty) {
+                    Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 1) }),
+                    Ok(row_fields) => {
+                        let cols_val = match dict::get(state, "projected") {
+                            Some(Value::Array(p)) => p,
+                            _ => match dict::get(state, "schema") {
+                                Some(Value::Array(s)) => s,
+                                _ => [],
+                            },
+                        };
+                        let rec_res = array::fold(cols_val, Ok([]), fn(acc, cval) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(fields) => match cval {
+                                    Value::Object(col) => match dict::get(col, "name") {
+                                        Some(Value::String(name)) => match array::find(row_fields, fn(rf) { rf.0 == name }) {
+                                            Some(found) => Ok(array::push(fields, found)),
+                                            None => Err(`execute: row type lacks column '\{name}'`),
+                                        },
+                                        _ => Err("corrupt projected column"),
+                                    },
+                                    _ => Err("corrupt projected entry"),
+                                },
+                            }
+                        });
+                        match rec_res {
+                            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 1) }),
+                            Ok(rec_fields) => {
+                                let col_names = array::map(rec_fields, fn(p) { Value::String(p.0) });
+                                let row_ty = meta::TypeData::Record(rec_fields);
+                                let tbl_ty = meta::TypeData::Named({
+                                    name: "Table",
+                                    type_args: [row_ty],
+                                    index: meta::TypeIndex::Unindexed,
+                                });
+                                Ok({
+                                    result_type: tbl_ty,
+                                    plan: Value::Object({
+                                        cols: Value::Array(col_names),
+                                        limit: match dict::get(state, "limit") { Some(l) => l, None => Value::None },
+                                    }),
+                                })
+                            },
+                        }
+                    },
+                },
+                _ => Err({ message: "execute requires an Array of table rows", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "execute requires 2 arguments (query, rows)", loc: Some(input.call_loc) }),
+    }
+};
+
+pub use self::{
+    stage_from,
+    stage_filter_gt,
+    stage_take,
+    stage_project,
+    stage_execute,
+};

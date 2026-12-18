@@ -926,6 +926,9 @@ impl Solver<'_> {
             TypeConstructor::StagedTypeFn(tf_id) => {
                 return self.solve_staged_type_fn_call(node, callee, tf_id, arguments);
             }
+            TypeConstructor::StagedFn(sf_id) => {
+                return self.solve_staged_fn_call(node, callee, sf_id, arguments);
+            }
             TypeConstructor::TypeFunction(function) => {
                 if matches!(function, TypeFunction::Tuple | TypeFunction::Func) {
                     let expected = if function == TypeFunction::Tuple {

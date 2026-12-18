@@ -1,0 +1,62 @@
+pub mod domain;
+pub mod query;
+
+use std::array as array;
+use std::codec as codec;
+use std::transform_service as service;
+use crate::domain::{ DateTimeUtc, Table, UserId };
+use crate::query::{ from, filter_gt, take, project, execute };
+
+type User = struct {
+    id: UserId,
+    name: String,
+    age: Int,
+    created_at: DateTimeUtc,
+    secret_hash: String,
+};
+
+type Req = struct {
+    min_age: Int,
+};
+
+type QueryRow = struct {
+    id: String,
+    name: String,
+    created_at_ms: Int,
+};
+
+type Out = struct {
+    rows: Array(QueryRow),
+};
+
+type QueryService = struct {};
+
+impl service::TransformService for QueryService {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) {
+        let req = codec::decode@[Req](input).unwrap!();
+        let db: Array(User) = [
+            { id: UserId("u1"), name: "Alice", age: 17, created_at: DateTimeUtc(100), secret_hash: "s1" },
+            { id: UserId("u2"), name: "Bob", age: 25, created_at: DateTimeUtc(200), secret_hash: "s2" },
+            { id: UserId("u3"), name: "Carol", age: 31, created_at: DateTimeUtc(300), secret_hash: "s3" },
+            { id: UserId("u4"), name: "Dave", age: 40, created_at: DateTimeUtc(400), secret_hash: "s4" },
+        ];
+        let Table(projected) = from(User)
+            |> filter_gt\(_, "age", req.min_age)
+            |> take\(_, 2)
+            |> project\(_, ["id", "name", "created_at"])
+            |> execute\(_, db);
+        let rows = array::map(projected, fn(row) {
+            let UserId(uid) = row.id;
+            let DateTimeUtc(ts) = row.created_at;
+            { id: uid, name: row.name, created_at_ms: ts }.ty!(QueryRow)
+        });
+        codec::encode({ rows }.ty!(Out))
+    },
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("query")
+    query: QueryService,
+};

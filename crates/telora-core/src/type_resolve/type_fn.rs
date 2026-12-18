@@ -8,9 +8,11 @@ use crate::mir::{
 use crate::source::TextRange;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::syntax::kinds::UnaryOperator;
+
 const STD_VALUE_MODULE_ID: u32 = 23;
 
-enum GroundCheck {
+pub(super) enum GroundCheck {
     Ground,
     Pending,
     HasParameter,
@@ -18,16 +20,16 @@ enum GroundCheck {
 }
 
 #[derive(Default)]
-struct OpaqueRegistry {
+pub(super) struct OpaqueRegistry {
     next_id: i64,
     id_by_sym: BTreeMap<SymbolId, i64>,
-    sym_by_id: BTreeMap<i64, SymbolId>,
-    decls: BTreeMap<String, MetaOpaqueTypeDecl>,
+    pub(super) sym_by_id: BTreeMap<i64, SymbolId>,
+    pub(super) decls: BTreeMap<String, MetaOpaqueTypeDecl>,
     in_progress: BTreeSet<SymbolId>,
 }
 
 impl OpaqueRegistry {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             next_id: 1,
             ..Self::default()
@@ -47,7 +49,7 @@ impl OpaqueRegistry {
 }
 
 impl Solver<'_> {
-    fn is_meta_abi_symbol(&self, symbol: SymbolId, name: &str) -> bool {
+    pub(super) fn is_meta_abi_symbol(&self, symbol: SymbolId, name: &str) -> bool {
         let mut sym = symbol;
         for _ in 0..self.mir.symbols.len() {
             match self.mir.symbols[sym.index()].resolution {
@@ -65,7 +67,7 @@ impl Solver<'_> {
             })
     }
 
-    fn canonical_sym(&self, mut sym: SymbolId) -> SymbolId {
+    pub(super) fn canonical_sym(&self, mut sym: SymbolId) -> SymbolId {
         for _ in 0..self.mir.symbols.len() {
             match self.mir.symbols[sym.index()].resolution {
                 ResolveState::Bound(next) if next != sym => sym = next,
@@ -75,7 +77,7 @@ impl Solver<'_> {
         sym
     }
 
-    fn resolve_static_symbol(&self, mut node: HirId) -> Option<SymbolId> {
+    pub(super) fn resolve_static_symbol(&self, mut node: HirId) -> Option<SymbolId> {
         while matches!(self.mir.hir[node.index()].kind, HirKind::TypeSyntax) {
             node = self.child(node, Role::Operand)?;
         }
@@ -100,7 +102,7 @@ impl Solver<'_> {
         None
     }
 
-    fn is_std_value_symbol(&self, sym: SymbolId) -> bool {
+    pub(super) fn is_std_value_symbol(&self, sym: SymbolId) -> bool {
         let sym = self.canonical_sym(sym);
         let def = &self.mir.symbols[sym.index()];
         def.name == "Value"
@@ -112,7 +114,7 @@ impl Solver<'_> {
             })
     }
 
-    fn find_std_value_symbol(&self) -> Option<SymbolId> {
+    pub(super) fn find_std_value_symbol(&self) -> Option<SymbolId> {
         for idx in 0..self.mir.symbols.len() {
             let sym = SymbolId(idx as u32);
             if self.nominal_index[idx].is_some() && self.is_std_value_symbol(sym) {
@@ -228,75 +230,13 @@ impl Solver<'_> {
                     }
                 };
 
-                let mut vocab = BTreeMap::<String, SymbolId>::new();
-                let mut seen_vocab_syms = BTreeSet::<SymbolId>::new();
-                if let Some(&vocab_arg) = args.get(1) {
-                    if !matches!(self.mir.hir[vocab_arg.index()].kind, HirKind::Dict) {
-                        self.mir.diagnostics.push(Diagnostic::error(
-                            "@meta::type_fn second argument must be a dictionary `{ Name: Type, ... }`",
-                            self.mir.hir[vocab_arg.index()].location,
-                        ));
-                        continue;
-                    }
-                    let mut ok = true;
-                    for field in self.children(vocab_arg, Role::Field) {
-                        let Some(name_node) = self.child(field, Role::Name) else {
-                            self.mir.diagnostics.push(Diagnostic::error(
-                                "@meta::type_fn vocabulary does not support spreads",
-                                self.mir.hir[field.index()].location,
-                            ));
-                            ok = false;
-                            break;
-                        };
-                        let HirKind::Name(alias) = &self.mir.hir[name_node.index()].kind else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(val_node) = self.child(field, Role::Value) else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(target_sym) = self.resolve_static_symbol(val_node) else {
-                            self.mir.diagnostics.push(Diagnostic::error(
-                                format!("@meta::type_fn vocabulary entry `{alias}` must name a visible type"),
-                                self.mir.hir[val_node.index()].location,
-                            ));
-                            ok = false;
-                            break;
-                        };
-                        if !matches!(
-                            self.mir.symbols[target_sym.index()].kind,
-                            SymbolKind::Declaration(BindingKind::Type | BindingKind::NativeType)
-                        ) {
-                            self.mir.diagnostics.push(Diagnostic::error(
-                                format!("@meta::type_fn vocabulary entry `{alias}` must refer to a type declaration"),
-                                self.mir.hir[val_node.index()].location,
-                            ));
-                            ok = false;
-                            break;
-                        }
-                        if vocab.contains_key(alias) {
-                            self.mir.diagnostics.push(Diagnostic::error(
-                                format!("duplicate @meta::type_fn vocabulary key `{alias}`"),
-                                self.mir.hir[name_node.index()].location,
-                            ));
-                            ok = false;
-                            break;
-                        }
-                        if !seen_vocab_syms.insert(target_sym) {
-                            self.mir.diagnostics.push(Diagnostic::error(
-                                format!("duplicate type mapped in @meta::type_fn vocabulary for `{alias}`"),
-                                self.mir.hir[val_node.index()].location,
-                            ));
-                            ok = false;
-                            break;
-                        }
-                        vocab.insert(alias.clone(), target_sym);
-                    }
-                    if !ok {
-                        continue;
-                    }
-                }
+                let Some(vocab) = args
+                    .get(1)
+                    .map(|&vocab_arg| self.parse_vocab_dict(vocab_arg, "@meta::type_fn"))
+                    .unwrap_or_else(|| Some(BTreeMap::new()))
+                else {
+                    continue;
+                };
 
                 let Some(rhs_node) = self.child(node, Role::Value) else {
                     self.mir.diagnostics.push(Diagnostic::error(
@@ -372,7 +312,71 @@ impl Solver<'_> {
         }
     }
 
-    fn extract_const_value(&self, mut node: HirId) -> Option<serde_json::Value> {
+    pub(super) fn parse_vocab_dict(
+        &mut self,
+        vocab_arg: HirId,
+        attr_name: &str,
+    ) -> Option<BTreeMap<String, SymbolId>> {
+        if !matches!(self.mir.hir[vocab_arg.index()].kind, HirKind::Dict) {
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!("{attr_name} vocabulary argument must be a dictionary `{{ Name: Type, ... }}`"),
+                self.mir.hir[vocab_arg.index()].location,
+            ));
+            return None;
+        }
+        let mut vocab = BTreeMap::<String, SymbolId>::new();
+        let mut seen_vocab_syms = BTreeSet::<SymbolId>::new();
+        for field in self.children(vocab_arg, Role::Field) {
+            let Some(name_node) = self.child(field, Role::Name) else {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    format!("{attr_name} vocabulary does not support spreads"),
+                    self.mir.hir[field.index()].location,
+                ));
+                return None;
+            };
+            let HirKind::Name(alias) = &self.mir.hir[name_node.index()].kind else {
+                return None;
+            };
+            let Some(val_node) = self.child(field, Role::Value) else {
+                return None;
+            };
+            let Some(target_sym) = self.resolve_static_symbol(val_node) else {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    format!("{attr_name} vocabulary entry `{alias}` must name a visible type"),
+                    self.mir.hir[val_node.index()].location,
+                ));
+                return None;
+            };
+            if !matches!(
+                self.mir.symbols[target_sym.index()].kind,
+                SymbolKind::Declaration(BindingKind::Type | BindingKind::NativeType)
+            ) {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    format!("{attr_name} vocabulary entry `{alias}` must refer to a type declaration"),
+                    self.mir.hir[val_node.index()].location,
+                ));
+                return None;
+            }
+            if vocab.contains_key(alias) {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    format!("duplicate {attr_name} vocabulary key `{alias}`"),
+                    self.mir.hir[name_node.index()].location,
+                ));
+                return None;
+            }
+            if !seen_vocab_syms.insert(target_sym) {
+                self.mir.diagnostics.push(Diagnostic::error(
+                    format!("duplicate type mapped in {attr_name} vocabulary for `{alias}`"),
+                    self.mir.hir[val_node.index()].location,
+                ));
+                return None;
+            }
+            vocab.insert(alias.clone(), target_sym);
+        }
+        Some(vocab)
+    }
+
+    pub(super) fn extract_const_value(&self, mut node: HirId) -> Option<serde_json::Value> {
         while matches!(self.mir.hir[node.index()].kind, HirKind::TypeSyntax) {
             node = self.child(node, Role::Operand)?;
         }
@@ -380,6 +384,21 @@ impl Solver<'_> {
         match &hir.kind {
             HirKind::Int(v) => Some(serde_json::Value::Number((*v).into())),
             HirKind::Float(v) => serde_json::Number::from_f64(*v).map(serde_json::Value::Number),
+            HirKind::Unary(UnaryOperator::Negate) => {
+                let operand = self.child(node, Role::Operand)?;
+                match self.extract_const_value(operand)? {
+                    serde_json::Value::Number(n) => {
+                        if let Some(i) = n.as_i64().and_then(i64::checked_neg) {
+                            Some(serde_json::Value::Number(i.into()))
+                        } else if let Some(f) = n.as_f64() {
+                            serde_json::Number::from_f64(-f).map(serde_json::Value::Number)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
             HirKind::String(s) => Some(serde_json::Value::String(s.clone())),
             HirKind::Variable(name) => {
                 if let Some(sym) = self.resolve_bound_symbol(node)
@@ -441,7 +460,7 @@ impl Solver<'_> {
             .any(|spec| spec.rhs_node == Some(value))
     }
 
-    fn meta_loc(&self, loc: Location) -> MetaTypeLoc {
+    pub(super) fn meta_loc(&self, loc: Location) -> MetaTypeLoc {
         MetaTypeLoc {
             source: self.mir.sources.get(loc.source).name.to_string(),
             start: i64::from(loc.start),
@@ -449,7 +468,7 @@ impl Solver<'_> {
         }
     }
 
-    fn resolve_meta_loc(&self, loc: Option<&MetaTypeLoc>, fallback: Location) -> Location {
+    pub(super) fn resolve_meta_loc(&self, loc: Option<&MetaTypeLoc>, fallback: Location) -> Location {
         let Some(loc) = loc else {
             return fallback;
         };
@@ -488,7 +507,7 @@ impl Solver<'_> {
         }
     }
 
-    fn check_ground_type(&mut self, slot: TypeSlotId) -> GroundCheck {
+    pub(super) fn check_ground_type(&mut self, slot: TypeSlotId) -> GroundCheck {
         let mut pending = vec![slot];
         let mut seen_slots = BTreeSet::new();
         let mut seen_nominal = BTreeSet::new();
@@ -505,6 +524,11 @@ impl Solver<'_> {
             };
             match &term.constructor {
                 TypeConstructor::Parameter(_) => return GroundCheck::HasParameter,
+                TypeConstructor::ArrayLiteral
+                | TypeConstructor::TupleLiteral
+                | TypeConstructor::TypeFunction(_)
+                | TypeConstructor::StagedTypeFn(_)
+                | TypeConstructor::StagedFn(_) => return GroundCheck::Pending,
                 TypeConstructor::Nominal(sym) => {
                     pending.extend(term.arguments.iter().copied());
                     if seen_nominal.insert(*sym)
@@ -620,7 +644,7 @@ impl Solver<'_> {
         }
     }
 
-    fn lower_type_to_meta(
+    pub(super) fn lower_type_to_meta(
         &mut self,
         slot: TypeSlotId,
         vocab_by_sym: &BTreeMap<SymbolId, String>,
@@ -842,11 +866,26 @@ impl Solver<'_> {
         })
     }
 
-    fn verify_and_materialize_meta_type(
+    pub(super) fn verify_and_materialize_meta_type(
         &mut self,
         data: &MetaTypeData,
         spec: &TypeFnSpec,
         registry: &OpaqueRegistry,
+    ) -> Result<TypeSlotId, String> {
+        self.verify_and_materialize_meta_type_with_vocab(
+            data,
+            &spec.vocab,
+            registry,
+            "@meta::type_fn",
+        )
+    }
+
+    pub(super) fn verify_and_materialize_meta_type_with_vocab(
+        &mut self,
+        data: &MetaTypeData,
+        vocab: &BTreeMap<String, SymbolId>,
+        registry: &OpaqueRegistry,
+        attr_name: &str,
     ) -> Result<TypeSlotId, String> {
         Ok(match data {
             MetaTypeData::Int => self.structure(TypeConstructor::Int, vec![]),
@@ -857,8 +896,7 @@ impl Solver<'_> {
             MetaTypeData::Never => self.structure(TypeConstructor::Never, vec![]),
             MetaTypeData::Unit => self.structure(TypeConstructor::Tuple, vec![]),
             MetaTypeData::Value => {
-                let val_sym = spec
-                    .vocab
+                let val_sym = vocab
                     .values()
                     .copied()
                     .find(|&s| self.is_std_value_symbol(s))
@@ -871,25 +909,39 @@ impl Solver<'_> {
             MetaTypeData::Tuple(items) => {
                 let slots = items
                     .iter()
-                    .map(|item| self.verify_and_materialize_meta_type(item, spec, registry))
+                    .map(|item| {
+                        self.verify_and_materialize_meta_type_with_vocab(
+                            item, vocab, registry, attr_name,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.structure(TypeConstructor::Tuple, slots)
             }
             MetaTypeData::Array(inner) => {
-                let s = self.verify_and_materialize_meta_type(inner, spec, registry)?;
+                let s = self.verify_and_materialize_meta_type_with_vocab(
+                    inner, vocab, registry, attr_name,
+                )?;
                 self.structure(TypeConstructor::Array, vec![s])
             }
             MetaTypeData::Option(inner) => {
-                let s = self.verify_and_materialize_meta_type(inner, spec, registry)?;
+                let s = self.verify_and_materialize_meta_type_with_vocab(
+                    inner, vocab, registry, attr_name,
+                )?;
                 self.structure(TypeConstructor::Option, vec![s])
             }
             MetaTypeData::Result((ok_ty, err_ty)) => {
-                let ok_s = self.verify_and_materialize_meta_type(ok_ty, spec, registry)?;
-                let err_s = self.verify_and_materialize_meta_type(err_ty, spec, registry)?;
+                let ok_s = self.verify_and_materialize_meta_type_with_vocab(
+                    ok_ty, vocab, registry, attr_name,
+                )?;
+                let err_s = self.verify_and_materialize_meta_type_with_vocab(
+                    err_ty, vocab, registry, attr_name,
+                )?;
                 self.structure(TypeConstructor::Result, vec![ok_s, err_s])
             }
             MetaTypeData::Dict(val_ty) => {
-                let val_s = self.verify_and_materialize_meta_type(val_ty, spec, registry)?;
+                let val_s = self.verify_and_materialize_meta_type_with_vocab(
+                    val_ty, vocab, registry, attr_name,
+                )?;
                 let key_s = self.structure(TypeConstructor::String, vec![]);
                 self.structure(TypeConstructor::Dict, vec![val_s, key_s])
             }
@@ -906,7 +958,9 @@ impl Solver<'_> {
                     if !seen.insert(name.as_str()) {
                         return Err(format!("TypeData::Record has duplicate field `{name}`"));
                     }
-                    let fslot = self.verify_and_materialize_meta_type(fty, spec, registry)?;
+                    let fslot = self.verify_and_materialize_meta_type_with_vocab(
+                        fty, vocab, registry, attr_name,
+                    )?;
                     pairs.push((name.clone(), fslot));
                 }
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -919,15 +973,21 @@ impl Solver<'_> {
             MetaTypeData::Fn((params, ret)) => {
                 let mut slots = params
                     .iter()
-                    .map(|p| self.verify_and_materialize_meta_type(p, spec, registry))
+                    .map(|p| {
+                        self.verify_and_materialize_meta_type_with_vocab(
+                            p, vocab, registry, attr_name,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
-                slots.push(self.verify_and_materialize_meta_type(ret, spec, registry)?);
+                slots.push(self.verify_and_materialize_meta_type_with_vocab(
+                    ret, vocab, registry, attr_name,
+                )?);
                 self.structure(TypeConstructor::Function, slots)
             }
             MetaTypeData::Named(named) => {
-                let Some(&sym) = spec.vocab.get(&named.name) else {
+                let Some(&sym) = vocab.get(&named.name) else {
                     return Err(format!(
-                        "TypeData::Named `{}` is not declared in @meta::type_fn vocabulary",
+                        "TypeData::Named `{}` is not declared in {attr_name} vocabulary",
                         named.name
                     ));
                 };
@@ -945,7 +1005,11 @@ impl Solver<'_> {
                 let mut args = named
                     .type_args
                     .iter()
-                    .map(|a| self.verify_and_materialize_meta_type(a, spec, registry))
+                    .map(|a| {
+                        self.verify_and_materialize_meta_type_with_vocab(
+                            a, vocab, registry, attr_name,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 if let MetaTypeIndex::Data(ref val) = named.index {
                     if !self.mir.indexed_types.contains_key(&sym) {
@@ -981,7 +1045,11 @@ impl Solver<'_> {
                 let args = opaque
                     .type_args
                     .iter()
-                    .map(|a| self.verify_and_materialize_meta_type(a, spec, registry))
+                    .map(|a| {
+                        self.verify_and_materialize_meta_type_with_vocab(
+                            a, vocab, registry, attr_name,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.structure(TypeConstructor::Nominal(sym), args)
             }

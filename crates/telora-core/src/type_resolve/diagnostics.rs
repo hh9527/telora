@@ -167,6 +167,12 @@ impl Solver<'_> {
                 .get(id.index())
                 .map(|spec| format!("type function {}", self.mir.symbols[spec.symbol.index()].name))
                 .unwrap_or_else(|| format!("staged type fn #{id:?}")),
+            TypeConstructor::StagedFn(id) => self
+                .mir
+                .staged_fns
+                .get(id.index())
+                .map(|spec| format!("staged fn {}", self.mir.symbols[spec.symbol.index()].name))
+                .unwrap_or_else(|| format!("staged fn #{id:?}")),
             TypeConstructor::TypeIndex(id) => self
                 .mir
                 .type_indices

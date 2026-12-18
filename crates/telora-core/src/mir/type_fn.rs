@@ -1,4 +1,4 @@
-use super::{HirId, ModuleId, SymbolId};
+use super::{HirId, ModuleId, SymbolId, TypeId};
 use crate::source::Location;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -245,4 +245,78 @@ pub struct TypeFnEvalRequest {
 pub trait TypeFnEvaluator {
     fn eval_type_fn(&mut self, request: &TypeFnEvalRequest)
     -> Result<MetaTypeData, MetaTypeDiagnostic>;
+
+    fn eval_staged_fn(
+        &mut self,
+        request: &StagedFnEvalRequest,
+    ) -> Result<MetaStagedCallOutput, MetaTypeDiagnostic> {
+        Err(MetaTypeDiagnostic {
+            message: format!(
+                "no staged_fn evaluator configured for `{}`",
+                request.plugin_entry
+            ),
+            loc: Some(request.input.call_loc.clone()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StagedFnId(pub u32);
+
+impl StagedFnId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedFnSpec {
+    pub symbol: SymbolId,
+    pub declaring_module: ModuleId,
+    pub plugin_entry: String,
+    pub runtime_symbol: SymbolId,
+    pub vocab: BTreeMap<String, SymbolId>,
+    pub rhs_node: Option<HirId>,
+    pub marker_node: HirId,
+    pub location: Location,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedCallRecord {
+    pub staged_fn: StagedFnId,
+    pub runtime_symbol: SymbolId,
+    pub plan: serde_json::Value,
+    pub arg_types: Vec<TypeId>,
+    pub arg_is_type: Vec<bool>,
+    pub result_type: TypeId,
+    pub location: Location,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetaStagedCallArg {
+    pub ty: MetaTypeData,
+    pub is_type: bool,
+    pub const_val: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetaStagedCallInput {
+    pub args: Vec<MetaStagedCallArg>,
+    pub arg_locs: Vec<MetaTypeLoc>,
+    pub decls: BTreeMap<String, MetaOpaqueTypeDecl>,
+    pub call_loc: MetaTypeLoc,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetaStagedCallOutput {
+    pub result_type: MetaTypeData,
+    pub plan: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedFnEvalRequest {
+    pub declaring_crate: String,
+    pub plugin_entry: String,
+    pub input: MetaStagedCallInput,
+    pub cache_key: String,
 }

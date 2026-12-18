@@ -682,6 +682,28 @@ impl SealedMir<'_> {
                 }
                 continue;
             }
+            if let Some(record) = mir.staged_calls.get(&root.node) {
+                for &rt_decl in &mir.symbols[record.runtime_symbol.index()].declarations {
+                    pending.push(ExecutionRoot {
+                        node: rt_decl,
+                        instance: None,
+                    });
+                }
+                let mut arg_index = 0usize;
+                for edge in &node.children {
+                    if edge.role == Role::Argument {
+                        let is_type = record.arg_is_type.get(arg_index).copied().unwrap_or(false);
+                        arg_index += 1;
+                        if !is_type {
+                            pending.push(ExecutionRoot {
+                                node: edge.node,
+                                instance: root.instance,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
             for edge in &node.children {
                 if matches!(
                     edge.role,

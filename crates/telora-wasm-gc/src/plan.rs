@@ -3,7 +3,8 @@ use crate::{host_abi::HOST_IMPORT_COUNT, types::TypeRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
     EvidenceNode, GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ResolveState, Role,
-    SealedExecutable, SymbolId, TypeConstructor as T, TypeId, TypeState, ValueMaterialization,
+    SealedExecutable, StagedCallRecord, SymbolId, TypeConstructor as T, TypeId, TypeState,
+    ValueMaterialization,
 };
 use telora_core::syntax::kinds::{BinaryOperator as B, BindingKind};
 
@@ -586,6 +587,15 @@ impl Plan {
         }
     }
 
+    fn staged_call_value_ty(&self, mir: &Mir, record: &StagedCallRecord) -> Result<TypeId, String> {
+        let rt_key = *self
+            .globals
+            .get(&record.runtime_symbol)
+            .ok_or("WasmGC: staged_fn runtime function not in sealed plan")?;
+        let rt_ty = rt_key.ty(mir, rt_key.node)?;
+        Ok(mir.types[rt_ty.index()].arguments[0])
+    }
+
     fn plan_encoders(
         &mut self,
         executable: &SealedExecutable<'_>,
@@ -602,6 +612,14 @@ impl Plan {
         }
         let mut pending = Vec::new();
         for r in executable.closure().nodes() {
+            if let Some(record) = mir.staged_calls.get(&r.node) {
+                let value_ty = self.staged_call_value_ty(mir, record)?;
+                for (&arg_ty, &is_type) in record.arg_types.iter().zip(&record.arg_is_type) {
+                    if !is_type && arg_ty != value_ty {
+                        pending.push((arg_ty, value_ty));
+                    }
+                }
+            }
             if native_identity(mir, r.node) != Some((13, "encode_with")) {
                 continue;
             }
@@ -649,6 +667,12 @@ impl Plan {
         self.parse_codecs.extend(bridge_subjects(mir, 27));
         let mut pending = Vec::new();
         for r in executable.closure().nodes() {
+            if let Some(record) = mir.staged_calls.get(&r.node) {
+                let value_ty = self.staged_call_value_ty(mir, record)?;
+                if record.result_type != value_ty {
+                    pending.push((value_ty, record.result_type));
+                }
+            }
             if native_identity(mir, r.node) != Some((13, "decode_with")) {
                 continue;
             }

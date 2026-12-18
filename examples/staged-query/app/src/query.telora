@@ -1,0 +1,148 @@
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+use crate::domain::{ DateTimeUtc, Query, Table };
+
+def from_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) {
+    Value::Object({
+        table: plan,
+        filters: Value::Array([]),
+        limit: Value::None,
+        cols: Value::None,
+    })
+};
+
+def filter_gt_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    let col = plan;
+    let q_state = match array::get(args, 0) {
+        Some(v) => v,
+        None => Value::Object({}),
+    };
+    let bound = match array::get(args, 2) {
+        Some(v) => v,
+        None => Value::None,
+    };
+    match q_state {
+        Value::Object(m) => {
+            let prev = match dict::get(m, "filters") {
+                Some(Value::Array(fs)) => fs,
+                _ => [],
+            };
+            let next_f = array::push(prev, Value::Object({ col, bound }));
+            Value::Object({
+                table: match dict::get(m, "table") { Some(v) => v, None => Value::None },
+                filters: Value::Array(next_f),
+                limit: match dict::get(m, "limit") { Some(v) => v, None => Value::None },
+                cols: match dict::get(m, "cols") { Some(v) => v, None => Value::None },
+            })
+        },
+        _ => q_state,
+    }
+};
+
+def take_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    match array::get(args, 0) {
+        Some(Value::Object(m)) => Value::Object({
+            table: match dict::get(m, "table") { Some(v) => v, None => Value::None },
+            filters: match dict::get(m, "filters") { Some(v) => v, None => Value::Array([]) },
+            limit: plan,
+            cols: match dict::get(m, "cols") { Some(v) => v, None => Value::None },
+        }),
+        _ => Value::None,
+    }
+};
+
+def project_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    match array::get(args, 0) {
+        Some(Value::Object(m)) => Value::Object({
+            table: match dict::get(m, "table") { Some(v) => v, None => Value::None },
+            filters: match dict::get(m, "filters") { Some(v) => v, None => Value::Array([]) },
+            limit: match dict::get(m, "limit") { Some(v) => v, None => Value::None },
+            cols: plan,
+        }),
+        _ => Value::None,
+    }
+};
+
+def row_matches_filters: Fn(Dict(Value), Array(Value)) -> Bool = fn(row, filters) {
+    array::all(filters, fn(f) {
+        match f {
+            Value::Object(fm) => match (dict::get(fm, "col"), dict::get(fm, "bound")) {
+                (Some(Value::String(col)), Some(Value::Int(bound))) => match dict::get(row, col) {
+                    Some(Value::Int(v)) => v > bound,
+                    _ => False,
+                },
+                _ => False,
+            },
+            _ => False,
+        }
+    })
+};
+
+def project_row: Fn(Dict(Value), Array(Value)) -> Value = fn(row, cols) {
+    let entries = array::map(cols, fn(cval) {
+        match cval {
+            Value::String(cname) => (cname, match dict::get(row, cname) { Some(v) => v, None => Value::None }),
+            _ => ("", Value::None),
+        }
+    });
+    Value::Object(dict::from_pairs(entries))
+};
+
+def execute_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    let filters = match array::get(args, 0) {
+        Some(Value::Object(qm)) => match dict::get(qm, "filters") {
+            Some(Value::Array(fs)) => fs,
+            _ => [],
+        },
+        _ => [],
+    };
+    let rows = match array::get(args, 1) {
+        Some(Value::Array(rs)) => rs,
+        _ => [],
+    };
+    let cols = match plan {
+        Value::Object(pm) => match dict::get(pm, "cols") {
+            Some(Value::Array(cs)) => cs,
+            _ => [],
+        },
+        _ => [],
+    };
+    let filtered = array::filter(rows, fn(r) {
+        match r {
+            Value::Object(rm) => row_matches_filters(rm, filters),
+            _ => False,
+        }
+    });
+    let limited = match plan {
+        Value::Object(pm) => match dict::get(pm, "limit") {
+            Some(Value::Int(n)) => array::fold(filtered, [], fn(acc, item) {
+                if array::length(acc) < n { array::push(acc, item) } else { acc }
+            }),
+            _ => filtered,
+        },
+        _ => filtered,
+    };
+    Value::Array(array::map(limited, fn(r) {
+        match r {
+            Value::Object(rm) => project_row(rm, cols),
+            _ => Value::Object({}),
+        }
+    }))
+};
+
+@meta::staged_fn("plugins/lib:stage_from", from_rt, { Query: Query })
+pub type from = meta::StagedFn;
+
+@meta::staged_fn("plugins/lib:stage_filter_gt", filter_gt_rt, { Query: Query })
+pub type filter_gt = meta::StagedFn;
+
+@meta::staged_fn("plugins/lib:stage_take", take_rt, { Query: Query })
+pub type take = meta::StagedFn;
+
+@meta::staged_fn("plugins/lib:stage_project", project_rt, { Query: Query })
+pub type project = meta::StagedFn;
+
+@meta::staged_fn("plugins/lib:stage_execute", execute_rt, { DateTimeUtc: DateTimeUtc, Table: Table, Query: Query })
+pub type execute = meta::StagedFn;

@@ -275,6 +275,9 @@ impl FunctionBodyDependencyGraph {
                         .into_iter()
                         .map(FunctionBodyDependency::RegexParser),
                 );
+                if let Some(record) = mir.staged_calls.get(&node) {
+                    dependencies.insert(FunctionBodyDependency::TopLevel(record.runtime_symbol));
+                }
                 if let Some(symbol) = resolved_symbol(mir, node) {
                     if globals.contains(&symbol) {
                         dependencies.insert(FunctionBodyDependency::TopLevel(symbol));
@@ -587,6 +590,20 @@ fn body_roots(mir: &Mir, node: HirId) -> Vec<HirId> {
 fn runtime_children(mir: &Mir, node: HirId) -> Box<dyn Iterator<Item = HirId> + '_> {
     if matches!(mir.hir[node.index()].kind, HirKind::Quote) {
         return Box::new(mir.quote_runtime_splices(node).into_iter());
+    }
+    if let Some(record) = mir.staged_calls.get(&node) {
+        let mut arg_index = 0usize;
+        let mut runtime_args = Vec::new();
+        for edge in &mir.hir[node.index()].children {
+            if edge.role == Role::Argument {
+                let is_type = record.arg_is_type.get(arg_index).copied().unwrap_or(false);
+                arg_index += 1;
+                if !is_type {
+                    runtime_args.push(edge.node);
+                }
+            }
+        }
+        return Box::new(runtime_args.into_iter());
     }
     Box::new(mir.hir[node.index()].children.iter().filter_map(move |edge| {
         (!matches!(

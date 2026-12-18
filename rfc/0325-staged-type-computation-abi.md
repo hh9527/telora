@@ -170,6 +170,68 @@ def get_name: Fn(PublicUser) -> String = fn(u) { u.name };
 
 ---
 
-## Phase B 预留（后续演进）
+## Phase B：跨阶段依赖调用（`@meta::staged_fn`）
 
-本 RFC 的 `TypeData`、`TypeEvalInput` 与 `TypeFnEvaluator` 可直接复用于后续 Phase B（`dari` 式跨阶段调用）：届时只需将返回值扩展为 `(TypeData, frozen_payload)` 并在 MIR 中登记一条跨阶段绑定，编译期即拿到静态返回类型，运行期直接消费冻结的 `plan` 或生成的 Wasm 函数。
+### 1. Stage 0 ABI 类型（`std::meta`）
+
+Stage 0 对 Stage 1 的调用实参/环境依旧保持“纯平凡数据”视角，仅通过 `TypeData`、`OpaqueTypeDecl` 与 `Value` 通信：
+
+```telora
+type StagedFn = struct {
+    _tag: Int,
+};
+
+type StagedCallArg = struct {
+    ty: TypeData,
+    is_type: Bool,
+    const_val: Option(Value),
+};
+
+type StagedCallInput = struct {
+    args: Array(StagedCallArg),
+    arg_locs: Array(Loc),
+    decls: Dict(OpaqueTypeDecl),
+    call_loc: Loc,
+};
+
+type StagedCallOutput = struct {
+    result_type: TypeData,
+    plan: Value,
+};
+```
+
+Stage 0 插件函数签名固定为：
+
+`Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic)`
+
+- 当调用实参为静态类型引用（如 `from(User)` 中的 `User`）时：`is_type = True`，`ty` 为被引用类型，`const_val = None`（运行期向 `runtime_fn` 传 `Value::None`）。
+- 当调用实参为普通值表达式时：`is_type = False`，`ty` 为其 Stage 1 静态类型（必须为 ground 类型，允许结构内含可传递的 `TypeId` 经由 `decls` 透明化）；若实参可静态折叠为 `Value` 常量（字面量、`Value::*` 构造或 `@type` 符号），`const_val = Some(val)`，否则为 `None`。
+
+### 2. Stage 1 声明与调用（零语法改动）
+
+```telora
+use std::meta as meta;
+
+def from_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) { ... };
+
+@meta::staged_fn("query_meta/lib:from", from_rt, { DateTimeUtc: DateTimeUtc, Table: Table })
+pub type from = meta::StagedFn;
+
+@meta::staged_fn("query_meta/lib:project", project_rt, { DateTimeUtc: DateTimeUtc, Table: Table })
+pub type project = meta::StagedFn;
+```
+
+调用侧直接兼容普通函数调用与 `|>` 管道：
+
+```telora
+from(User)
+    |> filter_gt("age", min_age)
+    |> take(2)
+    |> project(["id", "name", "created_at"])
+    |> execute(db_rows)
+```
+
+### 3. 编译期冻结与运行期信任边界
+
+1. 编译期类型检查阶段：`Solver` 将 `from(...)` 等 `@meta::staged_fn` 调用降为 `StagedCallInput`，调用 WasmGC Stage 0 插件并缓存结果；将 `StagedCallOutput.result_type` 经与 Phase A 相同的词汇表/不透明句柄校验规则物化为该调用节点的静态返回类型（匿名 `Record` 同步记入 `Mir::computed_record_types`），并将 `StagedCallOutput.plan` 冻结进 `Mir::staged_calls`。
+2. 运行期 WasmGC 代码生成阶段：对每个冻结的 `StagedCallRecord`，编译器在 WasmGC 内构造常量 `plan: Value`，将所有实参编码为 `Array(Value)`（类型实参传 `Value::None`），调用对应的 `runtime_fn(plan, args)`，并通过 `Special::Decode(Value, result_type)` 将返回的 `Value` 解码回 Stage 1 静态类型；若 `runtime_fn` 返回违背 `result_type` 的数据，则在运行期边界触发 blame 错误。

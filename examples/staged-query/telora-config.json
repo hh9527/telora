@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "members": [
+    "plugins",
+    "app"
+  ],
+  "runtime": {
+    "initializationFuel": 200000,
+    "requestFuel": 200000,
+    "memoryLimit": 256
+  }
+}

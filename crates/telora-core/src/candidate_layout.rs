@@ -157,6 +157,7 @@ fn constructor_name(c: &T) -> &'static str {
         T::Unchecked => "Unchecked",
         T::TypeFunction(_) => "TypeFunction",
         T::StagedTypeFn(_) => "StagedTypeFn",
+        T::StagedFn(_) => "StagedFn",
         T::TypeIndex(_) => "TypeIndex",
         T::Nominal(_) => "Nominal",
         T::Native(_) => "Native",
@@ -184,6 +185,7 @@ fn compile_time(c: &T) -> bool {
             | T::Namespace(_)
             | T::TypeFunction(_)
             | T::StagedTypeFn(_)
+            | T::StagedFn(_)
             | T::TypeIndex(_)
             | T::TypeList
             | T::Bound(_)

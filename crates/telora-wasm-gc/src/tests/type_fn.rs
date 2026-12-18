@@ -143,11 +143,11 @@ def infer_table: Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnos
 pub use self::{ pick, option_field, bad_dup_record, bad_unknown_named, infer_query, infer_table };
 "#;
 
-fn test_engine() -> GcEngine {
+pub(super) fn test_engine() -> GcEngine {
     GcEngine::new(GcRuntimeConfig::default()).expect("engine")
 }
 
-fn compile_with_type_fn(
+pub(super) fn compile_with_type_fn(
     engine: &GcEngine,
     sources: BTreeMap<String, String>,
     root_module: &str,

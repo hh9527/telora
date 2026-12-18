@@ -15,6 +15,7 @@ use wasmtime::{Module, Trap};
 mod auto_impl;
 mod bench_type_structure;
 mod core_lang;
+mod staged_fn;
 mod testing;
 mod transform;
 mod type_fn;

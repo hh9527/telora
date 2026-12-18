@@ -539,7 +539,9 @@ impl<'a> Emitter<'a> {
             }
             let roles: &[Role] = match self.mir.hir[node.index()].kind {
                 HirKind::Call => {
-                    self.tail_calls.insert(node);
+                    if !self.mir.staged_calls.contains_key(&node) {
+                        self.tail_calls.insert(node);
+                    }
                     continue;
                 }
                 HirKind::Block => &[Role::Result],
