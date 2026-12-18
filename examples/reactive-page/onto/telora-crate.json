@@ -1,0 +1,7 @@
+{
+  "name": "onto",
+  "dependencies": [],
+  "metaDependencies": [
+    "onto_meta"
+  ]
+}

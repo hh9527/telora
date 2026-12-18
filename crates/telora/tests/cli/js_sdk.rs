@@ -317,3 +317,191 @@ try {{
         "expected inline source map stack in Node 24, got:\n{inline_stack}"
     );
 }
+
+#[test]
+fn reactive_page_digest_early_cutoff_and_pagination_e2e() {
+    let example_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/reactive-page")
+        .canonicalize()
+        .unwrap();
+    let dir = tempfile::TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::copy(
+        example_root.join("telora-config.json"),
+        ws.join("telora-config.json"),
+    )
+    .unwrap();
+    fs::copy(
+        example_root.join("telora-lock.json"),
+        ws.join("telora-lock.json"),
+    )
+    .unwrap();
+    copy_dir_recursive(&example_root.join("onto_meta"), &ws.join("onto_meta"));
+    copy_dir_recursive(&example_root.join("onto"), &ws.join("onto"));
+    copy_dir_recursive(&example_root.join("model_foo"), &ws.join("model_foo"));
+
+    let sdk_path = dir.path().join("reactive-model.wasm");
+    let build = telora(&ws.join("model_foo"))
+        .args(["build", "--sdk", "model_foo", "-o", sdk_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build --sdk model_foo failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let server_js_url = format!(
+        "file://{}",
+        example_root.join("server.mjs").to_str().unwrap()
+    );
+    let plan_src = fs::read_to_string(example_root.join("plan.telora")).unwrap();
+    let bad_src = plan_src.replace("\"active\"", "\"bogus\"");
+    let driver = format!(
+        r#"
+import {{ createApp }} from {server_url_json};
+const app = createApp({{ sdkPath: {sdk_json} }});
+try {{
+  const bad = await app.handleRequest("POST", "/api/plans/submit", {{ source: {bad_json}, name: "bad.telora" }});
+  const ok = await app.handleRequest("POST", "/api/plans/submit", {{ source: {plan_json}, name: "plan.telora" }});
+  if (ok.status !== 200) throw new Error("submit failed: " + JSON.stringify(ok));
+  const id = ok.body.planId;
+  const htmlRes = await app.handleRequest("GET", ok.body.url);
+  const page2 = await app.handleRequest("POST", `/api/pages/${{id}}/eval`, {{
+    ui: {{ min_amount: 100, page: {{ start: 2, window: 2 }} }},
+  }});
+  const page2Repeat = await app.handleRequest("POST", `/api/pages/${{id}}/eval`, {{
+    ui: {{ min_amount: 100, page: {{ start: 2, window: 2 }} }},
+  }});
+  const filtered = await app.handleRequest("POST", `/api/pages/${{id}}/eval`, {{
+    ui: {{ min_amount: 400, page: {{ start: 0, window: 2 }} }},
+  }});
+  const badUi = await app.handleRequest("POST", `/api/pages/${{id}}/eval`, {{
+    ui: {{ min_amount: "oops", page: {{ start: 0, window: 2 }} }},
+  }});
+  console.log(JSON.stringify({{ bad, ok, htmlStatus: htmlRes.status, page2, page2Repeat, filtered, badUi }}));
+}} finally {{
+  app.close();
+}}
+"#,
+        server_url_json = serde_json::to_string(&server_js_url).unwrap(),
+        sdk_json = serde_json::to_string(sdk_path.to_str().unwrap()).unwrap(),
+        bad_json = serde_json::to_string(&bad_src).unwrap(),
+        plan_json = serde_json::to_string(&plan_src).unwrap(),
+    );
+
+    let out = Command::new("node")
+        .env("TELORA_BIN", env!("CARGO_BIN_EXE_telora"))
+        .args([
+            "--enable-source-maps",
+            "--input-type=module",
+            "-e",
+            &driver,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node reactive-page E2E failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).expect("parse E2E JSON");
+    assert_eq!(v["bad"]["status"], serde_json::json!(400));
+    assert!(
+        v["bad"]["body"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown dimension value 'bogus'"),
+        "expected Stage 0 error, got: {}",
+        v["bad"]
+    );
+
+    // 1. Initial submit -> 2 DB queries (summary + orders), offset 0..2 of 5 active orders
+    assert_eq!(v["htmlStatus"], serde_json::json!(200));
+    assert_eq!(v["ok"]["body"]["dbCalls"], serde_json::json!(2));
+    assert_eq!(
+        v["ok"]["body"]["initial"]["assets"]["report1"]["rows"],
+        serde_json::json!([
+            { "id": "o1", "amount": 120, "created_at": 1000 },
+            { "id": "o3", "amount": 450, "created_at": 3000 },
+        ])
+    );
+    assert_eq!(
+        v["ok"]["body"]["initial"]["assets"]["report1"]["total"],
+        serde_json::json!(5)
+    );
+
+    // 2. Paginate to offset 2 -> summary SQL digest unchanged -> early cutoff (only +1 DB call!)
+    assert_eq!(v["page2"]["status"], serde_json::json!(200));
+    assert_eq!(v["page2"]["body"]["dbCalls"], serde_json::json!(3));
+    assert_eq!(
+        v["page2"]["body"]["trace"]["data"]["summary"]["cached"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        v["page2"]["body"]["trace"]["data"]["orders"]["cached"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        v["page2"]["body"]["trace"]["assets"]["report1"]["cached"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        v["page2"]["body"]["assets"]["report1"]["rows"],
+        serde_json::json!([
+            { "id": "o4", "amount": 600, "created_at": 4000 },
+            { "id": "o5", "amount": 220, "created_at": 5000 },
+        ])
+    );
+
+    // 3. Repeat identical page 2 -> 0 new DB calls, everything early-cutoff cached
+    assert_eq!(v["page2Repeat"]["body"]["dbCalls"], serde_json::json!(3));
+    assert_eq!(
+        v["page2Repeat"]["body"]["trace"]["data"]["summary"]["cached"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        v["page2Repeat"]["body"]["trace"]["data"]["orders"]["cached"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        v["page2Repeat"]["body"]["trace"]["assets"]["report1"]["cached"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        v["page2Repeat"]["body"]["trace"]["answer"]["cached"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        v["page2Repeat"]["body"]["trace"]["assets"]["report1"]["render_digest"],
+        v["page2"]["body"]["trace"]["assets"]["report1"]["render_digest"]
+    );
+
+    // 4. Filter min_amount = 400 -> summary + orders SQL digests both change -> +2 DB calls (total 5)
+    assert_eq!(v["filtered"]["body"]["dbCalls"], serde_json::json!(5));
+    assert_eq!(
+        v["filtered"]["body"]["assets"]["report1"]["total"],
+        serde_json::json!(3)
+    );
+    assert_eq!(
+        v["filtered"]["body"]["assets"]["report1"]["rows"],
+        serde_json::json!([
+            { "id": "o3", "amount": 450, "created_at": 3000 },
+            { "id": "o4", "amount": 600, "created_at": 4000 },
+        ])
+    );
+
+    // 5. Invalid UI payload caught at boundary by Telora `decode_ui`
+    assert_eq!(v["badUi"]["status"], serde_json::json!(400));
+    assert!(
+        v["badUi"]["body"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("ui decode failed"),
+        "expected decode_ui error, got: {}",
+        v["badUi"]
+    );
+}

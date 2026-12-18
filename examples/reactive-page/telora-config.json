@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "members": [
+    "onto_meta",
+    "onto",
+    "model_foo"
+  ],
+  "runtime": {
+    "initializationFuel": 500000,
+    "requestFuel": 500000,
+    "memoryLimit": 256
+  }
+}

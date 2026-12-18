@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Telora Reactive Page (Digest Early Cutoff)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    .card { border: 1px solid #d1d5db; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1rem; }
+    .controls { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 0.75rem; flex-wrap: wrap; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+    th, td { border-bottom: 1px solid #e5e7eb; padding: 0.5rem; text-align: left; }
+    button { padding: 0.4rem 0.85rem; cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .badge { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.8rem; }
+    .hit { background: #dcfce7; color: #166534; }
+    .miss { background: #fef3c7; color: #92400e; }
+    pre { background: #f3f4f6; padding: 0.75rem; border-radius: 6px; overflow: auto; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <h1>Telora Reactive Page</h1>
+  <div id="headline" class="card">Loading...</div>
+  <div class="card">
+    <div class="controls">
+      <label>Min Amount:
+        <input id="minAmount" type="number" step="50" />
+      </label>
+      <button id="applyBtn">Apply Filter</button>
+      <button id="prevBtn">Previous</button>
+      <span id="pageInfo"></span>
+      <button id="nextBtn">Next</button>
+    </div>
+    <h3 id="reportTitle"></h3>
+    <table>
+      <thead id="thead"></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h3>Digest &amp; Early-Cutoff Trace (Cumulative DB calls: <span id="dbCalls">0</span>)</h3>
+    <pre id="trace"></pre>
+  </div>
+  <script type="module">
+    const match = /^\/pages\/([^/]+)/.exec(location.pathname);
+    const pageId = match ? match[1] : "";
+    let state = null;
+
+    async function evalPage(patch) {
+      const res = await fetch(`/api/pages/${pageId}/eval`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch || {}),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        document.getElementById("trace").textContent = "Error: " + data.error;
+        return;
+      }
+      state = data;
+      render(data);
+    }
+
+    function render(data) {
+      const rep = data.assets.report1;
+      document.getElementById("headline").textContent = data.answer.headline;
+      document.getElementById("reportTitle").textContent = rep.title;
+      document.getElementById("minAmount").value = data.ui.min_amount;
+      document.getElementById("pageInfo").textContent =
+        `Offset ${rep.start}..${rep.start + rep.rows.length} / ${rep.total}`;
+      document.getElementById("prevBtn").disabled = !rep.has_prev;
+      document.getElementById("nextBtn").disabled = !rep.has_next;
+      document.getElementById("dbCalls").textContent = String(data.dbCalls);
+
+      document.getElementById("thead").innerHTML =
+        "<tr>" + rep.columns.map((c) => `<th>${c}</th>`).join("") + "</tr>";
+      document.getElementById("tbody").innerHTML = rep.rows
+        .map((r) => "<tr>" + rep.columns.map((c) => `<td>${r[c]}</td>`).join("") + "</tr>")
+        .join("");
+
+      document.getElementById("trace").textContent = JSON.stringify(data.trace, null, 2);
+    }
+
+    document.getElementById("applyBtn").onclick = () => {
+      const min = Number(document.getElementById("minAmount").value);
+      evalPage({ ui: { ...state.ui, min_amount: min, page: { ...state.ui.page, start: 0 } } });
+    };
+    document.getElementById("prevBtn").onclick = () => {
+      const p = state.ui.page;
+      evalPage({ ui: { ...state.ui, page: { ...p, start: Math.max(0, p.start - p.window) } } });
+    };
+    document.getElementById("nextBtn").onclick = () => {
+      const p = state.ui.page;
+      evalPage({ ui: { ...state.ui, page: { ...p, start: p.start + p.window } } });
+    };
+
+    evalPage({});
+  </script>
+</body>
+</html>

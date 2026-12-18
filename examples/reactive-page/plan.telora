@@ -1,0 +1,158 @@
+use std::array as array;
+use std::blame as blame;
+use std::json as json;
+use model_foo::{
+    SqlQuery,
+    from_dataset,
+    filter_dim,
+    filter_min_amount,
+    project,
+    limit_offset,
+    to_sql,
+    count_sql,
+};
+
+type Context = struct {
+    tz: String,
+    at: Int,
+};
+
+type PageWindow = struct {
+    start: Int,
+    window: Int,
+};
+
+type Ui = struct {
+    min_amount: Int,
+    page: PageWindow,
+};
+
+type SummaryRow = struct {
+    total: Int,
+};
+
+type OrderRow = struct {
+    id: String,
+    amount: Int,
+    created_at: Int,
+};
+
+type QueryScope = struct {
+    context: Context,
+    ui: Ui,
+};
+
+type DataValues = struct {
+    summary: SummaryRow,
+    orders: Array(OrderRow),
+};
+
+type ReportView = struct {
+    title: String,
+    columns: Array(String),
+    rows: Array(OrderRow),
+    start: Int,
+    window: Int,
+    total: Int,
+    has_prev: Bool,
+    has_next: Bool,
+};
+
+type AssetValues = struct {
+    report1: ReportView,
+};
+
+type AnswerView = struct {
+    headline: String,
+    report_title: String,
+    showing: Int,
+    total: Int,
+};
+
+type RenderScope = struct {
+    context: Context,
+    ui: Ui,
+    data: DataValues,
+    assets: AssetValues,
+};
+
+type DataNodes = struct {
+    summary: Fn(QueryScope) -> SqlQuery,
+    orders: Fn(QueryScope) -> SqlQuery,
+};
+
+type AssetNodes = struct {
+    report1: Fn(RenderScope) -> ReportView,
+};
+
+type PageModule = struct {
+    context: Context,
+    ui: Ui,
+    data: DataNodes,
+    assets: AssetNodes,
+    answer: Fn(RenderScope) -> AnswerView,
+};
+
+pub def m: PageModule = {
+    context: { tz: "US/New_York", at: 1700000000000 },
+    ui: { min_amount: 100, page: { start: 0, window: 2 } },
+    data: {
+        summary: fn(s) {
+            from_dataset("orders")
+                |> filter_dim\(_, "status", "active")
+                |> filter_min_amount\(_, s.ui.min_amount)
+                |> count_sql\(_)
+        },
+        orders: fn(s) {
+            from_dataset("orders")
+                |> filter_dim\(_, "status", "active")
+                |> filter_min_amount\(_, s.ui.min_amount)
+                |> project\(_, ["id", "amount", "created_at"])
+                |> limit_offset\(_, s.ui.page.start, s.ui.page.window)
+                |> to_sql\(_)
+        },
+    },
+    assets: {
+        report1: fn(s) {
+            let total = s.data.summary.total;
+            let start = s.ui.page.start;
+            let window = s.ui.page.window;
+            {
+                title: `Active Orders >= $\{s.ui.min_amount} (\{s.context.tz})`,
+                columns: ["id", "amount", "created_at"],
+                rows: s.data.orders,
+                start: start,
+                window: window,
+                total: total,
+                has_prev: start > 0,
+                has_next: start + array::length(s.data.orders) < total,
+            }
+        },
+    },
+    answer: fn(s) {
+        let rep = s.assets.report1;
+        let showing = array::length(rep.rows);
+        {
+            headline: `Showing \{showing} of \{rep.total} active orders (offset \{rep.start})`,
+            report_title: rep.title,
+            showing: showing,
+            total: rep.total,
+        }
+    },
+};
+
+pub def decode_context: Fn(String) -> Result(Context, blame::BlameError) = fn(raw) {
+    json::decode@[Context](raw)
+};
+
+pub def decode_ui: Fn(String) -> Result(Ui, blame::BlameError) = fn(raw) {
+    json::decode@[Ui](raw)
+};
+
+pub def decode_summary: Fn(String) -> Result(SummaryRow, blame::BlameError) = fn(raw) {
+    json::decode@[SummaryRow](raw)
+};
+
+pub def decode_orders: Fn(String) -> Result(Array(OrderRow), blame::BlameError) = fn(raw) {
+    json::decode@[Array(OrderRow)](raw)
+};

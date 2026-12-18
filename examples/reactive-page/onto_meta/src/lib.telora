@@ -1,0 +1,102 @@
+use std::array as array;
+use std::meta as meta;
+
+def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) = fn(
+    attrs,
+    name,
+) {
+    array::find(attrs, fn(a) { a.attr.name == name })
+};
+
+def string_arg: Fn(meta::AttrInstance, Int) -> Option(String) = fn(attr, idx) {
+    match array::get(attr.args, idx) {
+        Some(meta::AttrArg::String(s)) => Some(s),
+        _ => None,
+    }
+};
+
+def expand_dimension: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    match input.target.kind {
+        meta::TypeKind::Enum => {
+            let empty_sym: meta::Sym = { module: "", name: "" };
+            let members = array::map(input.target.variants, fn(v) {
+                let wire = match find_attr(v.attrs, "rename") {
+                    Some(a) => match string_arg(a, 0) {
+                        Some(s) => s,
+                        None => v.name,
+                    },
+                    None => v.name,
+                };
+                meta::Expr::RecordLit((
+                    empty_sym,
+                    [("id", quote!($(v.name))), ("wire", quote!($(wire)))],
+                ))
+            });
+            let dim_expr = meta::Expr::RecordLit((
+                empty_sym,
+                [
+                    ("name", quote!($(input.target.sym.name))),
+                    ("members", meta::Expr::ArrayLit(members)),
+                ],
+            ));
+            let bounds: Array(meta::ImplBound) = [];
+            Ok({ bounds: bounds, methods: [{ name: "spec", body: meta::Expr::Lambda(([], dim_expr)) }] })
+        },
+        _ => Err({ message: "DimensionMeta requires an enum", loc: None }),
+    }
+};
+
+def type_ref_name: Fn(meta::TypeRef) -> String = fn(tr) {
+    match tr {
+        meta::TypeRef::Int => "Int",
+        meta::TypeRef::String => "String",
+        meta::TypeRef::Named((sym, _)) => sym.name,
+        _ => "Unknown",
+    }
+};
+
+def expand_dataset: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    match input.target.kind {
+        meta::TypeKind::Struct => {
+            let empty_sym: meta::Sym = { module: "", name: "" };
+            let ds_id = match find_attr(input.target.attrs, "dataset") {
+                Some(a) => match string_arg(a, 0) {
+                    Some(s) => s,
+                    None => input.target.sym.name,
+                },
+                None => input.target.sym.name,
+            };
+            let fields = array::map(input.target.fields, fn(f) {
+                let dim_expr = match find_attr(f.attrs, "dim_ref") {
+                    Some(a) => match string_arg(a, 0) {
+                        Some(d) => quote!(Some($(d))),
+                        None => quote!(None),
+                    },
+                    None => quote!(None),
+                };
+                let ft = type_ref_name(f.ty);
+                meta::Expr::RecordLit((
+                    empty_sym,
+                    [
+                        ("name", quote!($(f.name))),
+                        ("field_type", quote!($(ft))),
+                        ("dim_ref", dim_expr),
+                    ],
+                ))
+            });
+            let ds_expr = meta::Expr::RecordLit((
+                empty_sym,
+                [("id", quote!($(ds_id))), ("fields", meta::Expr::ArrayLit(fields))],
+            ));
+            let bounds: Array(meta::ImplBound) = [];
+            Ok({ bounds: bounds, methods: [{ name: "spec", body: meta::Expr::Lambda(([], ds_expr)) }] })
+        },
+        _ => Err({ message: "DatasetMeta requires a struct", loc: None }),
+    }
+};
+
+pub use self::{ expand_dimension, expand_dataset };
