@@ -115,6 +115,8 @@ export function createWasmModelHost({ teloraBin = process.env.TELORA_BIN || "tel
         source,
         exports: opts.exports || [],
         module: opts.module ?? null,
+        source_map: opts.sourceMap ?? "none",
+        source_name: opts.sourceName ?? null,
       });
     },
     check(source, opts = {}) {

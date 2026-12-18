@@ -1,4 +1,7 @@
-use crate::{CompiledJsExport, CompiledJsModule, compile_export, compile_exports};
+use crate::{
+    CompileJsOptions, CompiledJsExport, CompiledJsModule, SourceMapMode, compile_export,
+    compile_exports, compile_exports_with_options,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Write},
@@ -45,7 +48,11 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn compile_single_source_js(source: &str, export_name: &str) -> CompiledJsModule {
+fn compile_single_source_js_with(
+    source: &str,
+    export_name: &str,
+    options: &CompileJsOptions,
+) -> crate::CompiledJsBundle {
     let mut inventory = Vec::new();
     let mut texts = BTreeMap::new();
     for &(name, text) in BUILTINS {
@@ -101,7 +108,16 @@ fn compile_single_source_js(source: &str, export_name: &str) -> CompiledJsModule
         .find(|s| mir.symbols[s.index()].name == export_name)
         .unwrap_or_else(|| panic!("missing export {export_name}"));
     let exe = sealed.seal_export(sym).expect("seal export");
-    compile_export(&exe).expect("compile_export js")
+    compile_exports_with_options(&[(export_name, &exe)], options).expect("compile_export js")
+}
+
+fn compile_single_source_js(source: &str, export_name: &str) -> CompiledJsModule {
+    let bundle = compile_single_source_js_with(source, export_name, &CompileJsOptions::default());
+    CompiledJsModule {
+        source: bundle.source,
+        export_name: export_name.to_owned(),
+        is_function: bundle.exports[0].is_function,
+    }
 }
 
 fn eval_js_with_bridge(
@@ -1264,5 +1280,67 @@ pub def paginate: Fn(Int, Int) -> PageResult = fn(min_amount, page) {
             "p1": { "page": 1, "total": 2, "items": [{ "id": "o1", "amount": 120 }] },
             "p2": { "page": 2, "total": 2, "items": [{ "id": "o3", "amount": 450 }] },
         })
+    );
+}
+
+#[test]
+fn inline_source_map_maps_node_stack_trace_to_telora_source() {
+    let src = "\
+def divide_by: Fn(Int) -> Int = fn(d) {
+    10 / d
+};
+
+pub def run: Fn(Int) -> Int = fn(d) {
+    divide_by(d)
+};
+";
+    let opts = CompileJsOptions {
+        source_map: SourceMapMode::Inline,
+        generated_file: None,
+        source_map_url: None,
+        root_source_name: Some("plan.telora".into()),
+    };
+    let bundle = compile_single_source_js_with(src, "run", &opts);
+    assert!(bundle.source.contains("//# sourceMappingURL=data:application/json;base64,"));
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "telora-js-inline-{}-{}.mjs",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&tmp_path, &bundle.source).expect("write inline mjs");
+    let mod_url = serde_json::to_string(&format!("file://{}", tmp_path.display())).unwrap();
+    let driver = format!(
+        r#"
+import createMod from {mod_url};
+const m = createMod({{}});
+try {{
+  m.run(0);
+}} catch (err) {{
+  console.log(err.stack || String(err));
+}}
+"#
+    );
+    let out = Command::new("node")
+        .args(["--enable-source-maps", "--input-type=module", "-e", &driver])
+        .output()
+        .expect("spawn node 24");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stack = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stack.contains("divide_by") && stack.contains("run"),
+        "expected named Telora functions in Node stack, got:\n{stack}"
+    );
+    assert!(
+        stack.contains("plan.telora:2:") && stack.contains("plan.telora:6:"),
+        "expected mapped plan.telora lines 2 and 6 in stack, got:\n{stack}"
     );
 }

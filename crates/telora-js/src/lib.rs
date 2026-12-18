@@ -6,12 +6,35 @@ mod emit_pat;
 mod layout;
 mod plan;
 mod runtime;
+mod sourcemap;
 
 #[cfg(test)]
 mod tests;
 
-use crate::{emit::Emitter, layout::JsTypeRegistry, plan::JsPlan, runtime::RUNTIME_PREAMBLE};
+use crate::{
+    emit::Emitter,
+    layout::JsTypeRegistry,
+    plan::JsPlan,
+    runtime::RUNTIME_PREAMBLE,
+    sourcemap::{EmittedLine, base64_encode, build_source_map},
+};
 use telora_core::mir::{SealedExecutable, TypeConstructor as T};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceMapMode {
+    #[default]
+    None,
+    External,
+    Inline,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CompileJsOptions {
+    pub source_map: SourceMapMode,
+    pub generated_file: Option<String>,
+    pub source_map_url: Option<String>,
+    pub root_source_name: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct CompiledJsModule {
@@ -30,6 +53,7 @@ pub struct CompiledJsExport {
 pub struct CompiledJsBundle {
     pub source: String,
     pub exports: Vec<CompiledJsExport>,
+    pub source_map: Option<String>,
 }
 
 pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledJsModule, String> {
@@ -60,6 +84,13 @@ pub fn compile_export_named(
 pub fn compile_exports(
     exports: &[(&str, &SealedExecutable<'_>)],
 ) -> Result<CompiledJsBundle, String> {
+    compile_exports_with_options(exports, &CompileJsOptions::default())
+}
+
+pub fn compile_exports_with_options(
+    exports: &[(&str, &SealedExecutable<'_>)],
+    options: &CompileJsOptions,
+) -> Result<CompiledJsBundle, String> {
     if exports.is_empty() {
         return Err("telora-js: expected at least one export".into());
     }
@@ -81,35 +112,102 @@ pub fn compile_exports(
         return_entries.push(format!("[{name_lit}]: {root_fn}()"));
     }
 
-    let mut sections = Vec::new();
-    sections.push(RUNTIME_PREAMBLE.trim().to_string());
+    let mut body_lines: Vec<EmittedLine> = Vec::new();
+    for line in RUNTIME_PREAMBLE.trim().lines() {
+        body_lines.push(EmittedLine {
+            text: line.to_owned(),
+            loc: None,
+        });
+    }
     if !emitter.extra_fns.is_empty() {
-        sections.push(emitter.extra_fns.join("\n"));
+        body_lines.push(EmittedLine {
+            text: String::new(),
+            loc: None,
+        });
+        for block in &emitter.extra_fns {
+            for line in block.lines() {
+                body_lines.push(EmittedLine {
+                    text: line.to_owned(),
+                    loc: None,
+                });
+            }
+        }
     }
     if !emitter.demands.is_empty() {
-        sections.push(emitter.demands.join("\n"));
+        body_lines.push(EmittedLine {
+            text: String::new(),
+            loc: None,
+        });
+        body_lines.extend(emitter.demands);
     }
-    sections.push(format!("return {{ {} }};", return_entries.join(", ")));
+    body_lines.push(EmittedLine {
+        text: String::new(),
+        loc: None,
+    });
+    body_lines.push(EmittedLine {
+        text: format!("return {{ {} }};", return_entries.join(", ")),
+        loc: None,
+    });
 
-    let body = sections
-        .join("\n\n")
-        .lines()
-        .map(|l| {
-            if l.is_empty() {
-                String::new()
-            } else {
-                format!("  {l}")
-            }
-        })
+    let mut all_lines = Vec::with_capacity(body_lines.len() + 4);
+    all_lines.push(EmittedLine {
+        text: "export function createModule(ctx = {}) {".into(),
+        loc: None,
+    });
+    for mut line in body_lines {
+        if !line.text.is_empty() {
+            line.text.insert_str(0, "  ");
+        }
+        all_lines.push(line);
+    }
+    all_lines.push(EmittedLine {
+        text: "}".into(),
+        loc: None,
+    });
+    all_lines.push(EmittedLine {
+        text: "export default createModule;".into(),
+        loc: None,
+    });
+
+    let mut source = all_lines
+        .iter()
+        .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    source.push('\n');
 
-    let source = format!(
-        "export function createModule(ctx = {{}}) {{\n{body}\n}}\nexport default createModule;\n"
-    );
+    let source_map = if options.source_map == SourceMapMode::None {
+        None
+    } else {
+        let root_source_id = mir.hir[plan.roots[0].1.node.index()].location.source;
+        let map_json = build_source_map(
+            mir,
+            &all_lines,
+            options.generated_file.as_deref(),
+            Some(root_source_id),
+            options.root_source_name.as_deref(),
+        );
+        match options.source_map {
+            SourceMapMode::None => None,
+            SourceMapMode::External => {
+                if let Some(url) = &options.source_map_url {
+                    source.push_str(&format!("//# sourceMappingURL={url}\n"));
+                }
+                Some(map_json)
+            }
+            SourceMapMode::Inline => {
+                let encoded = base64_encode(map_json.as_bytes());
+                source.push_str(&format!(
+                    "//# sourceMappingURL=data:application/json;base64,{encoded}\n"
+                ));
+                Some(map_json)
+            }
+        }
+    };
 
     Ok(CompiledJsBundle {
         source,
         exports: export_meta,
+        source_map,
     })
 }

@@ -109,8 +109,13 @@ impl Emitter<'_> {
         let start_idx = self.stmts.len();
         self.emit_pattern_check(pat, val, ok, &mut decls)?;
         if !decls.is_empty() {
-            self.stmts
-                .insert(start_idx, format!("let {};", decls.join(", ")));
+            self.stmts.insert(
+                start_idx,
+                crate::sourcemap::EmittedLine {
+                    text: format!("let {};", decls.join(", ")),
+                    loc: self.cur_loc,
+                },
+            );
         }
         Ok(())
     }

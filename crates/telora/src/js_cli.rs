@@ -1,5 +1,5 @@
 //! JS backend CLI commands (`compile-js` and `sdk-host`).
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -7,8 +7,37 @@ use std::{
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
 };
-use telora_js::{CompiledJsBundle, compile_exports};
+use telora_js::{
+    CompileJsOptions, CompiledJsBundle, SourceMapMode, compile_exports_with_options,
+};
 use telora_wasm_gc::sdk_host::SdkHost;
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq)]
+enum CliSourceMap {
+    #[default]
+    None,
+    External,
+    Inline,
+}
+
+impl From<CliSourceMap> for SourceMapMode {
+    fn from(mode: CliSourceMap) -> Self {
+        match mode {
+            CliSourceMap::None => SourceMapMode::None,
+            CliSourceMap::External => SourceMapMode::External,
+            CliSourceMap::Inline => SourceMapMode::Inline,
+        }
+    }
+}
+
+fn parse_source_map_mode(raw: Option<&str>) -> Result<SourceMapMode, String> {
+    match raw {
+        None | Some("none") => Ok(SourceMapMode::None),
+        Some("external") => Ok(SourceMapMode::External),
+        Some("inline") => Ok(SourceMapMode::Inline),
+        Some(other) => Err(format!("unknown source_map mode {other:?} (expected none, external, or inline)")),
+    }
+}
 
 #[derive(Args)]
 pub struct CompileJsArgs {
@@ -27,6 +56,9 @@ pub struct CompileJsArgs {
     /// Logical root module ID (e.g. `plan/main`).
     #[arg(long, value_name = "MODULE")]
     module: Option<String>,
+    /// Emit Source Map v3 (`none`, `external` writes `<output>.map`, `inline` embeds base64).
+    #[arg(long = "source-map", value_enum, num_args = 0..=1, default_missing_value = "external")]
+    source_map: Option<CliSourceMap>,
 }
 
 #[derive(Args)]
@@ -50,6 +82,10 @@ enum HostRequest {
         #[serde(default)]
         exports: Vec<String>,
         module: Option<String>,
+        #[serde(default)]
+        source_map: Option<String>,
+        #[serde(default)]
+        source_name: Option<String>,
     },
     Check {
         source: String,
@@ -95,17 +131,38 @@ fn compile_with_host(
     root_module: &str,
     source: &str,
     exports: &[String],
+    options: &CompileJsOptions,
 ) -> Result<CompiledJsBundle, String> {
     host.compile_transient_exports_with(root_module, source, exports, |sealed| {
         let refs: Vec<(&str, &telora_core::mir::SealedExecutable<'_>)> =
             sealed.iter().map(|(n, exe)| (*n, exe)).collect();
-        compile_exports(&refs)
+        compile_exports_with_options(&refs, options)
     })
 }
 
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn compile_js(args: CompileJsArgs) -> Result<i32, String> {
+    let mode = args.source_map.unwrap_or(CliSourceMap::None);
+    if mode == CliSourceMap::External && args.output.is_none() {
+        return Err(
+            "--source-map=external requires -o/--output <FILE> (use --source-map=inline for stdout)"
+                .into(),
+        );
+    }
+
     let mut host = load_host(&args.sdk)?;
-    let source = if args.input == Path::new("-") {
+    let is_stdin = args.input == Path::new("-");
+    let source = if is_stdin {
         let mut buf = String::new();
         io::stdin()
             .read_to_string(&mut buf)
@@ -117,20 +174,50 @@ pub fn compile_js(args: CompileJsArgs) -> Result<i32, String> {
     };
     let root_module = derive_root_module(
         args.module.as_deref(),
-        (args.input != Path::new("-")).then_some(args.input.as_path()),
+        (!is_stdin).then_some(args.input.as_path()),
         &host.metadata().crate_name,
     );
-    let bundle = compile_with_host(&mut host, &root_module, &source, &args.exports)?;
+
+    let root_source_name = if is_stdin {
+        Some("<stdin>".to_owned())
+    } else {
+        args.input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_owned())
+            .or_else(|| Some(args.input.display().to_string()))
+    };
+
+    let map_path = args.output.as_ref().map(|p| {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(".map");
+        PathBuf::from(os)
+    });
+    let options = CompileJsOptions {
+        source_map: mode.into(),
+        generated_file: args
+            .output
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_owned()),
+        source_map_url: map_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_owned()),
+        root_source_name,
+    };
+
+    let bundle = compile_with_host(&mut host, &root_module, &source, &args.exports, &options)?;
 
     if let Some(out_path) = &args.output {
-        let parent = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-        file.write_all(bundle.source.as_bytes())
-            .map_err(|e| e.to_string())?;
-        file.persist(out_path).map_err(|e| e.to_string())?;
+        write_atomic_file(out_path, bundle.source.as_bytes())?;
+        if mode == CliSourceMap::External
+            && let (Some(mp), Some(map_json)) = (&map_path, &bundle.source_map)
+        {
+            write_atomic_file(mp, map_json.as_bytes())?;
+        }
     } else {
         let mut stdout = io::stdout().lock();
         stdout
@@ -198,9 +285,20 @@ fn handle_host_line(host: &mut SdkHost, line: &str) -> serde_json::Value {
             source,
             exports,
             module,
+            source_map,
+            source_name,
         } => {
+            let mode = match parse_source_map_mode(source_map.as_deref()) {
+                Ok(m) => m,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
             let root = derive_root_module(module.as_deref(), None, &host.metadata().crate_name);
-            match compile_with_host(host, &root, &source, &exports) {
+            let options = CompileJsOptions {
+                source_map: mode,
+                root_source_name: source_name,
+                ..CompileJsOptions::default()
+            };
+            match compile_with_host(host, &root, &source, &exports, &options) {
                 Ok(bundle) => {
                     let exports: Vec<ExportMeta<'_>> = bundle
                         .exports
@@ -215,6 +313,7 @@ fn handle_host_line(host: &mut SdkHost, line: &str) -> serde_json::Value {
                         "result": {
                             "source": bundle.source,
                             "exports": exports,
+                            "source_map": bundle.source_map,
                         }
                     })
                 }

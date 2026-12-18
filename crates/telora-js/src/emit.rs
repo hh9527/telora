@@ -2,6 +2,7 @@
 use crate::{
     layout::{JsTypeKind, JsTypeRegistry},
     plan::{JsKey, JsPlan, child, children_with_role, enum_selection, symbol},
+    sourcemap::EmittedLine,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::{
@@ -9,6 +10,7 @@ use telora_core::{
         GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ModuleKind, PropertySite, Role,
         StagedRuntimeTarget, SymbolId, TypeConstructor as T, TypeId,
     },
+    source::Location,
     syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
 };
 
@@ -38,15 +40,53 @@ pub struct Emitter<'a> {
     pub plan: &'a JsPlan,
     pub layout: &'a JsTypeRegistry,
     pub key: JsKey,
-    pub stmts: Vec<String>,
+    pub stmts: Vec<EmittedLine>,
     pub bindings: BTreeMap<SymbolId, String>,
     pub local_instances: BTreeMap<GenericInstanceId, String>,
     pub demand_names: BTreeMap<JsKey, String>,
-    pub demands: Vec<String>,
+    pub demands: Vec<EmittedLine>,
     pub extra_fns: Vec<String>,
     pub encoded_codecs: BTreeSet<TypeId>,
     pub decoded_codecs: BTreeSet<TypeId>,
     pub next_tmp: u32,
+    pub cur_loc: Option<Location>,
+    pub pending_fn_name: Option<String>,
+}
+
+fn push_indented(dst: &mut Vec<EmittedLine>, lines: Vec<EmittedLine>) {
+    for mut line in lines {
+        if !line.text.is_empty() {
+            line.text.insert_str(0, "  ");
+        }
+        dst.push(line);
+    }
+}
+
+fn sanitize_js_ident(name: &str) -> Option<String> {
+    const RESERVED: &[&str] = &[
+        "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+        "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false",
+        "finally", "for", "function", "if", "implements", "import", "in", "instanceof",
+        "interface", "let", "new", "null", "package", "private", "protected", "public",
+        "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof",
+        "var", "void", "while", "with", "yield",
+    ];
+    if name.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for (i, ch) in name.chars().enumerate() {
+        let valid = if i == 0 {
+            ch.is_ascii_alphabetic() || ch == '_' || ch == '$'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+        };
+        out.push(if valid { ch } else { '_' });
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) || RESERVED.contains(&out.as_str()) {
+        out.insert(0, '_');
+    }
+    Some(out)
 }
 
 impl<'a> Emitter<'a> {
@@ -65,6 +105,8 @@ impl<'a> Emitter<'a> {
             encoded_codecs: BTreeSet::new(),
             decoded_codecs: BTreeSet::new(),
             next_tmp: 0,
+            cur_loc: None,
+            pending_fn_name: None,
         }
     }
 
@@ -75,7 +117,18 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn push(&mut self, stmt: String) {
-        self.stmts.push(stmt);
+        for line in stmt.lines() {
+            self.stmts.push(EmittedLine {
+                text: line.to_owned(),
+                loc: self.cur_loc,
+            });
+        }
+        if stmt.ends_with('\n') {
+            self.stmts.push(EmittedLine {
+                text: String::new(),
+                loc: self.cur_loc,
+            });
+        }
     }
 
     pub fn ty(&self, node: HirId) -> Result<TypeId, String> {
@@ -97,28 +150,38 @@ impl<'a> Emitter<'a> {
         let saved_stmts = std::mem::take(&mut self.stmts);
         let saved_bindings = self.bindings.clone();
         let saved_local = self.local_instances.clone();
+        let saved_loc = self.cur_loc;
+        let saved_fn_name = self.pending_fn_name.take();
         self.key = key;
 
         let val_expr = self.emit_expr(key.node)?;
+        self.cur_loc = None;
         self.push(format!("{name}_v = {val_expr};"));
         let body_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
 
         self.key = saved_key;
         self.bindings = saved_bindings;
         self.local_instances = saved_local;
+        self.cur_loc = saved_loc;
+        self.pending_fn_name = saved_fn_name;
 
-        let indented = body_stmts.join("\n  ");
-        self.demands.push(format!(
-            "let {name}_s = 0, {name}_v;\n\
-             function {name}() {{\n\
-             \x20 if ({name}_s === 2) return {name}_v;\n\
-             \x20 if ({name}_s === 1) __fail(\"cyclic global initialization\");\n\
-             \x20 {name}_s = 1;\n\
-             \x20 {indented}\n\
-             \x20 {name}_s = 2;\n\
-             \x20 return {name}_v;\n\
-             }}"
-        ));
+        for line in [
+            format!("let {name}_s = 0, {name}_v;"),
+            format!("function {name}() {{"),
+            format!("  if ({name}_s === 2) return {name}_v;"),
+            format!("  if ({name}_s === 1) __fail(\"cyclic global initialization\");"),
+            format!("  {name}_s = 1;"),
+        ] {
+            self.demands.push(EmittedLine { text: line, loc: None });
+        }
+        push_indented(&mut self.demands, body_stmts);
+        for line in [
+            format!("  {name}_s = 2;"),
+            format!("  return {name}_v;"),
+            "}".to_owned(),
+        ] {
+            self.demands.push(EmittedLine { text: line, loc: None });
+        }
         Ok(name)
     }
 
@@ -167,8 +230,13 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn emit_expr(&mut self, node: HirId) -> Result<String, String> {
-        let val = self.emit_raw_expr(node)?;
-        self.adjust_value(node, val)
+        let saved_loc = self.cur_loc.replace(self.mir.hir[node.index()].location);
+        let res = match self.emit_raw_expr(node) {
+            Ok(val) => self.adjust_value(node, val),
+            Err(err) => Err(err),
+        };
+        self.cur_loc = saved_loc;
+        res
     }
 
     fn emit_raw_expr(&mut self, node: HirId) -> Result<String, String> {
@@ -189,7 +257,11 @@ impl<'a> Emitter<'a> {
                         let saved_stmts = std::mem::take(&mut self.stmts);
                         self.emit_construction_check(ret_ty, PropertySite::Variant(index), "_p")?;
                         let check_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
-                        let check_body = check_stmts.join("\n");
+                        let check_body = check_stmts
+                            .into_iter()
+                            .map(|l| l.text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         let fn_var = self.fresh("ctor");
                         self.push(format!(
                             "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
@@ -212,7 +284,11 @@ impl<'a> Emitter<'a> {
                         let saved_stmts = std::mem::take(&mut self.stmts);
                         self.emit_construction_check(ret_ty, PropertySite::Type, "_p")?;
                         let check_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
-                        let check_body = check_stmts.join("\n");
+                        let check_body = check_stmts
+                            .into_iter()
+                            .map(|l| l.text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         let fn_var = self.fresh("new");
                         self.push(format!(
                             "const {fn_var} = (_p) => {{ {check_body} return _p; }};"
@@ -764,7 +840,20 @@ impl<'a> Emitter<'a> {
         if !matches!(kind, BindingKind::Let | BindingKind::Def | BindingKind::Impl) {
             return Err(format!("telora-js: unsupported binding {kind:?}"));
         }
-        let val = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+        let val_node = child(self.mir, node, Role::Value)?;
+        let mut is_closure_rhs = val_node;
+        while matches!(self.mir.hir[is_closure_rhs.index()].kind, HirKind::TypeAscription) {
+            is_closure_rhs = child(self.mir, is_closure_rhs, Role::Value)?;
+        }
+        let saved_fn_name = self.pending_fn_name.take();
+        if matches!(self.mir.hir[is_closure_rhs.index()].kind, HirKind::Closure)
+            && let Some(sym) = self.mir.hir_symbols[node.index()]
+        {
+            self.pending_fn_name = Some(self.mir.symbols[sym.index()].name.clone());
+        }
+        let val_res = self.emit_expr(val_node);
+        self.pending_fn_name = saved_fn_name;
+        let val = val_res?;
         if let Some(sym) = self.mir.hir_symbols[node.index()] {
             if predeclared.contains(&sym) {
                 let target = self.bindings[&sym].clone();
@@ -821,9 +910,11 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_closure(&mut self, node: HirId) -> Result<String, String> {
+        let fn_hint = self.pending_fn_name.take();
         let params = children_with_role(self.mir, node, Role::Parameter);
         let saved_stmts = std::mem::take(&mut self.stmts);
         let saved_bindings = self.bindings.clone();
+        let saved_fn_name = self.pending_fn_name.take();
 
         let mut pnames = Vec::with_capacity(params.len());
         for pnode in params {
@@ -839,13 +930,20 @@ impl<'a> Emitter<'a> {
         self.push(format!("return {ret};"));
         let body_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
         self.bindings = saved_bindings;
+        self.pending_fn_name = saved_fn_name;
 
         let fn_var = self.fresh("fn");
-        let indented = body_stmts.join("\n  ");
-        self.push(format!(
-            "const {fn_var} = ({}) => {{\n  {indented}\n}};",
-            pnames.join(", ")
-        ));
+        let params_str = pnames.join(", ");
+        let header = match fn_hint.and_then(|n| sanitize_js_ident(&n)) {
+            Some(js_name) => format!("const {fn_var} = function {js_name}({params_str}) {{"),
+            None => format!("const {fn_var} = ({params_str}) => {{"),
+        };
+        self.push(header);
+        push_indented(&mut self.stmts, body_stmts);
+        self.stmts.push(EmittedLine {
+            text: "};".into(),
+            loc: None,
+        });
         Ok(fn_var)
     }
 
