@@ -1,0 +1,976 @@
+//! Statement-oriented JS AST/HIR code emitter.
+use crate::{
+    layout::{JsTypeKind, JsTypeRegistry},
+    plan::{JsKey, JsPlan, child, children_with_role, enum_selection, symbol},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use telora_core::{
+    mir::{
+        GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ModuleKind, PropertySite, Role,
+        StagedRuntimeTarget, SymbolId, TypeConstructor as T, TypeId,
+    },
+    syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
+};
+
+pub fn format_js_float(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".into()
+    } else if f.is_infinite() {
+        if f.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        }
+    } else if f == 0.0 && f.is_sign_negative() {
+        "-0".into()
+    } else {
+        let s = f.to_string();
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    }
+}
+
+pub struct Emitter<'a> {
+    pub mir: &'a Mir,
+    pub plan: &'a JsPlan,
+    pub layout: &'a JsTypeRegistry,
+    pub key: JsKey,
+    pub stmts: Vec<String>,
+    pub bindings: BTreeMap<SymbolId, String>,
+    pub local_instances: BTreeMap<GenericInstanceId, String>,
+    pub demand_names: BTreeMap<JsKey, String>,
+    pub demands: Vec<String>,
+    pub extra_fns: Vec<String>,
+    pub encoded_codecs: BTreeSet<TypeId>,
+    pub decoded_codecs: BTreeSet<TypeId>,
+    pub next_tmp: u32,
+}
+
+impl<'a> Emitter<'a> {
+    pub fn new(mir: &'a Mir, plan: &'a JsPlan, layout: &'a JsTypeRegistry) -> Self {
+        Self {
+            mir,
+            plan,
+            layout,
+            key: plan.root,
+            stmts: Vec::new(),
+            bindings: BTreeMap::new(),
+            local_instances: BTreeMap::new(),
+            demand_names: BTreeMap::new(),
+            demands: Vec::new(),
+            extra_fns: Vec::new(),
+            encoded_codecs: BTreeSet::new(),
+            decoded_codecs: BTreeSet::new(),
+            next_tmp: 0,
+        }
+    }
+
+    pub fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.next_tmp;
+        self.next_tmp += 1;
+        format!("_{prefix}{id}")
+    }
+
+    pub fn push(&mut self, stmt: String) {
+        self.stmts.push(stmt);
+    }
+
+    pub fn ty(&self, node: HirId) -> Result<TypeId, String> {
+        self.key.ty(self.mir, node)
+    }
+
+    pub fn effective_ty(&self, node: HirId) -> Result<TypeId, String> {
+        self.key.effective_ty(self.mir, node)
+    }
+
+    pub fn demand_name(&mut self, key: JsKey, hint: &str) -> Result<String, String> {
+        if let Some(existing) = self.demand_names.get(&key) {
+            return Ok(existing.clone());
+        }
+        let name = self.fresh(hint);
+        self.demand_names.insert(key, name.clone());
+
+        let saved_key = self.key;
+        let saved_stmts = std::mem::take(&mut self.stmts);
+        let saved_bindings = self.bindings.clone();
+        let saved_local = self.local_instances.clone();
+        self.key = key;
+
+        let val_expr = self.emit_expr(key.node)?;
+        self.push(format!("{name}_v = {val_expr};"));
+        let body_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+
+        self.key = saved_key;
+        self.bindings = saved_bindings;
+        self.local_instances = saved_local;
+
+        let indented = body_stmts.join("\n  ");
+        self.demands.push(format!(
+            "let {name}_s = 0, {name}_v;\n\
+             function {name}() {{\n\
+             \x20 if ({name}_s === 2) return {name}_v;\n\
+             \x20 if ({name}_s === 1) __fail(\"cyclic global initialization\");\n\
+             \x20 {name}_s = 1;\n\
+             \x20 {indented}\n\
+             \x20 {name}_s = 2;\n\
+             \x20 return {name}_v;\n\
+             }}"
+        ));
+        Ok(name)
+    }
+
+    pub fn emit_root(&mut self) -> Result<String, String> {
+        self.demand_name(self.plan.root, "_root")
+    }
+
+    pub fn emit_construction_check(
+        &mut self,
+        owner: TypeId,
+        site: PropertySite,
+        val_expr: &str,
+    ) -> Result<(), String> {
+        let matching: Vec<(usize, JsKey)> = self
+            .plan
+            .checks
+            .iter()
+            .filter_map(|(&idx, &key)| {
+                let chk = &self.mir.construction_checks[idx];
+                (chk.owner == owner && chk.site == site).then_some((idx, key))
+            })
+            .collect();
+        for (idx, key) in matching {
+            let demand = self.demand_name(key, &format!("chk{idx}"))?;
+            let cr = self.fresh("cr");
+            self.push(format!(
+                "const {cr} = ({demand}())({val_expr});\n\
+                 if ({cr}.tag === \"Err\") __fail(String({cr}.value?.__blame ?? {cr}.value));"
+            ));
+        }
+        Ok(())
+    }
+
+    fn adjust_value(&mut self, node: HirId, val_expr: String) -> Result<String, String> {
+        if self.mir.value_adjustments[node.index()].is_some() {
+            let target = self.effective_ty(node)?;
+            self.emit_construction_check(target, PropertySite::Type, &val_expr)?;
+        }
+        Ok(val_expr)
+    }
+
+    pub fn emit_expr(&mut self, node: HirId) -> Result<String, String> {
+        let val = self.emit_raw_expr(node)?;
+        self.adjust_value(node, val)
+    }
+
+    fn emit_raw_expr(&mut self, node: HirId) -> Result<String, String> {
+        if let Some(sel) = enum_selection(self.mir, node) {
+            match sel {
+                MemberSelection::Boolean(v) => {
+                    return Ok(if v { "true" } else { "false" }.into());
+                }
+                MemberSelection::EnumVariant { index } => {
+                    let ty = self.ty(node)?;
+                    if self.mir.types[ty.index()].constructor == T::Function {
+                        let ret_ty = *self.mir.types[ty.index()]
+                            .arguments
+                            .last()
+                            .ok_or("telora-js: constructor lacks return type")?;
+                        let vname = self.layout.info(ret_ty).variant_names[index as usize].clone();
+                        let vlit = serde_json::to_string(&vname).unwrap();
+                        let saved_stmts = std::mem::take(&mut self.stmts);
+                        self.emit_construction_check(ret_ty, PropertySite::Variant(index), "_p")?;
+                        let check_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+                        let check_body = check_stmts.join("\n");
+                        let fn_var = self.fresh("ctor");
+                        self.push(format!(
+                            "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
+                        ));
+                        return Ok(fn_var);
+                    }
+                    let eff = self.effective_ty(node)?;
+                    let vname = self.layout.info(eff).variant_names[index as usize].clone();
+                    let vlit = serde_json::to_string(&vname).unwrap();
+                    self.emit_construction_check(eff, PropertySite::Variant(index), "null")?;
+                    return Ok(format!("{{ tag: {vlit} }}"));
+                }
+                MemberSelection::NewtypeConstructor => {
+                    let ty = self.ty(node)?;
+                    if self.mir.types[ty.index()].constructor == T::Function {
+                        let ret_ty = *self.mir.types[ty.index()]
+                            .arguments
+                            .last()
+                            .ok_or("telora-js: constructor lacks return type")?;
+                        let saved_stmts = std::mem::take(&mut self.stmts);
+                        self.emit_construction_check(ret_ty, PropertySite::Type, "_p")?;
+                        let check_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+                        let check_body = check_stmts.join("\n");
+                        let fn_var = self.fresh("new");
+                        self.push(format!(
+                            "const {fn_var} = (_p) => {{ {check_body} return _p; }};"
+                        ));
+                        return Ok(fn_var);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &self.mir.hir[node.index()].kind {
+            HirKind::Binding { kind: BindingKind::Native, .. } => self.emit_native_fn(),
+            HirKind::TypeMetadata => {
+                let ty = self.ty(node)?;
+                let shape = &self.mir.types[ty.index()];
+                if shape.constructor != T::TypeOf || shape.arguments.len() != 1 {
+                    return Err("telora-js: TypeMetadata lacks sealed TypeOf".into());
+                }
+                Ok(format!("{{ __telora_type: {} }}", shape.arguments[0].index()))
+            }
+            HirKind::Int(v) => Ok(format!("{v}")),
+            HirKind::Float(v) => Ok(format_js_float(*v)),
+            HirKind::String(s) => Ok(serde_json::to_string(s).unwrap()),
+            HirKind::Bytes(b) => {
+                let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
+                Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+            }
+            HirKind::InterpolatedString => self.emit_interpolate(node),
+            HirKind::Array => self.emit_array(node),
+            HirKind::Tuple => self.emit_tuple(node),
+            HirKind::Dict => self.emit_dict_or_record(node),
+            HirKind::FieldProjection => self.emit_field_projection(node),
+            HirKind::Binary(B::StructUpdate) => self.emit_struct_update(node),
+            HirKind::Binary(op) => self.emit_binary(node, *op),
+            HirKind::Unary(op) => self.emit_unary(node, *op),
+            HirKind::Field => self.emit_field(node),
+            HirKind::TupleProjection(idx) => self.emit_tuple_projection(node, *idx),
+            HirKind::Index => self.emit_index(node),
+            HirKind::TypeAscription => self.emit_expr(child(self.mir, node, Role::Value)?),
+            HirKind::Block => self.emit_block(node),
+            HirKind::Binding { kind, .. } => self.emit_binding(node, *kind),
+            HirKind::Variable(_) | HirKind::TypeApply => self.emit_variable_or_type_apply(node),
+            HirKind::Closure => self.emit_closure(node),
+            HirKind::Call => {
+                if self.mir.staged_calls.contains_key(&node) {
+                    self.emit_staged_call(node)
+                } else {
+                    self.emit_call(node)
+                }
+            }
+            HirKind::If => self.emit_if(node),
+            HirKind::Match => self.emit_match(node),
+            HirKind::IfLet => self.emit_if_let(node),
+            HirKind::LetElse => self.emit_let_else(node),
+            HirKind::Propagate => self.emit_propagate(node),
+            HirKind::Return => {
+                let v = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+                self.push(format!("return {v};"));
+                Ok("undefined".into())
+            }
+            HirKind::Debug { message, expression } => {
+                let v = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+                let tmp = self.fresh("dbg");
+                let msg_lit = serde_json::to_string(message).unwrap();
+                let expr_lit = serde_json::to_string(expression).unwrap();
+                self.push(format!(
+                    "const {tmp} = {v}; if (ctx && typeof ctx.onDebug === \"function\") ctx.onDebug({{ message: {msg_lit}, expr: {expr_lit}, value: {tmp} }});"
+                ));
+                Ok(tmp)
+            }
+            HirKind::Raise(action) => self.emit_raise(node, *action),
+            HirKind::Panic => self.emit_raise(node, BlameAction::Fail),
+            other => Err(format!("telora-js: unsupported expression {other:?}")),
+        }
+    }
+
+    fn emit_interpolate(&mut self, node: HirId) -> Result<String, String> {
+        let parts = children_with_role(self.mir, node, Role::Part);
+        let mut items = Vec::with_capacity(parts.len());
+        for part in parts {
+            let val = self.emit_expr(part)?;
+            let pty = self.effective_ty(part)?;
+            match self.mir.types[pty.index()].constructor {
+                T::String => items.push(val),
+                T::Native(id) if (id.module, id.slot) == (20, 1) => {
+                    items.push(format!("({val}).__fmt"));
+                }
+                _ => return Err("telora-js: interpolation part lacks String/Fmt type".into()),
+            }
+        }
+        let out = self.fresh("str");
+        let joined = if items.is_empty() {
+            "\"\"".into()
+        } else {
+            items.join(" + ")
+        };
+        self.push(format!("const {out} = {joined};"));
+        Ok(out)
+    }
+
+    fn emit_array(&mut self, node: HirId) -> Result<String, String> {
+        let items = children_with_role(self.mir, node, Role::Item);
+        let mut parts = Vec::with_capacity(items.len());
+        for item in items {
+            if matches!(self.mir.hir[item.index()].kind, HirKind::Spread) {
+                let op = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
+                parts.push(format!("...{op}"));
+            } else {
+                parts.push(self.emit_expr(item)?);
+            }
+        }
+        let arr = self.fresh("arr");
+        self.push(format!("const {arr} = [{}];", parts.join(", ")));
+        Ok(arr)
+    }
+
+    fn emit_tuple(&mut self, node: HirId) -> Result<String, String> {
+        let ty = self.effective_ty(node)?;
+        if self.layout.info(ty).kind == JsTypeKind::Unit {
+            return Ok("null".into());
+        }
+        let items = children_with_role(self.mir, node, Role::Item);
+        let mut parts = Vec::with_capacity(items.len());
+        for item in items {
+            if matches!(self.mir.hir[item.index()].kind, HirKind::Spread) {
+                let op = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
+                parts.push(format!("...{op}"));
+            } else {
+                parts.push(self.emit_expr(item)?);
+            }
+        }
+        let tup = self.fresh("tup");
+        self.push(format!("const {tup} = [{}];", parts.join(", ")));
+        Ok(tup)
+    }
+
+    fn emit_dict_or_record(&mut self, node: HirId) -> Result<String, String> {
+        let ty = self.effective_ty(node)?;
+        let kind = self.layout.info(ty).kind;
+        let fields = children_with_role(self.mir, node, Role::Field);
+        if kind == JsTypeKind::Dict {
+            let out = self.fresh("dict");
+            let mut acc: Option<String> = None;
+            let mut pairs = Vec::new();
+            for field in fields {
+                let item = child(self.mir, field, Role::Value)?;
+                if let Ok(name_node) = child(self.mir, field, Role::Name) {
+                    let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                        return Err("telora-js: dict key missing".into());
+                    };
+                    let nlit = serde_json::to_string(name).unwrap();
+                    let val = self.emit_expr(item)?;
+                    pairs.push(format!("[{nlit}, {val}]"));
+                } else {
+                    if !pairs.is_empty() {
+                        let p = format!("__dictNew([{}])", pairs.join(", "));
+                        pairs.clear();
+                        acc = Some(match acc {
+                            Some(prev) => format!("__dictMerge({prev}, {p})"),
+                            None => p,
+                        });
+                    }
+                    let spread = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
+                    acc = Some(match acc {
+                        Some(prev) => format!("__dictMerge({prev}, {spread})"),
+                        None => spread,
+                    });
+                }
+            }
+            if !pairs.is_empty() || acc.is_none() {
+                let p = format!("__dictNew([{}])", pairs.join(", "));
+                acc = Some(match acc {
+                    Some(prev) => format!("__dictMerge({prev}, {p})"),
+                    None => p,
+                });
+            }
+            self.push(format!("const {out} = {};", acc.unwrap()));
+            return Ok(out);
+        }
+
+        let out = self.fresh("rec");
+        self.push(format!("const {out} = {{}};"));
+        for field in fields {
+            let item = child(self.mir, field, Role::Value)?;
+            if let Ok(name_node) = child(self.mir, field, Role::Name) {
+                let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                    return Err("telora-js: record field name missing".into());
+                };
+                let nlit = serde_json::to_string(name).unwrap();
+                let val = self.emit_expr(item)?;
+                self.push(format!(
+                    "Object.defineProperty({out}, {nlit}, {{ value: {val}, enumerable: true, configurable: true, writable: true }});"
+                ));
+            } else {
+                let spread = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
+                self.push(format!(
+                    "for (const _sk of Object.keys({spread})) Object.defineProperty({out}, _sk, {{ value: {spread}[_sk], enumerable: true, configurable: true, writable: true }});"
+                ));
+            }
+        }
+        if self.mir.value_adjustments[node.index()].is_none() {
+            self.emit_construction_check(ty, PropertySite::Type, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn emit_field_projection(&mut self, node: HirId) -> Result<String, String> {
+        let recv_node = child(self.mir, node, Role::Receiver)?;
+        let recv = self.emit_expr(recv_node)?;
+        let names = children_with_role(self.mir, node, Role::Name);
+        let targets = children_with_role(self.mir, node, Role::Target);
+        if names.len() != targets.len() {
+            return Err("telora-js: projection source/target arity mismatch".into());
+        }
+        let out = self.fresh("proj");
+        self.push(format!("const {out} = {{}};"));
+        for (n_node, t_node) in names.into_iter().zip(targets) {
+            let (HirKind::Name(src_n), HirKind::Name(dst_n)) = (
+                &self.mir.hir[n_node.index()].kind,
+                &self.mir.hir[t_node.index()].kind,
+            ) else {
+                return Err("telora-js: projection names missing".into());
+            };
+            let src_lit = serde_json::to_string(src_n).unwrap();
+            let dst_lit = serde_json::to_string(dst_n).unwrap();
+            self.push(format!(
+                "Object.defineProperty({out}, {dst_lit}, {{ value: {recv}[{src_lit}], enumerable: true, configurable: true, writable: true }});"
+            ));
+        }
+        let ty = self.effective_ty(node)?;
+        if self.mir.value_adjustments[node.index()].is_none() {
+            self.emit_construction_check(ty, PropertySite::Type, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn emit_struct_update(&mut self, node: HirId) -> Result<String, String> {
+        let left = self.emit_expr(child(self.mir, node, Role::Left)?)?;
+        let right = self.emit_expr(child(self.mir, node, Role::Right)?)?;
+        let out = self.fresh("upd");
+        self.push(format!("const {out} = {{ ...{left}, ...{right} }};"));
+        let ty = self.effective_ty(node)?;
+        if self.mir.value_adjustments[node.index()].is_none() {
+            self.emit_construction_check(ty, PropertySite::Type, &out)?;
+        }
+        Ok(out)
+    }
+
+    fn emit_unary(&mut self, node: HirId, op: U) -> Result<String, String> {
+        let op_node = child(self.mir, node, Role::Operand)?;
+        let val = self.emit_expr(op_node)?;
+        let ty = self.ty(op_node)?;
+        let out = self.fresh("un");
+        match (&self.mir.types[ty.index()].constructor, op) {
+            (T::Int, U::Negate) => self.push(format!("const {out} = __int(-({val}));")),
+            (T::Int, U::BitNot | U::Not) => {
+                self.push(format!("const {out} = Number(~BigInt({val}));"));
+            }
+            (T::Bool, U::LogicalNot | U::Not) => self.push(format!("const {out} = !{val};")),
+            (T::Float, U::Negate) => self.push(format!("const {out} = -({val});")),
+            _ => return Err("telora-js: unsupported unary operator".into()),
+        }
+        Ok(out)
+    }
+
+    fn emit_binary(&mut self, node: HirId, op: B) -> Result<String, String> {
+        let lhs_node = child(self.mir, node, Role::Left)?;
+        let rhs_node = child(self.mir, node, Role::Right)?;
+        let out = self.fresh("bin");
+
+        if matches!(op, B::Equal | B::NotEqual) {
+            let left = self.emit_expr(lhs_node)?;
+            let right = self.emit_expr(rhs_node)?;
+            let eq = format!("__eq({left}, {right})");
+            let expr = if op == B::NotEqual { format!("!{eq}") } else { eq };
+            self.push(format!("const {out} = {expr};"));
+            return Ok(out);
+        }
+
+        if matches!(op, B::And | B::Or) {
+            let left = self.emit_expr(lhs_node)?;
+            self.push(format!("let {out} = {left};"));
+            if op == B::And {
+                self.push(format!("if ({out}) {{"));
+            } else {
+                self.push(format!("if (!{out}) {{"));
+            }
+            let right = self.emit_expr(rhs_node)?;
+            self.push(format!("{out} = {right}; }}"));
+            return Ok(out);
+        }
+
+        let ty = self.ty(lhs_node)?;
+        let left = self.emit_expr(lhs_node)?;
+        let right = self.emit_expr(rhs_node)?;
+        match &self.mir.types[ty.index()].constructor {
+            T::String => {
+                let cmp = match op {
+                    B::LessThan => "< 0",
+                    B::LessThanOrEqual => "<= 0",
+                    B::GreaterThan => "> 0",
+                    B::GreaterThanOrEqual => ">= 0",
+                    _ => return Err("telora-js: unsupported String operator".into()),
+                };
+                self.push(format!("const {out} = (__cmpStr({left}, {right}) {cmp});"));
+            }
+            T::Int => {
+                let expr = match op {
+                    B::Add => format!("__int({left} + {right})"),
+                    B::Subtract => format!("__int({left} - {right})"),
+                    B::Multiply => format!("__int({left} * {right})"),
+                    B::Divide => format!("__idiv({left}, {right})"),
+                    B::Remainder => format!("__irem({left}, {right})"),
+                    B::BitAnd => format!("Number(BigInt({left}) & BigInt({right}))"),
+                    B::BitOr => format!("Number(BigInt({left}) | BigInt({right}))"),
+                    B::BitXor => format!("Number(BigInt({left}) ^ BigInt({right}))"),
+                    B::LessThan => format!("({left} < {right})"),
+                    B::LessThanOrEqual => format!("({left} <= {right})"),
+                    B::GreaterThan => format!("({left} > {right})"),
+                    B::GreaterThanOrEqual => format!("({left} >= {right})"),
+                    _ => return Err("telora-js: unsupported Int operator".into()),
+                };
+                self.push(format!("const {out} = {expr};"));
+            }
+            T::Float => {
+                let expr = match op {
+                    B::Add => format!("__float({left} + {right})"),
+                    B::Subtract => format!("__float({left} - {right})"),
+                    B::Multiply => format!("__float({left} * {right})"),
+                    B::Divide => format!("__float({left} / {right})"),
+                    B::Remainder => format!("__float({left} % {right})"),
+                    B::LessThan => format!("({left} < {right})"),
+                    B::LessThanOrEqual => format!("({left} <= {right})"),
+                    B::GreaterThan => format!("({left} > {right})"),
+                    B::GreaterThanOrEqual => format!("({left} >= {right})"),
+                    _ => return Err("telora-js: unsupported Float operator".into()),
+                };
+                self.push(format!("const {out} = {expr};"));
+            }
+            _ => return Err("telora-js: unsupported binary operand type".into()),
+        }
+        Ok(out)
+    }
+
+    fn emit_field(&mut self, node: HirId) -> Result<String, String> {
+        if let Some(MemberSelection::TraitMember { implementation, .. }) =
+            self.mir.member_selections[node.index()]
+        {
+            let inst_key = self
+                .key
+                .implementation(self.mir, node)
+                .and_then(|inst| self.plan.instances.get(&inst))
+                .or_else(|| implementation.and_then(|sym| self.plan.globals.get(&sym)))
+                .copied()
+                .ok_or("telora-js: trait member has no sealed implementation")?;
+            let demand = self.demand_name(inst_key, "impl")?;
+            let name_node = child(self.mir, node, Role::Name)?;
+            let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                return Err("telora-js: trait member name missing".into());
+            };
+            let nlit = serde_json::to_string(name).unwrap();
+            let out = self.fresh("tm");
+            self.push(format!("const {out} = ({demand}())[{nlit}];"));
+            return Ok(out);
+        }
+
+        if let Some(inst) = self.key.reference(self.mir, node) {
+            return self.read_instance_val(inst);
+        }
+
+        if let Some(slot) = self.mir.hir[node.index()].resolution
+            && let telora_core::mir::ResolveState::Bound(sym) = self.mir.resolve_slots[slot.index()]
+            && let Some(&k) = self.plan.globals.get(&sym)
+        {
+            let demand = self.demand_name(k, &format!("g{}", sym.index()))?;
+            let out = self.fresh("mf");
+            self.push(format!("const {out} = {demand}();"));
+            return Ok(out);
+        }
+
+        let recv_node = child(self.mir, node, Role::Receiver)?;
+        let recv_ty = self.effective_ty(recv_node)?;
+        let recv = self.emit_expr(recv_node)?;
+        let name_node = child(self.mir, node, Role::Name)?;
+        let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+            return Err("telora-js: missing field name".into());
+        };
+        let nlit = serde_json::to_string(name).unwrap();
+        let out = self.fresh("fld");
+        if self.mir.types[recv_ty.index()].constructor == T::Dict {
+            self.push(format!("const {out} = __dictLookup({recv}, {nlit});"));
+        } else {
+            self.push(format!("const {out} = {recv}[{nlit}];"));
+        }
+        Ok(out)
+    }
+
+    fn emit_tuple_projection(&mut self, node: HirId, idx: usize) -> Result<String, String> {
+        let recv_node = child(self.mir, node, Role::Receiver)?;
+        let recv_ty = self.effective_ty(recv_node)?;
+        let recv = self.emit_expr(recv_node)?;
+        if self.layout.info(recv_ty).kind == JsTypeKind::Newtype {
+            return Ok(recv);
+        }
+        let out = self.fresh("tp");
+        self.push(format!("const {out} = {recv}[{idx}];"));
+        Ok(out)
+    }
+
+    fn emit_index(&mut self, node: HirId) -> Result<String, String> {
+        let recv_node = child(self.mir, node, Role::Receiver)?;
+        let recv_ty = self.effective_ty(recv_node)?;
+        let recv = self.emit_expr(recv_node)?;
+        let idx = self.emit_expr(child(self.mir, node, Role::Index)?)?;
+        let out = self.fresh("ix");
+        match self.layout.info(recv_ty).kind {
+            JsTypeKind::Dict => self.push(format!("const {out} = __dictLookup({recv}, {idx});")),
+            JsTypeKind::Map => self.push(format!("const {out} = __mapLookup({recv}, {idx});")),
+            JsTypeKind::Array => self.push(format!("const {out} = __idx({recv}, {idx});")),
+            _ => return Err("telora-js: index receiver must be Array, Dict, or Map".into()),
+        }
+        Ok(out)
+    }
+
+    fn selected_local_instances(&self, sym: SymbolId) -> Vec<GenericInstanceId> {
+        let mut selected = BTreeSet::new();
+        let mut nodes = vec![self.key.node];
+        while let Some(n) = nodes.pop() {
+            if let Some(id) = self.key.reference(self.mir, n) {
+                selected.insert(id);
+            }
+            nodes.extend(self.mir.hir[n.index()].children.iter().map(|e| e.node));
+        }
+        let mut pending: Vec<_> = selected.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            for &(_, next) in &self.mir.generic_instances[id.index()].references {
+                if selected.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        selected
+            .into_iter()
+            .filter(|id| {
+                self.plan.local_instances.contains(id)
+                    && self.mir.generic_instances[id.index()].symbol == sym
+            })
+            .collect()
+    }
+
+    fn emit_block(&mut self, node: HirId) -> Result<String, String> {
+        let saved_bindings = self.bindings.clone();
+        let mut predeclared_syms = BTreeSet::new();
+        let binding_nodes = children_with_role(self.mir, node, Role::Binding);
+
+        for &bnode in &binding_nodes {
+            let Some(sym) = self.mir.hir_symbols[bnode.index()] else {
+                continue;
+            };
+            if !self.mir.symbol_generics[sym.index()].is_empty() {
+                for id in self.selected_local_instances(sym) {
+                    if !self.local_instances.contains_key(&id) {
+                        let var = self.fresh(&format!("i{}", id.index()));
+                        self.push(format!("let {var} = () => __fail(\"uninitialized function\");"));
+                        self.local_instances.insert(id, var);
+                    }
+                }
+            } else if matches!(
+                self.mir.hir[bnode.index()].kind,
+                HirKind::Binding { kind: BindingKind::Decl, .. }
+            ) || (matches!(
+                self.mir.hir[bnode.index()].kind,
+                HirKind::Binding { kind: BindingKind::Def, .. }
+            ) && child(self.mir, bnode, Role::Value)
+                .is_ok_and(|rhs| matches!(self.mir.hir[rhs.index()].kind, HirKind::Closure)))
+            {
+                let var = self.fresh(&format!("s{}", sym.index()));
+                self.push(format!("let {var} = () => __fail(\"uninitialized function\");"));
+                self.bindings.insert(sym, var);
+                predeclared_syms.insert(sym);
+            }
+        }
+
+        for &bnode in &binding_nodes {
+            if matches!(
+                self.mir.hir[bnode.index()].kind,
+                HirKind::Binding {
+                    kind: BindingKind::Type | BindingKind::Trait,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if let Some(sym) = self.mir.hir_symbols[bnode.index()]
+                && !self.mir.symbol_generics[sym.index()].is_empty()
+            {
+                if matches!(
+                    self.mir.hir[bnode.index()].kind,
+                    HirKind::Binding { kind: BindingKind::Decl, .. }
+                ) {
+                    continue;
+                }
+                let body = child(self.mir, bnode, Role::Value)?;
+                for inst in self.selected_local_instances(sym) {
+                    let prev_key = self.key;
+                    self.key.instance = Some(inst);
+                    let val_res = self.emit_expr(body);
+                    self.key = prev_key;
+                    let val = val_res?;
+                    let target = self.local_instances[&inst].clone();
+                    self.push(format!("{target} = {val};"));
+                }
+                continue;
+            }
+            self.emit_binding_with_predeclared(bnode, &predeclared_syms)?;
+        }
+
+        let res = self.emit_expr(child(self.mir, node, Role::Result)?)?;
+        self.bindings = saved_bindings;
+        Ok(res)
+    }
+
+    fn emit_binding(&mut self, node: HirId, _kind: BindingKind) -> Result<String, String> {
+        self.emit_binding_with_predeclared(node, &BTreeSet::new())
+    }
+
+    fn emit_binding_with_predeclared(
+        &mut self,
+        node: HirId,
+        predeclared: &BTreeSet<SymbolId>,
+    ) -> Result<String, String> {
+        let HirKind::Binding { kind, .. } = self.mir.hir[node.index()].kind else {
+            return Err("telora-js: expected Binding".into());
+        };
+        if kind == BindingKind::Decl {
+            if self.mir.modules[self.mir.hir[node.index()].module.index()].kind == ModuleKind::Data {
+                let out = self.fresh("data_fail");
+                self.push(format!("__fail(\"unavailable data binding\"); const {out} = undefined;"));
+                return Ok(out);
+            }
+            let sym = self.mir.hir_symbols[node.index()].ok_or("telora-js: decl missing symbol")?;
+            return self
+                .bindings
+                .get(&sym)
+                .cloned()
+                .ok_or_else(|| format!("telora-js: decl {sym:?} missing reserved binding"));
+        }
+        if !matches!(kind, BindingKind::Let | BindingKind::Def | BindingKind::Impl) {
+            return Err(format!("telora-js: unsupported binding {kind:?}"));
+        }
+        let val = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+        if let Some(sym) = self.mir.hir_symbols[node.index()] {
+            if predeclared.contains(&sym) {
+                let target = self.bindings[&sym].clone();
+                self.push(format!("{target} = {val};"));
+                return Ok(target);
+            }
+            let var = self.fresh(&format!("s{}", sym.index()));
+            self.push(format!("const {var} = {val};"));
+            self.bindings.insert(sym, var.clone());
+            return Ok(var);
+        }
+        Ok(val)
+    }
+
+    fn read_instance_val(&mut self, inst: GenericInstanceId) -> Result<String, String> {
+        if let Some(v) = self.local_instances.get(&inst) {
+            return Ok(v.clone());
+        }
+        if self.plan.local_instances.contains(&inst) {
+            return Err(format!("telora-js: local instance {inst:?} unavailable"));
+        }
+        let key = *self
+            .plan
+            .instances
+            .get(&inst)
+            .ok_or("telora-js: missing sealed instance")?;
+        let demand = self.demand_name(key, &format!("inst{}", inst.index()))?;
+        let out = self.fresh("iv");
+        self.push(format!("const {out} = {demand}();"));
+        Ok(out)
+    }
+
+    fn emit_variable_or_type_apply(&mut self, node: HirId) -> Result<String, String> {
+        if let Some(instance) = self.key.reference(self.mir, node) {
+            return self.read_instance_val(instance);
+        }
+        if matches!(self.mir.hir[node.index()].kind, HirKind::TypeApply) {
+            return self.emit_expr(child(self.mir, node, Role::Callee)?);
+        }
+        let sym = symbol(self.mir, node)?;
+        if let Some(local) = self.bindings.get(&sym) {
+            return Ok(local.clone());
+        }
+        let key = *self.plan.globals.get(&sym).ok_or_else(|| {
+            format!(
+                "telora-js: capture {} ({sym:?}) missing",
+                self.mir.symbols[sym.index()].name
+            )
+        })?;
+        let demand = self.demand_name(key, &format!("g{}", sym.index()))?;
+        let out = self.fresh("gv");
+        self.push(format!("const {out} = {demand}();"));
+        Ok(out)
+    }
+
+    fn emit_closure(&mut self, node: HirId) -> Result<String, String> {
+        let params = children_with_role(self.mir, node, Role::Parameter);
+        let saved_stmts = std::mem::take(&mut self.stmts);
+        let saved_bindings = self.bindings.clone();
+
+        let mut pnames = Vec::with_capacity(params.len());
+        for pnode in params {
+            let sym = self.mir.hir_symbols[pnode.index()]
+                .ok_or("telora-js: closure parameter missing symbol")?;
+            let pname = self.fresh("arg");
+            self.bindings.insert(sym, pname.clone());
+            pnames.push(pname);
+        }
+
+        let body = child(self.mir, node, Role::Body)?;
+        let ret = self.emit_expr(body)?;
+        self.push(format!("return {ret};"));
+        let body_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+        self.bindings = saved_bindings;
+
+        let fn_var = self.fresh("fn");
+        let indented = body_stmts.join("\n  ");
+        self.push(format!(
+            "const {fn_var} = ({}) => {{\n  {indented}\n}};",
+            pnames.join(", ")
+        ));
+        Ok(fn_var)
+    }
+
+    fn emit_call(&mut self, node: HirId) -> Result<String, String> {
+        let callee = self.emit_expr(child(self.mir, node, Role::Callee)?)?;
+        let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+        let mut args = Vec::with_capacity(arg_nodes.len());
+        for anode in arg_nodes {
+            args.push(self.emit_expr(anode)?);
+        }
+        let out = self.fresh("res");
+        self.push(format!("const {out} = ({callee})({});", args.join(", ")));
+        Ok(out)
+    }
+
+    fn emit_staged_call(&mut self, node: HirId) -> Result<String, String> {
+        let record = self
+            .mir
+            .staged_calls
+            .get(&node)
+            .ok_or("telora-js: missing staged call record")?
+            .clone();
+        let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+        if arg_nodes.len() != record.arg_types.len() {
+            return Err("telora-js: staged call argument count mismatch".into());
+        }
+
+        let plan_lit = serde_json::to_string(&record.plan)
+            .map_err(|e| format!("telora-js: staged plan serialize: {e}"))?;
+        let out = self.fresh("staged");
+
+        match &record.runtime_target {
+            StagedRuntimeTarget::External(op_name) => {
+                let mut encoded_args = Vec::with_capacity(arg_nodes.len());
+                for (i, &anode) in arg_nodes.iter().enumerate() {
+                    if record.arg_is_type[i] {
+                        encoded_args.push("null".into());
+                    } else {
+                        let v = self.emit_expr(anode)?;
+                        encoded_args.push(self.emit_encode_to_json_expr(record.arg_types[i], &v)?);
+                    }
+                }
+                let op_lit = serde_json::to_string(op_name).unwrap();
+                let raw = self.fresh("raw");
+                self.push(format!(
+                    "const {raw} = __sdkCall({op_lit}, {plan_lit}, [{}]);",
+                    encoded_args.join(", ")
+                ));
+                if self.layout.is_value_type(record.result_type) {
+                    self.push(format!("const {out} = __jsonToValue({raw});"));
+                } else {
+                    let dec = self.emit_decode_from_json_expr(record.result_type, &raw, "\"$\"")?;
+                    let dr = self.fresh("dr");
+                    self.push(format!(
+                        "const {dr} = {dec}; if (!{dr}.ok) __fail({dr}.error); const {out} = {dr}.value;"
+                    ));
+                }
+            }
+            StagedRuntimeTarget::Local(rt_sym) => {
+                let mut val_args = Vec::with_capacity(arg_nodes.len());
+                for (i, &anode) in arg_nodes.iter().enumerate() {
+                    if record.arg_is_type[i] {
+                        val_args.push("{ tag: \"None\" }".into());
+                    } else {
+                        let v = self.emit_expr(anode)?;
+                        if record.arg_types[i] == record.value_type {
+                            val_args.push(v);
+                        } else {
+                            let j = self.emit_encode_to_json_expr(record.arg_types[i], &v)?;
+                            val_args.push(format!("__jsonToValue({j})"));
+                        }
+                    }
+                }
+                let rt_key = *self
+                    .plan
+                    .globals
+                    .get(rt_sym)
+                    .ok_or("telora-js: staged_fn runtime function not in sealed plan")?;
+                let rt_demand = self.demand_name(rt_key, &format!("rt{}", rt_sym.index()))?;
+                let raw_val = self.fresh("rv");
+                self.push(format!(
+                    "const {raw_val} = ({rt_demand}())(__jsonToValue({plan_lit}), [{}]);",
+                    val_args.join(", ")
+                ));
+                if record.result_type == record.value_type {
+                    self.push(format!("const {out} = {raw_val};"));
+                } else {
+                    let dec = self.emit_decode_from_json_expr(
+                        record.result_type,
+                        &format!("__valueToJson({raw_val})"),
+                        "\"$\"",
+                    )?;
+                    let dr = self.fresh("dr");
+                    self.push(format!(
+                        "const {dr} = {dec}; if (!{dr}.ok) __fail({dr}.error); const {out} = {dr}.value;"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn emit_if(&mut self, node: HirId) -> Result<String, String> {
+        let cond = self.emit_expr(child(self.mir, node, Role::Condition)?)?;
+        let out = self.fresh("if");
+        self.push(format!("let {out}; if ({cond}) {{"));
+        let then_v = self.emit_expr(child(self.mir, node, Role::Then)?)?;
+        self.push(format!("{out} = {then_v}; }} else {{"));
+        let else_v = self.emit_expr(child(self.mir, node, Role::Else)?)?;
+        self.push(format!("{out} = {else_v}; }}"));
+        Ok(out)
+    }
+
+    fn emit_raise(&mut self, node: HirId, action: BlameAction) -> Result<String, String> {
+        let msg = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+        let out = self.fresh("blame");
+        match action {
+            BlameAction::Build => {
+                self.push(format!("const {out} = {{ __blame: {msg} }};"));
+            }
+            BlameAction::Warn => {
+                self.push(format!(
+                    "if (ctx && typeof ctx.onWarn === \"function\") ctx.onWarn(String({msg}?.__blame ?? {msg}));\nconst {out} = null;"
+                ));
+            }
+            BlameAction::Fail | BlameAction::Raise => {
+                self.push(format!(
+                    "__fail(String({msg}?.__blame ?? {msg}));\nconst {out} = undefined;"
+                ));
+            }
+        }
+        Ok(out)
+    }
+}

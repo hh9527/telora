@@ -638,6 +638,15 @@ impl SdkHost {
         &self.meta
     }
 
+    pub fn call_op_json(
+        &self,
+        op_name: &str,
+        plan_json: &[u8],
+        args_json: &[u8],
+    ) -> Result<Vec<u8>, SdkCallError> {
+        self.warm_sdk.call_op(op_name, plan_json, args_json)
+    }
+
     pub fn set_transient_limits(&mut self, fuel: u64, memory_limit: usize) -> Result<(), String> {
         self.transient_engine = GcEngine::new_fast(GcRuntimeConfig {
             fuel_budget: fuel,
@@ -733,6 +742,23 @@ impl SdkHost {
         Ok(mir)
     }
 
+    pub fn compile_transient_with<T, F>(
+        &mut self,
+        root_module: &str,
+        source: &str,
+        export_name: &str,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&telora_core::mir::SealedExecutable<'_>) -> Result<T, String>,
+    {
+        let mir = self
+            .resolve_transient_mir(root_module, source)
+            .map_err(|ds| ds.join("\n"))?;
+        let exe = seal_mir_export(&mir, export_name)?;
+        f(&exe)
+    }
+
     fn compile_transient_export(
         &mut self,
         root_module: &str,
@@ -742,25 +768,7 @@ impl SdkHost {
         let mir = self
             .resolve_transient_mir(root_module, source)
             .map_err(|ds| ds.join("\n"))?;
-        let sealed = mir.seal().map_err(|ds| {
-            ds.iter()
-                .map(|d| mir.sources.render(d))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-        let ModuleTarget::Bound(root_id) = mir.roots[0] else {
-            return Err("transient script root did not bind".into());
-        };
-        let symbol = *mir.exports[root_id.index()]
-            .iter()
-            .find(|s| mir.symbols[s.index()].name == export_name)
-            .ok_or_else(|| format!("transient script does not export `{export_name}`"))?;
-        let exe = sealed.seal_export(symbol).map_err(|ds| {
-            ds.iter()
-                .map(|d| mir.sources.render(d))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
+        let exe = seal_mir_export(&mir, export_name)?;
         GcCompiled::compile_transient(&self.transient_engine, &exe)
     }
 
@@ -812,4 +820,29 @@ impl SdkHost {
             Some(self.warm_sdk.clone()),
         )
     }
+}
+
+fn seal_mir_export<'a>(
+    mir: &'a Mir,
+    export_name: &str,
+) -> Result<telora_core::mir::SealedExecutable<'a>, String> {
+    let sealed = mir.seal().map_err(|ds| {
+        ds.iter()
+            .map(|d| mir.sources.render(d))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        return Err("transient script root did not bind".into());
+    };
+    let symbol = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == export_name)
+        .ok_or_else(|| format!("transient script does not export `{export_name}`"))?;
+    sealed.seal_export(symbol).map_err(|ds| {
+        ds.iter()
+            .map(|d| mir.sources.render(d))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
