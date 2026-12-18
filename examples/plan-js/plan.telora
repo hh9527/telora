@@ -1,0 +1,51 @@
+use std::array as array;
+use model_foo::{ DateTimeUtc, Table, from_dataset, filter_dim, filter_min_amount, project, execute };
+
+type OrderView = struct {
+    id: String,
+    amount: Int,
+    created_at: Int,
+};
+
+type PageView = struct {
+    page: Int,
+    page_size: Int,
+    total: Int,
+    items: Array(OrderView),
+};
+
+def query_active_orders: Fn(Int) -> Array(OrderView) = fn(min_amount) {
+    let Table(rows) = from_dataset("orders")
+        |> filter_dim\(_, "status", "active")
+        |> filter_min_amount\(_, min_amount)
+        |> project\(_, ["id", "amount", "created_at"])
+        |> execute\(_);
+    array::map(rows, fn(r) {
+        let DateTimeUtc(ts) = r.created_at;
+        { id: r.id, amount: r.amount, created_at: ts }
+    })
+};
+
+def slice_page: Fn(Array(OrderView), Int, Int) -> PageView = fn(rows, page, page_size) {
+    let safe_page = if page < 1 { 1 } else { page };
+    let safe_size = if page_size < 1 { 1 } else { page_size };
+    let start = (safe_page - 1) * safe_size;
+    let end = start + safe_size;
+    let items = array::enumerate(rows)
+        |> array::filter\(_, fn(pair) { pair.0 >= start && pair.0 < end })
+        |> array::map\(_, fn(pair) { pair.1 });
+    {
+        page: safe_page,
+        page_size: safe_size,
+        total: array::length(rows),
+        items: items,
+    }
+};
+
+pub def init: Fn(Int, Int) -> PageView = fn(min_amount, page_size) {
+    slice_page(query_active_orders(min_amount), 1, page_size)
+};
+
+pub def paginate: Fn(Int, Int, Int) -> PageView = fn(min_amount, page, page_size) {
+    slice_page(query_active_orders(min_amount), page, page_size)
+};

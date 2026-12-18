@@ -1,0 +1,99 @@
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+use onto::onto as o;
+
+data rows_data = import(json) "./rows.json";
+
+@o::DimensionMeta
+type OrderStatus = enum {
+    @o::DimensionMeta::rename("active")
+    Active,
+    @o::DimensionMeta::rename("closed")
+    Closed,
+};
+
+@o::DatasetMeta
+@o::DatasetMeta::dataset("orders")
+type Orders = struct {
+    id: String,
+    @o::DatasetMeta::dim_ref("OrderStatus")
+    status: OrderStatus,
+    amount: Int,
+    created_at: o::DateTimeUtc,
+};
+
+def world: o::World = o::build_world(
+    [o::DimensionMeta(OrderStatus).spec()],
+    [o::DatasetMeta(Orders).spec()],
+);
+
+def rows_index: Dict(Array(Value)) = match rows_data {
+    Value::Object(m) => dict::map_values(m, fn(v) {
+        match v {
+            Value::Array(arr) => arr,
+            _ => [],
+        }
+    }),
+    _ => {},
+};
+
+def stage_from: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    o::stage_from(world, input)
+};
+
+def stage_filter_dim: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    o::stage_filter_dim(world, input)
+};
+
+def stage_filter_min_amount: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    o::stage_filter_min_amount(input)
+};
+
+def stage_project: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    o::stage_project(input)
+};
+
+def stage_execute: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    o::stage_execute(input)
+};
+
+def from_rt: Fn(Value, Array(Value)) -> Value = o::from_rt;
+def filter_dim_rt: Fn(Value, Array(Value)) -> Value = o::filter_dim_rt;
+def filter_min_amount_rt: Fn(Value, Array(Value)) -> Value = o::filter_min_amount_rt;
+def project_rt: Fn(Value, Array(Value)) -> Value = o::project_rt;
+
+def execute_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    o::execute_rt(rows_index, plan, args)
+};
+
+@meta::staged_fn(stage_from, from_rt, { Query: o::Query })
+pub type from_dataset = meta::StagedFn;
+
+@meta::staged_fn(stage_filter_dim, filter_dim_rt, { Query: o::Query })
+pub type filter_dim = meta::StagedFn;
+
+@meta::staged_fn(stage_filter_min_amount, filter_min_amount_rt, { Query: o::Query })
+pub type filter_min_amount = meta::StagedFn;
+
+@meta::staged_fn(stage_project, project_rt, { Query: o::Query })
+pub type project = meta::StagedFn;
+
+@meta::staged_fn(stage_execute, execute_rt, {
+    DateTimeUtc: o::DateTimeUtc,
+    Table: o::Table,
+    Query: o::Query,
+})
+pub type execute = meta::StagedFn;
+
+pub use onto::onto::{ DateTimeUtc, Query, Table };

@@ -1,0 +1,8 @@
+{
+  "orders": [
+    { "id": "o1", "status": "active", "amount": 120, "created_at": 1000 },
+    { "id": "o2", "status": "closed", "amount": 300, "created_at": 2000 },
+    { "id": "o3", "status": "active", "amount": 450, "created_at": 3000 },
+    { "id": "o4", "status": "active", "amount": 600, "created_at": 4000 }
+  ]
+}

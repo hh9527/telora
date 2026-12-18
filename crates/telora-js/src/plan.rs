@@ -108,7 +108,7 @@ pub fn symbol(mir: &Mir, node: HirId) -> Result<SymbolId, String> {
 }
 
 pub struct JsPlan {
-    pub root: JsKey,
+    pub roots: Vec<(String, JsKey)>,
     pub globals: BTreeMap<SymbolId, JsKey>,
     pub instances: BTreeMap<GenericInstanceId, JsKey>,
     pub local_instances: BTreeSet<GenericInstanceId>,
@@ -116,75 +116,92 @@ pub struct JsPlan {
 }
 
 impl JsPlan {
-    pub fn new(executable: &SealedExecutable<'_>) -> Result<Self, String> {
-        let mir = executable.sealed_mir().mir();
-        let root = JsKey {
-            node: executable.root(),
-            instance: None,
-        };
+    pub fn from_exports(exports: &[(&str, &SealedExecutable<'_>)]) -> Result<Self, String> {
+        if exports.is_empty() {
+            return Err("telora-js: expected at least one export".into());
+        }
+        let mir = exports[0].1.sealed_mir().mir();
+        let mut seen_names = BTreeSet::new();
+        let mut roots = Vec::with_capacity(exports.len());
         let mut globals = BTreeMap::new();
         let mut instances = BTreeMap::new();
         let mut local_instances = BTreeSet::new();
         let mut checks = BTreeMap::new();
 
-        for &sym in executable.globals() {
-            if !mir.symbol_generics[sym.index()].is_empty() {
-                continue;
+        for &(export_name, executable) in exports {
+            if !std::ptr::eq(executable.sealed_mir().mir(), mir) {
+                return Err("telora-js: all bundled exports must belong to the same MIR".into());
             }
-            let node = *mir.symbols[sym.index()]
-                .declarations
-                .last()
-                .ok_or("telora-js: missing global declaration")?;
-            if executable
-                .closure()
-                .nodes()
-                .binary_search(&ExecutionRoot {
-                    node,
-                    instance: None,
-                })
-                .is_err()
-            {
-                continue;
+            if !seen_names.insert(export_name) {
+                return Err(format!("telora-js: duplicate export `{export_name}`"));
             }
-            globals.insert(
-                sym,
+            roots.push((
+                export_name.to_owned(),
                 JsKey {
-                    node,
+                    node: executable.root(),
                     instance: None,
                 },
-            );
-        }
+            ));
 
-        for &instance in executable.instances() {
-            let sym = mir.generic_instances[instance.index()].symbol;
-            let node = *mir.symbols[sym.index()]
-                .declarations
-                .last()
-                .ok_or("telora-js: missing instance declaration")?;
-            let key = JsKey {
-                node,
-                instance: Some(instance),
-            };
-            instances.insert(instance, key);
-            if !executable.globals().contains(&sym) {
-                local_instances.insert(instance);
+            for &sym in executable.globals() {
+                if !mir.symbol_generics[sym.index()].is_empty() {
+                    continue;
+                }
+                let node = *mir.symbols[sym.index()]
+                    .declarations
+                    .last()
+                    .ok_or("telora-js: missing global declaration")?;
+                if executable
+                    .closure()
+                    .nodes()
+                    .binary_search(&ExecutionRoot {
+                        node,
+                        instance: None,
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                globals.insert(
+                    sym,
+                    JsKey {
+                        node,
+                        instance: None,
+                    },
+                );
             }
-        }
 
-        for &index in executable.checks() {
-            let check = &mir.construction_checks[index];
-            let key = JsKey {
-                node: check.checker,
-                instance: check.instance,
-            };
-            if !check.concrete || key.ty(mir, key.node)? != check.signature {
-                return Err("telora-js: checker signature is not sealed".into());
+            for &instance in executable.instances() {
+                let sym = mir.generic_instances[instance.index()].symbol;
+                let node = *mir.symbols[sym.index()]
+                    .declarations
+                    .last()
+                    .ok_or("telora-js: missing instance declaration")?;
+                let key = JsKey {
+                    node,
+                    instance: Some(instance),
+                };
+                instances.insert(instance, key);
+                if !executable.globals().contains(&sym) {
+                    local_instances.insert(instance);
+                }
             }
-            checks.insert(index, key);
+
+            for &index in executable.checks() {
+                let check = &mir.construction_checks[index];
+                let key = JsKey {
+                    node: check.checker,
+                    instance: check.instance,
+                };
+                if !check.concrete || key.ty(mir, key.node)? != check.signature {
+                    return Err("telora-js: checker signature is not sealed".into());
+                }
+                checks.insert(index, key);
+            }
         }
 
         Ok(Self {
-            root,
+            roots,
             globals,
             instances,
             local_instances,

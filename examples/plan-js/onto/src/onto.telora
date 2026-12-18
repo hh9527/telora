@@ -1,0 +1,454 @@
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+pub type DateTimeUtc = struct(Int);
+pub type Table(Row) = struct(Array(Row));
+
+@meta::indexed
+pub type Query = struct(Value);
+
+type EnumMemberSpec = struct { id: String, wire: String };
+type DimensionSpec = struct { name: String, members: Array(EnumMemberSpec) };
+type FieldSpec = struct { name: String, field_type: String, dim_ref: Option(String) };
+type DatasetSpec = struct { id: String, fields: Array(FieldSpec) };
+
+type World = struct {
+    dimension_index: Dict(DimensionSpec),
+    dataset_index: Dict(DatasetSpec),
+};
+
+@meta::auto_impl("onto_meta/lib:expand_dimension")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DimensionMeta {
+    @meta::attr(Variant) rename: Fn(String),
+    spec: Fn() -> DimensionSpec,
+};
+
+@meta::auto_impl("onto_meta/lib:expand_dataset")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DatasetMeta {
+    @meta::attr(Type) dataset: Fn(String),
+    @meta::attr(Field) dim_ref: Fn(String),
+    spec: Fn() -> DatasetSpec,
+};
+
+def build_world: Fn(Array(DimensionSpec), Array(DatasetSpec)) -> World = fn(dims, datasets) {
+    {
+        dimension_index: dict::from_pairs(array::map(dims, fn(d) { (d.name, d) })),
+        dataset_index: dict::from_pairs(array::map(datasets, fn(d) { (d.id, d) })),
+    }
+};
+
+def field_type_to_meta: Fn(String) -> Result(meta::TypeData, String) = fn(ft) {
+    if ft == "Int" {
+        Ok(meta::TypeData::Int)
+    } else if ft == "String" {
+        Ok(meta::TypeData::String)
+    } else if ft == "DateTimeUtc" {
+        Ok(
+            meta::TypeData::Named({
+                name: "DateTimeUtc",
+                type_args: [],
+                index: meta::TypeIndex::Unindexed,
+            }),
+        )
+    } else {
+        Ok(meta::TypeData::String)
+    }
+};
+
+def make_query_type: Fn(Value) -> meta::TypeData = fn(state) {
+    meta::TypeData::Named({ name: "Query", type_args: [], index: meta::TypeIndex::Data(state) })
+};
+
+def extract_query_state: Fn(meta::StagedCallArg) -> Result(Dict(Value), String) = fn(arg) {
+    if arg.is_type {
+        Err("expected Query value")
+    } else {
+        match arg.ty {
+            meta::TypeData::Named(n) => match n.index {
+                meta::TypeIndex::Data(Value::Object(state)) => Ok(state),
+                _ => Err("expected indexed Query"),
+            },
+            _ => Err("expected Query value"),
+        }
+    }
+};
+
+def stage_from: Fn(World, meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    world,
+    input,
+) {
+    match array::get(input.args, 0) {
+        Some(arg) => match arg.const_val {
+            Some(Value::String(ds_id)) => match dict::get(world.dataset_index, ds_id) {
+                None => Err({
+                    message: `unknown dataset '\{ds_id}'`,
+                    loc: array::get(input.arg_locs, 0),
+                }),
+                Some(ds) => {
+                    let cols = array::map(ds.fields, fn(f) {
+                        Value::Object({
+                            name: Value::String(f.name),
+                            ty: Value::String(f.field_type),
+                            dim_ref: match f.dim_ref {
+                                Some(d) => Value::String(d),
+                                None => Value::None,
+                            },
+                        })
+                    });
+                    let state = Value::Object({
+                        table: Value::String(ds_id),
+                        schema: Value::Array(cols),
+                        projected: Value::None,
+                    });
+                    Ok({ result_type: make_query_type(state), plan: Value::String(ds_id) })
+                },
+            },
+            _ => Err({
+                message: "from_dataset expects constant String",
+                loc: array::get(input.arg_locs, 0),
+            }),
+        },
+        None => Err({ message: "from_dataset expects 1 argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_filter_dim: Fn(World, meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    world,
+    input,
+) {
+    match (array::get(input.args, 0), array::get(input.args, 1), array::get(input.args, 2)) {
+        (Some(q_arg), Some(col_arg), Some(val_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match (col_arg.const_val, val_arg.const_val) {
+                (Some(Value::String(cname)), Some(Value::String(dim_val))) => match dict::get(
+                    state,
+                    "schema",
+                ) {
+                    Some(Value::Array(schema)) => match array::find(schema, fn(c) {
+                        match c {
+                            Value::Object(cm) => dict::get(cm, "name") == Some(Value::String(cname)),
+                            _ => False,
+                        }
+                    }) {
+                        Some(Value::Object(col)) => match dict::get(col, "dim_ref") {
+                            Some(Value::String(dim_name)) => match dict::get(
+                                world.dimension_index,
+                                dim_name,
+                            ) {
+                                Some(dim) => {
+                                    let valid = array::any(dim.members, fn(m) { m.wire == dim_val });
+                                    if valid {
+                                        Ok({
+                                            result_type: make_query_type(Value::Object(state)),
+                                            plan: Value::Object({
+                                                col: Value::String(cname),
+                                                val: Value::String(dim_val),
+                                            }),
+                                        })
+                                    } else {
+                                        Err({
+                                            message: `unknown dimension value '\{dim_val}' for '\{dim_name}'`,
+                                            loc: array::get(input.arg_locs, 2),
+                                        })
+                                    }
+                                },
+                                None => Err({
+                                    message: `missing dimension '\{dim_name}'`,
+                                    loc: array::get(input.arg_locs, 1),
+                                }),
+                            },
+                            _ => Err({
+                                message: `column '\{cname}' is not a dimension`,
+                                loc: array::get(input.arg_locs, 1),
+                            }),
+                        },
+                        _ => Err({
+                            message: `unknown column '\{cname}'`,
+                            loc: array::get(input.arg_locs, 1),
+                        }),
+                    },
+                    _ => Err({ message: "corrupt schema", loc: array::get(input.arg_locs, 0) }),
+                },
+                _ => Err({
+                    message: "filter_dim expects constant col and dimension wire String",
+                    loc: array::get(input.arg_locs, 1),
+                }),
+            },
+        },
+        _ => Err({ message: "filter_dim expects 3 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_filter_min_amount: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(min_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match min_arg.ty {
+                meta::TypeData::Int => Ok({
+                    result_type: make_query_type(Value::Object(state)),
+                    plan: Value::String("amount"),
+                }),
+                _ => Err({
+                    message: "filter_min_amount expects Int",
+                    loc: array::get(input.arg_locs, 1),
+                }),
+            },
+        },
+        _ => Err({ message: "filter_min_amount expects 2 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_project: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(cols_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match (dict::get(state, "schema"), cols_arg.const_val) {
+                (Some(Value::Array(schema)), Some(Value::Array(cvals))) => {
+                    let proj = array::map(cvals, fn(cv) {
+                        match cv {
+                            Value::String(cn) => match array::find(schema, fn(item) {
+                                match item {
+                                    Value::Object(cm) => dict::get(cm, "name")
+                                        == Some(Value::String(cn)),
+                                    _ => False,
+                                }
+                            }) {
+                                Some(found) => found,
+                                None => Value::None,
+                            },
+                            _ => Value::None,
+                        }
+                    });
+                    if array::any(proj, fn(x) { match x { Value::None => True, _ => False } }) {
+                        Err({
+                            message: "project: unknown column",
+                            loc: array::get(input.arg_locs, 1),
+                        })
+                    } else {
+                        let next_state = Value::Object({
+                            table: match dict::get(state, "table") {
+                                Some(t) => t,
+                                None => Value::None,
+                            },
+                            schema: Value::Array(schema),
+                            projected: Value::Array(proj),
+                        });
+                        Ok({ result_type: make_query_type(next_state), plan: Value::Array(cvals) })
+                    }
+                },
+                _ => Err({
+                    message: "project expects constant column list",
+                    loc: array::get(input.arg_locs, 1),
+                }),
+            },
+        },
+        _ => Err({ message: "project expects 2 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_execute: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(
+    input,
+) {
+    match array::get(input.args, 0) {
+        Some(q_arg) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => {
+                let cols_val = match dict::get(state, "projected") {
+                    Some(Value::Array(p)) => p,
+                    _ => match dict::get(state, "schema") {
+                        Some(Value::Array(s)) => s,
+                        _ => [],
+                    },
+                };
+                let rec_fields_res = array::fold(cols_val, Ok([]), fn(acc, cval) {
+                    match acc {
+                        Err(e) => Err(e),
+                        Ok(fs) => match cval {
+                            Value::Object(cm) => match (
+                                dict::get(cm, "name"),
+                                dict::get(cm, "ty"),
+                            ) {
+                                (Some(Value::String(n)), Some(Value::String(ft))) => match field_type_to_meta(
+                                    ft,
+                                ) {
+                                    Ok(td) => Ok(array::push(fs, (n, td))),
+                                    Err(e) => Err(e),
+                                },
+                                _ => Err("corrupt column"),
+                            },
+                            _ => Err("corrupt entry"),
+                        },
+                    }
+                });
+                match rec_fields_res {
+                    Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+                    Ok(rec_fields) => {
+                        let col_names = array::map(rec_fields, fn(p) { Value::String(p.0) });
+                        let tbl_ty = meta::TypeData::Named({
+                            name: "Table",
+                            type_args: [meta::TypeData::Record(rec_fields)],
+                            index: meta::TypeIndex::Unindexed,
+                        });
+                        Ok({
+                            result_type: tbl_ty,
+                            plan: Value::Object({ cols: Value::Array(col_names) }),
+                        })
+                    },
+                }
+            },
+        },
+        None => Err({ message: "execute expects 1 argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def from_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) {
+    Value::Object({ table: plan, filters: Value::Array([]) })
+};
+
+def filter_dim_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    match array::get(args, 0) {
+        Some(Value::Object(m)) => {
+            let prev = match dict::get(m, "filters") {
+                Some(Value::Array(fs)) => fs,
+                _ => [],
+            };
+            Value::Object({
+                table: match dict::get(m, "table") {
+                    Some(t) => t,
+                    None => Value::None,
+                },
+                filters: Value::Array(array::push(prev, plan)),
+            })
+        },
+        _ => Value::None,
+    }
+};
+
+def filter_min_amount_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    match (array::get(args, 0), array::get(args, 1)) {
+        (Some(Value::Object(m)), Some(min_v)) => {
+            let prev = match dict::get(m, "filters") {
+                Some(Value::Array(fs)) => fs,
+                _ => [],
+            };
+            let entry = Value::Object({ col: plan, min: min_v });
+            Value::Object({
+                table: match dict::get(m, "table") {
+                    Some(t) => t,
+                    None => Value::None,
+                },
+                filters: Value::Array(array::push(prev, entry)),
+            })
+        },
+        _ => Value::None,
+    }
+};
+
+def project_rt: Fn(Value, Array(Value)) -> Value = fn(_plan, args) {
+    match array::get(args, 0) {
+        Some(q) => q,
+        None => Value::None,
+    }
+};
+
+def execute_rt: Fn(Dict(Array(Value)), Value, Array(Value)) -> Value = fn(rows_idx, plan, args) {
+    let tname = match array::get(args, 0) {
+        Some(Value::Object(qm)) => match dict::get(qm, "table") {
+            Some(Value::String(s)) => s,
+            _ => "",
+        },
+        _ => "",
+    };
+    let filters = match array::get(args, 0) {
+        Some(Value::Object(qm)) => match dict::get(qm, "filters") {
+            Some(Value::Array(fs)) => fs,
+            _ => [],
+        },
+        _ => [],
+    };
+    let cols = match plan {
+        Value::Object(pm) => match dict::get(pm, "cols") {
+            Some(Value::Array(cs)) => cs,
+            _ => [],
+        },
+        _ => [],
+    };
+    let rows = match dict::get(rows_idx, tname) {
+        Some(rs) => rs,
+        None => [],
+    };
+    let filtered = array::filter(rows, fn(r) {
+        match r {
+            Value::Object(rm) => array::all(filters, fn(f) {
+                match f {
+                    Value::Object(fm) => match (
+                        dict::get(fm, "col"),
+                        dict::get(fm, "val"),
+                        dict::get(fm, "min"),
+                    ) {
+                        (Some(Value::String(c)), Some(v), None) => dict::get(rm, c) == Some(v),
+                        (Some(Value::String(c)), None, Some(Value::Int(min_v))) => match dict::get(
+                            rm,
+                            c,
+                        ) {
+                            Some(Value::Int(actual)) => actual >= min_v,
+                            _ => False,
+                        },
+                        _ => False,
+                    },
+                    _ => False,
+                }
+            }),
+            _ => False,
+        }
+    });
+    Value::Array(
+        array::map(filtered, fn(r) {
+            match r {
+                Value::Object(rm) => {
+                    let pairs = array::map(cols, fn(cv) {
+                        match cv {
+                            Value::String(cn) => (
+                                cn,
+                                match dict::get(rm, cn) {
+                                    Some(v) => v,
+                                    None => Value::None,
+                                },
+                            ),
+                            _ => ("", Value::None),
+                        }
+                    });
+                    Value::Object(dict::from_pairs(pairs))
+                },
+                _ => Value::Object({}),
+            }
+        }),
+    )
+};
+
+pub use self::{
+    DimensionMeta,
+    DatasetMeta,
+    DimensionSpec,
+    DatasetSpec,
+    World,
+    build_world,
+    stage_from,
+    stage_filter_dim,
+    stage_filter_min_amount,
+    stage_project,
+    stage_execute,
+    from_rt,
+    filter_dim_rt,
+    filter_min_amount_rt,
+    project_rt,
+    execute_rt,
+};

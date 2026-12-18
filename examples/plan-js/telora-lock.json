@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "packages": {
+    "onto_meta": {
+      "source": {
+        "workspace": "onto_meta"
+      },
+      "dependencies": []
+    },
+    "onto": {
+      "source": {
+        "workspace": "onto"
+      },
+      "dependencies": [],
+      "metaDependencies": [
+        "onto_meta"
+      ]
+    },
+    "model_foo": {
+      "source": {
+        "workspace": "model_foo"
+      },
+      "dependencies": [
+        "onto"
+      ],
+      "metaDependencies": []
+    }
+  }
+}

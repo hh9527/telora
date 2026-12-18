@@ -55,7 +55,7 @@ impl<'a> Emitter<'a> {
             mir,
             plan,
             layout,
-            key: plan.root,
+            key: plan.roots[0].1,
             stmts: Vec::new(),
             bindings: BTreeMap::new(),
             local_instances: BTreeMap::new(),
@@ -122,8 +122,14 @@ impl<'a> Emitter<'a> {
         Ok(name)
     }
 
-    pub fn emit_root(&mut self) -> Result<String, String> {
-        self.demand_name(self.plan.root, "_root")
+    pub fn emit_exports(&mut self) -> Result<Vec<(String, String)>, String> {
+        let roots = self.plan.roots.clone();
+        let mut out = Vec::with_capacity(roots.len());
+        for (i, (name, key)) in roots.into_iter().enumerate() {
+            let demand = self.demand_name(key, &format!("_exp_{i}"))?;
+            out.push((name, demand));
+        }
+        Ok(out)
     }
 
     pub fn emit_construction_check(

@@ -153,6 +153,7 @@ mod command_surface;
 mod context;
 mod entry_services;
 mod evaluation;
+mod js_sdk;
 mod language;
 mod queries;
 mod static_mir;

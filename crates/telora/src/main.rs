@@ -6,6 +6,7 @@ use telora_core::DataLimits;
 mod build_cli;
 mod eval_cli;
 mod fmt_cli;
+mod js_cli;
 mod source_arg;
 mod static_cli;
 mod wasm_cli;
@@ -144,6 +145,10 @@ enum Command {
     /// Query module and semantic facts as JSONL.
     #[command(visible_alias = "q")]
     Query(QueryArgs),
+    /// Compile a transient Telora plan file to an ES Module using a prebuilt SDK artifact.
+    CompileJs(js_cli::CompileJsArgs),
+    /// Host a prebuilt SDK artifact over stdio JSONL for JS/Node consumers.
+    SdkHost(js_cli::SdkHostArgs),
     /// Run the Language Server Protocol service over stdio.
     Lsp,
 }
@@ -354,6 +359,8 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             test_cli::run(context, &arguments.name, arguments.pattern.as_deref())
         }
         Command::Query(arguments) => static_cli::query(context, arguments),
+        Command::CompileJs(arguments) => js_cli::compile_js(arguments),
+        Command::SdkHost(arguments) => js_cli::sdk_host(arguments),
         Command::Lsp => lsp_command(context).map(|()| 0),
     }
 }

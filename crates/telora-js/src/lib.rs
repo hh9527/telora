@@ -20,6 +20,18 @@ pub struct CompiledJsModule {
     pub is_function: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledJsExport {
+    pub name: String,
+    pub is_function: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledJsBundle {
+    pub source: String,
+    pub exports: Vec<CompiledJsExport>,
+}
+
 pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledJsModule, String> {
     let mir = executable.sealed_mir().mir();
     let export_name = mir
@@ -36,16 +48,39 @@ pub fn compile_export_named(
     executable: &SealedExecutable<'_>,
     export_name: &str,
 ) -> Result<CompiledJsModule, String> {
-    let mir = executable.sealed_mir().mir();
+    let bundle = compile_exports(&[(export_name, executable)])?;
+    let is_function = bundle.exports[0].is_function;
+    Ok(CompiledJsModule {
+        source: bundle.source,
+        export_name: export_name.to_owned(),
+        is_function,
+    })
+}
+
+pub fn compile_exports(
+    exports: &[(&str, &SealedExecutable<'_>)],
+) -> Result<CompiledJsBundle, String> {
+    if exports.is_empty() {
+        return Err("telora-js: expected at least one export".into());
+    }
+    let mir = exports[0].1.sealed_mir().mir();
     let layout = JsTypeRegistry::build(mir)?;
-    let plan = JsPlan::new(executable)?;
+    let plan = JsPlan::from_exports(exports)?;
     let mut emitter = Emitter::new(mir, &plan, &layout);
-    let root_fn = emitter.emit_root()?;
+    let root_fns = emitter.emit_exports()?;
 
-    let root_ty = plan.root.effective_ty(mir, plan.root.node)?;
-    let is_function = mir.types[root_ty.index()].constructor == T::Function;
+    let mut export_meta = Vec::with_capacity(plan.roots.len());
+    let mut return_entries = Vec::with_capacity(plan.roots.len());
+    for ((name, root_key), (_, root_fn)) in plan.roots.iter().zip(root_fns.iter()) {
+        let root_ty = root_key.effective_ty(mir, root_key.node)?;
+        export_meta.push(CompiledJsExport {
+            name: name.clone(),
+            is_function: mir.types[root_ty.index()].constructor == T::Function,
+        });
+        let name_lit = serde_json::to_string(name).unwrap();
+        return_entries.push(format!("[{name_lit}]: {root_fn}()"));
+    }
 
-    let name_lit = serde_json::to_string(export_name).unwrap();
     let mut sections = Vec::new();
     sections.push(RUNTIME_PREAMBLE.trim().to_string());
     if !emitter.extra_fns.is_empty() {
@@ -54,7 +89,7 @@ pub fn compile_export_named(
     if !emitter.demands.is_empty() {
         sections.push(emitter.demands.join("\n"));
     }
-    sections.push(format!("return {{ [{name_lit}]: {root_fn}() }};"));
+    sections.push(format!("return {{ {} }};", return_entries.join(", ")));
 
     let body = sections
         .join("\n\n")
@@ -73,9 +108,8 @@ pub fn compile_export_named(
         "export function createModule(ctx = {{}}) {{\n{body}\n}}\nexport default createModule;\n"
     );
 
-    Ok(CompiledJsModule {
+    Ok(CompiledJsBundle {
         source,
-        export_name: export_name.to_owned(),
-        is_function,
+        exports: export_meta,
     })
 }

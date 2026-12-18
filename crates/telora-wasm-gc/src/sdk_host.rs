@@ -19,12 +19,14 @@ use telora_core::{
     CompilerOptions,
     mir::{
         MetaStagedCallOutput, MetaTypeData, MetaTypeDiagnostic, Mir, ModuleKind, ModuleTarget,
-        StagedFnEvalRequest, TypeFnEvalRequest, TypeFnEvaluator,
+        StagedFnEvalRequest, SymbolKind, TypeFnEvalRequest, TypeFnEvaluator,
     },
     module_resolve::{self, ModuleSpec},
     source::Severity,
     static_sources::{BUILTINS, native_module},
-    symbol_resolve, type_resolve,
+    symbol_resolve,
+    syntax::kinds::BindingKind,
+    type_resolve,
 };
 use wasmtime::{Caller, Instance, Module, RootScope, Rooted, Store, StructRef, Val};
 
@@ -752,11 +754,94 @@ impl SdkHost {
     where
         F: FnOnce(&telora_core::mir::SealedExecutable<'_>) -> Result<T, String>,
     {
+        self.compile_transient_exports_with(
+            root_module,
+            source,
+            &[export_name.to_owned()],
+            |exes| f(&exes[0].1),
+        )
+    }
+
+    pub fn compile_transient_exports_with<T, F>(
+        &mut self,
+        root_module: &str,
+        source: &str,
+        export_names: &[String],
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&[(&str, telora_core::mir::SealedExecutable<'_>)]) -> Result<T, String>,
+    {
         let mir = self
             .resolve_transient_mir(root_module, source)
             .map_err(|ds| ds.join("\n"))?;
-        let exe = seal_mir_export(&mir, export_name)?;
-        f(&exe)
+        let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+            return Err("transient script root did not bind".into());
+        };
+        let root_exports = &mir.exports[root_id.index()];
+        let target_of = |sym: telora_core::mir::SymbolId| -> Option<telora_core::mir::SymbolId> {
+            match mir.symbols.get(sym.index())?.resolution {
+                telora_core::mir::ResolveState::Bound(target) => Some(target),
+                _ => Some(sym),
+            }
+        };
+        let is_value_target = |target: telora_core::mir::SymbolId| -> bool {
+            matches!(
+                mir.symbols[target.index()].kind,
+                SymbolKind::Declaration(BindingKind::Def | BindingKind::Let)
+            )
+        };
+        let mut selected = Vec::new();
+        if export_names.is_empty() {
+            let mut seen = std::collections::BTreeSet::new();
+            for &sym in root_exports {
+                let symbol = &mir.symbols[sym.index()];
+                let Some(target) = target_of(sym) else {
+                    continue;
+                };
+                if !is_value_target(target) || !mir.symbol_generics[target.index()].is_empty() {
+                    continue;
+                }
+                if seen.insert(symbol.name.as_str()) {
+                    selected.push((symbol.name.as_str(), sym));
+                }
+            }
+            if selected.is_empty() {
+                return Err(
+                    "transient script exports no concrete value or function definitions".into(),
+                );
+            }
+        } else {
+            let mut seen = std::collections::BTreeSet::new();
+            for name in export_names {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!("duplicate requested export `{name}`"));
+                }
+                let sym = *root_exports
+                    .iter()
+                    .find(|s| mir.symbols[s.index()].name == *name)
+                    .ok_or_else(|| format!("transient script does not export `{name}`"))?;
+                let target = target_of(sym).unwrap_or(sym);
+                if !is_value_target(target) {
+                    return Err(format!("export `{name}` is not a value or function binding"));
+                }
+                if !mir.symbol_generics[target.index()].is_empty() {
+                    return Err(format!("export `{name}` is generic and cannot be sealed directly"));
+                }
+                selected.push((mir.symbols[sym.index()].name.as_str(), sym));
+            }
+        }
+        let mut executables = Vec::with_capacity(selected.len());
+        for (name, sym) in selected {
+            let exe = mir.seal_export(sym).map_err(|ds| {
+                ds.iter()
+                    .map(|d| mir.sources.render(d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+            executables.push((name, exe));
+        }
+        f(&executables)
     }
 
     fn compile_transient_export(

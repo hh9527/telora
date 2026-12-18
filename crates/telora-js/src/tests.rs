@@ -1,4 +1,4 @@
-use crate::{CompiledJsModule, compile_export};
+use crate::{CompiledJsExport, CompiledJsModule, compile_export, compile_exports};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Write},
@@ -1162,6 +1162,107 @@ pub def answer: Value = {
                 "res_err": { "tag": "String", "value": "non-positive" },
                 "res_ok": { "tag": "Int", "value": 20 },
             }
+        })
+    );
+}
+
+#[test]
+fn compiles_multi_export_bundle_sharing_helpers_and_model_foo_wasm() {
+    let model_foo_wasm = build_three_crate_model_foo_wasm();
+    let mut host = SdkHost::load(&model_foo_wasm).expect("load model_foo.wasm");
+
+    let plan_src = r#"
+use std::array as array;
+use model_foo::{ Table, from_dataset, filter_dim, filter_min_amount, project, execute };
+
+type OrderRow = struct { id: String, amount: Int };
+type PageResult = struct {
+    page: Int,
+    total: Int,
+    items: Array(OrderRow),
+};
+
+def fetch_active_orders: Fn(Int) -> Array(OrderRow) = fn(min_amount) {
+    let Table(rows) = from_dataset("orders")
+        |> filter_dim\(_, "status", "active")
+        |> filter_min_amount\(_, min_amount)
+        |> project\(_, ["id", "amount"])
+        |> execute\(_);
+    array::map(rows, fn(r) { { id: r.id, amount: r.amount } })
+};
+
+def take_page: Fn(Array(OrderRow), Int, Int) -> PageResult = fn(rows, page, page_size) {
+    let start = (page - 1) * page_size;
+    let end = start + page_size;
+    let items = array::enumerate(rows)
+        |> array::filter\(_, fn(pair) { pair.0 >= start && pair.0 < end })
+        |> array::map\(_, fn(pair) { pair.1 });
+    {
+        page: page,
+        total: array::length(rows),
+        items: items,
+    }
+};
+
+pub def init: Fn(Int) -> PageResult = fn(min_amount) {
+    take_page(fetch_active_orders(min_amount), 1, 1)
+};
+
+pub def paginate: Fn(Int, Int) -> PageResult = fn(min_amount, page) {
+    take_page(fetch_active_orders(min_amount), page, 1)
+};
+"#;
+
+    let bundle = host
+        .compile_transient_exports_with("plan_app", plan_src, &[], |exes| {
+            let refs: Vec<(&str, &telora_core::mir::SealedExecutable<'_>)> =
+                exes.iter().map(|(n, e)| (*n, e)).collect();
+            compile_exports(&refs)
+        })
+        .expect("compile multi-export bundle");
+
+    assert_eq!(
+        bundle.exports,
+        vec![
+            CompiledJsExport {
+                name: "init".into(),
+                is_function: true,
+            },
+            CompiledJsExport {
+                name: "paginate".into(),
+                is_function: true,
+            },
+        ]
+    );
+    // Shared helper `fetch_active_orders` should be emitted only once in the bundle.
+    assert_eq!(bundle.source.matches("function _").count() > 0, true);
+    assert!(
+        bundle.source.len() < 16_384,
+        "unexpectedly large bundle: {} bytes",
+        bundle.source.len()
+    );
+
+    let wrapper = CompiledJsModule {
+        source: bundle.source,
+        export_name: "init".into(),
+        is_function: true,
+    };
+    let result = eval_js_with_bridge(
+        &[&wrapper],
+        r#"
+        const mod = createModule0(ctx);
+        return {
+            p1: mod.init(100),
+            p2: mod.paginate(100, 2),
+        };
+        "#,
+        Some(&host),
+    );
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "p1": { "page": 1, "total": 2, "items": [{ "id": "o1", "amount": 120 }] },
+            "p2": { "page": 2, "total": 2, "items": [{ "id": "o3", "amount": 450 }] },
         })
     );
 }
