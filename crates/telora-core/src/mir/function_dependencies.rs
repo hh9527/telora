@@ -275,8 +275,10 @@ impl FunctionBodyDependencyGraph {
                         .into_iter()
                         .map(FunctionBodyDependency::RegexParser),
                 );
-                if let Some(record) = mir.staged_calls.get(&node) {
-                    dependencies.insert(FunctionBodyDependency::TopLevel(record.runtime_symbol));
+                if let Some(record) = mir.staged_calls.get(&node)
+                    && let StagedRuntimeTarget::Local(runtime_symbol) = record.runtime_target
+                {
+                    dependencies.insert(FunctionBodyDependency::TopLevel(runtime_symbol));
                 }
                 if let Some(symbol) = resolved_symbol(mir, node) {
                     if globals.contains(&symbol) {

@@ -2,17 +2,18 @@ use super::type_fn::{GroundCheck, OpaqueRegistry};
 use super::*;
 use crate::mir::{
     MetaStagedCallArg, MetaStagedCallInput, MetaTypeDiagnostic, StagedCallRecord,
-    StagedFnEvalRequest, StagedFnId, StagedFnSpec, canonicalize_json,
+    StagedFnEvalRequest, StagedFnId, StagedFnSpec, StagedRuntimeTarget, canonicalize_json,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct PendingStagedCall {
     pub(super) node: HirId,
     pub(super) staged_fn: StagedFnId,
-    pub(super) runtime_symbol: SymbolId,
+    pub(super) runtime_target: StagedRuntimeTarget,
     pub(super) plan: serde_json::Value,
     pub(super) arg_slots: Vec<TypeSlotId>,
     pub(super) arg_is_type: Vec<bool>,
+    pub(super) value_slot: TypeSlotId,
     pub(super) result_slot: TypeSlotId,
     pub(super) location: Location,
 }
@@ -74,32 +75,51 @@ impl Solver<'_> {
                 };
 
                 let runtime_loc = self.mir.hir[args[1].index()].location;
-                let Some(runtime_symbol) = self.resolve_static_symbol(args[1]) else {
-                    self.mir.diagnostics.push(Diagnostic::error(
-                        "@meta::staged_fn second argument must name a visible runtime function",
-                        runtime_loc,
-                    ));
-                    continue;
+                let runtime_target = if let HirKind::String(s) = &self.mir.hir[args[1].index()].kind {
+                    match s.strip_prefix("sdk:") {
+                        Some(op_name) if !op_name.is_empty() => {
+                            StagedRuntimeTarget::External(op_name.to_owned())
+                        }
+                        _ => {
+                            self.mir.diagnostics.push(Diagnostic::error(
+                                "@meta::staged_fn string runtime target must have form `\"sdk:<op_name>\"`",
+                                runtime_loc,
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    let Some(runtime_symbol) = self.resolve_static_symbol(args[1]) else {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@meta::staged_fn second argument must name a visible runtime function or `\"sdk:<op_name>\"`",
+                            runtime_loc,
+                        ));
+                        continue;
+                    };
+                    if !matches!(
+                        self.mir.symbols[runtime_symbol.index()].kind,
+                        SymbolKind::Declaration(
+                            BindingKind::Def
+                                | BindingKind::Let
+                                | BindingKind::Decl
+                                | BindingKind::Native
+                        )
+                    ) {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@meta::staged_fn second argument must refer to a value/function declaration",
+                            runtime_loc,
+                        ));
+                        continue;
+                    }
+                    if !self.mir.symbol_generics[runtime_symbol.index()].is_empty() {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            "@meta::staged_fn runtime function must not be generic; it must have type `Fn(Value, Array(Value)) -> Value`",
+                            runtime_loc,
+                        ));
+                        continue;
+                    }
+                    StagedRuntimeTarget::Local(runtime_symbol)
                 };
-                if !matches!(
-                    self.mir.symbols[runtime_symbol.index()].kind,
-                    SymbolKind::Declaration(
-                        BindingKind::Def | BindingKind::Let | BindingKind::Decl | BindingKind::Native
-                    )
-                ) {
-                    self.mir.diagnostics.push(Diagnostic::error(
-                        "@meta::staged_fn second argument must refer to a value/function declaration",
-                        runtime_loc,
-                    ));
-                    continue;
-                }
-                if !self.mir.symbol_generics[runtime_symbol.index()].is_empty() {
-                    self.mir.diagnostics.push(Diagnostic::error(
-                        "@meta::staged_fn runtime function must not be generic; it must have type `Fn(Value, Array(Value)) -> Value`",
-                        runtime_loc,
-                    ));
-                    continue;
-                }
 
                 let Some(vocab) = args
                     .get(2)
@@ -153,13 +173,15 @@ impl Solver<'_> {
                 };
                 let val_ty = self.structure(TypeConstructor::Nominal(val_sym), vec![]);
                 let arr_val_ty = self.structure(TypeConstructor::Array, vec![val_ty]);
-                let expected_rt_ty =
-                    self.structure(TypeConstructor::Function, vec![val_ty, arr_val_ty, val_ty]);
-                self.equal(
-                    self.mir.symbol_types[runtime_symbol.index()],
-                    expected_rt_ty,
-                    Some(runtime_loc),
-                );
+                if let StagedRuntimeTarget::Local(runtime_symbol) = runtime_target {
+                    let expected_rt_ty =
+                        self.structure(TypeConstructor::Function, vec![val_ty, arr_val_ty, val_ty]);
+                    self.equal(
+                        self.mir.symbol_types[runtime_symbol.index()],
+                        expected_rt_ty,
+                        Some(runtime_loc),
+                    );
+                }
 
                 self.mark_subtree_administrative(rhs_node);
                 let sf_id = StagedFnId(self.mir.staged_fns.len() as u32);
@@ -167,7 +189,7 @@ impl Solver<'_> {
                     symbol: sym,
                     declaring_module: module,
                     plugin_entry,
-                    runtime_symbol,
+                    runtime_target,
                     vocab,
                     rhs_node: Some(rhs_node),
                     marker_node: decor,
@@ -337,6 +359,18 @@ impl Solver<'_> {
             })
         };
 
+        let Some(val_sym) = self.find_std_value_symbol() else {
+            self.conflict(
+                node.ty(),
+                node.ty(),
+                Some(call_loc),
+                "@meta::staged_fn requires std::value::Value in compilation unit".into(),
+            );
+            return None;
+        };
+        let value_slot = self.structure(TypeConstructor::Nominal(val_sym), vec![]);
+        let _ = self.structure(TypeConstructor::Array, vec![value_slot]);
+
         match outcome {
             Ok(output) => match self.verify_and_materialize_meta_type_with_vocab(
                 &output.result_type,
@@ -349,10 +383,11 @@ impl Solver<'_> {
                     self.pending_staged_calls.push(PendingStagedCall {
                         node,
                         staged_fn: sf_id,
-                        runtime_symbol: spec.runtime_symbol,
+                        runtime_target: spec.runtime_target,
                         plan: output.plan,
                         arg_slots,
                         arg_is_type,
+                        value_slot,
                         result_slot: materialized,
                         location: call_loc,
                     });
@@ -410,6 +445,10 @@ impl Solver<'_> {
             else {
                 continue;
             };
+            let TypeState::Known(value_type) = self.mir.ty_slots[self.root(call.value_slot).index()]
+            else {
+                continue;
+            };
             let mut arg_types = Vec::with_capacity(call.arg_slots.len());
             let mut all_known = true;
             for slot in call.arg_slots {
@@ -427,10 +466,11 @@ impl Solver<'_> {
                 call.node,
                 StagedCallRecord {
                     staged_fn: call.staged_fn,
-                    runtime_symbol: call.runtime_symbol,
+                    runtime_target: call.runtime_target,
                     plan: call.plan,
                     arg_types,
                     arg_is_type: call.arg_is_type,
+                    value_type,
                     result_type,
                     location: call.location,
                 },

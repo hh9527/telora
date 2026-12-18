@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
-use telora_core::mir::{HirKind, Mir, ModuleKind, SealedExecutable, TypeConstructor as T, TypeId};
+use telora_core::mir::{HirKind, Mir, ModuleKind, SealedExecutable, SymbolId, TypeConstructor as T, TypeId};
 use wasm_encoder::{
     AbstractHeapType, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
@@ -63,6 +63,7 @@ pub enum CompileMode {
     Check,
     Tests,
     Service,
+    Sdk,
 }
 
 pub struct CompiledGcModule {
@@ -84,6 +85,13 @@ pub fn compile_tests(executable: &SealedExecutable<'_>) -> Result<CompiledGcModu
 
 pub fn compile_service(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
     compile_with_mode(executable, CompileMode::Service)
+}
+
+pub fn compile_sdk(
+    executable: &SealedExecutable<'_>,
+    runtime_symbols: &[SymbolId],
+) -> Result<CompiledGcModule, String> {
+    compile_with_mode_and_sdk(executable, CompileMode::Sdk, runtime_symbols)
 }
 
 struct ServiceContract {
@@ -174,6 +182,14 @@ pub fn compile_with_mode(
     executable: &SealedExecutable<'_>,
     mode: CompileMode,
 ) -> Result<CompiledGcModule, String> {
+    compile_with_mode_and_sdk(executable, mode, &[])
+}
+
+pub fn compile_with_mode_and_sdk(
+    executable: &SealedExecutable<'_>,
+    mode: CompileMode,
+    sdk_ops: &[SymbolId],
+) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
     let mut types = TypeRegistry::build(mir)?;
     let plan = Plan::new(executable, &mut types)?;
@@ -199,11 +215,24 @@ pub fn compile_with_mode(
             });
         }
         let loc = crate::loc::pack_loc(mir.hir[key.node.index()].location).unwrap_or(0);
+        let (g_name, g_mod, g_short) = if mode == CompileMode::Sdk {
+            (
+                format!("sdk_global_{demand_slot}"),
+                String::new(),
+                String::new(),
+            )
+        } else {
+            (
+                format!("{def_mod_name}::{}", def.name),
+                def_mod_name.to_owned(),
+                def.name.clone(),
+            )
+        };
         manifest.globals.push(GlobalInfo {
             symbol: sym.index() as u32,
-            name: format!("{def_mod_name}::{}", def.name),
-            module: def_mod_name.to_owned(),
-            short_name: def.name.clone(),
+            name: g_name,
+            module: g_mod,
+            short_name: g_short,
             node: key.node.index() as u32,
             loc,
             demand_slot,
@@ -703,6 +732,133 @@ pub fn compile_with_mode(
             name: "__telora_service_reset",
             ty_idx: reset_ty,
             func: reset_f,
+        });
+    }
+
+    if mode == CompileMode::Sdk {
+        let init_ty = types.alloc_fn_type(vec![], vec![ValType::I32]);
+        let mut init_f = Function::new([]);
+        let mut demand_slots: Vec<(u32, u32)> = plan
+            .demands
+            .iter()
+            .map(|(k, &slot)| (slot, plan.functions[k]))
+            .collect();
+        demand_slots.sort_by_key(|(slot, _)| *slot);
+        for (slot, fn_idx) in demand_slots {
+            init_f.instruction(&I::I32Const(0));
+            init_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+            init_f.instruction(&I::I32Const(0));
+            init_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+            init_f.instruction(&I::Call(fn_idx));
+            init_f.instruction(&I::Drop);
+            init_f.instruction(&I::GlobalGet(demand_state_global(slot)));
+            init_f.instruction(&I::I32Const(3));
+            init_f.instruction(&I::I32Eq);
+            init_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            init_f.instruction(&I::I32Const(0));
+            init_f.instruction(&I::Return);
+            init_f.instruction(&I::End);
+        }
+        init_f.instruction(&I::I32Const(1));
+        init_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_sdk_init",
+            ty_idx: init_ty,
+            func: init_f,
+        });
+
+        let call_ty = types.alloc_fn_type(
+            vec![ValType::I32, any_opt, any_opt, ValType::I64],
+            vec![any_opt],
+        );
+        let mut locals = Vec::new();
+        let dispatch_info = if !sdk_ops.is_empty() {
+            let vty = types
+                .value_type
+                .ok_or("WasmGC SDK missing std::value::Value type")?;
+            let value_w = types.infos[vty as usize]
+                .wasm_type
+                .ok_or("WasmGC SDK Value lacks wasm type")?;
+            let arr_idx = types.layouts[vty as usize]
+                .variant_names
+                .iter()
+                .position(|n| n == "Array")
+                .ok_or("WasmGC SDK Value lacks Array variant")?;
+            let arr_var_w = types.layouts[vty as usize].variant_types[arr_idx];
+            let first_key = *plan
+                .globals
+                .get(&sdk_ops[0])
+                .ok_or("WasmGC SDK runtime op missing from sealed plan")?;
+            let first_fn_ty = first_key.ty(mir, first_key.node)?;
+            let clo_w = types.layouts[first_fn_ty.index()]
+                .wasm_type
+                .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
+            locals.push((1u32, ref_concrete(true, clo_w)));
+            Some((vty, value_w, arr_var_w, clo_w))
+        } else {
+            None
+        };
+        let mut call_f = Function::new(locals);
+        call_f.instruction(&I::I32Const(0));
+        call_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+        call_f.instruction(&I::I32Const(0));
+        call_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+        if let Some((_, value_w, arr_var_w, _)) = dispatch_info {
+            let clo_l = 4u32;
+            for (idx, &rt_sym) in sdk_ops.iter().enumerate() {
+                let rt_key = *plan
+                    .globals
+                    .get(&rt_sym)
+                    .ok_or("WasmGC SDK runtime op missing from sealed plan")?;
+                let rt_fn_ty = rt_key.ty(mir, rt_key.node)?;
+                let clo_w = types.layouts[rt_fn_ty.index()]
+                    .wasm_type
+                    .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
+                let sig_w = types.layouts[rt_fn_ty.index()]
+                    .sig_type
+                    .ok_or("WasmGC SDK runtime op lacks sig_type")?;
+                call_f.instruction(&I::LocalGet(0));
+                call_f.instruction(&I::I32Const(idx as i32));
+                call_f.instruction(&I::I32Eq);
+                call_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+                call_f.instruction(&I::Call(plan.functions[&rt_key]));
+                call_f.instruction(&I::LocalTee(clo_l));
+                call_f.instruction(&I::RefIsNull);
+                call_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+                call_f.instruction(&I::RefNull(any_heap));
+                call_f.instruction(&I::Return);
+                call_f.instruction(&I::End);
+                call_f.instruction(&I::LocalGet(clo_l));
+                call_f.instruction(&I::StructGet {
+                    struct_type_index: clo_w,
+                    field_index: 2,
+                });
+                call_f.instruction(&I::LocalGet(1));
+                call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(value_w)));
+                call_f.instruction(&I::LocalGet(2));
+                call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(arr_var_w)));
+                call_f.instruction(&I::StructGet {
+                    struct_type_index: arr_var_w,
+                    field_index: 2,
+                });
+                call_f.instruction(&I::LocalGet(3));
+                call_f.instruction(&I::LocalGet(clo_l));
+                call_f.instruction(&I::StructGet {
+                    struct_type_index: clo_w,
+                    field_index: 1,
+                });
+                call_f.instruction(&I::RefAsNonNull);
+                call_f.instruction(&I::CallRef(sig_w));
+                call_f.instruction(&I::Return);
+                call_f.instruction(&I::End);
+            }
+        }
+        call_f.instruction(&I::RefNull(any_heap));
+        call_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_sdk_call",
+            ty_idx: call_ty,
+            func: call_f,
         });
     }
 

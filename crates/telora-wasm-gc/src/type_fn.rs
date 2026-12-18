@@ -33,8 +33,8 @@ enum PluginStagedFnResult {
 pub struct WasmGcTypeFnEvaluator<'a> {
     resolver: &'a PluginResolver<'a>,
     plugins: BTreeMap<(String, String), CompiledPlugin>,
-    outputs: BTreeMap<String, MetaTypeData>,
-    staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
+    pub(crate) outputs: BTreeMap<String, MetaTypeData>,
+    pub(crate) staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
     disk_dir: Option<PathBuf>,
     tmp_seq: usize,
     pub stats: TypeFnStats,

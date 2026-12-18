@@ -269,12 +269,18 @@ impl StagedFnId {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedRuntimeTarget {
+    Local(SymbolId),
+    External(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct StagedFnSpec {
     pub symbol: SymbolId,
     pub declaring_module: ModuleId,
     pub plugin_entry: String,
-    pub runtime_symbol: SymbolId,
+    pub runtime_target: StagedRuntimeTarget,
     pub vocab: BTreeMap<String, SymbolId>,
     pub rhs_node: Option<HirId>,
     pub marker_node: HirId,
@@ -284,10 +290,11 @@ pub struct StagedFnSpec {
 #[derive(Clone, Debug)]
 pub struct StagedCallRecord {
     pub staged_fn: StagedFnId,
-    pub runtime_symbol: SymbolId,
+    pub runtime_target: StagedRuntimeTarget,
     pub plan: serde_json::Value,
     pub arg_types: Vec<TypeId>,
     pub arg_is_type: Vec<bool>,
+    pub value_type: TypeId,
     pub result_type: TypeId,
     pub location: Location,
 }

@@ -18,6 +18,9 @@ pub struct BuildArgs {
     staged: Option<SnapshotArg>,
     #[arg(long = "source", requires = "snapshot", value_name = "NAME=SOURCE", value_parser = crate::parse_named_source)]
     sources: Vec<crate::NamedSource>,
+    /// Build a self-contained prebuilt SDK artifact (no upstream .telora source exposed).
+    #[arg(long, conflicts_with_all = ["snapshot", "staged", "sources"])]
+    sdk: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -76,6 +79,9 @@ fn report_phase(phase: &str, elapsed: std::time::Duration) {
 pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
     if args.snapshot.is_some() || args.staged.is_some() {
         return Err("--snapshot and --staged are deferred in WasmGC build".into());
+    }
+    if args.sdk {
+        return execute_sdk(context, args);
     }
     let _total = PhaseTimer::new("total");
     let frontend = PhaseTimer::new("frontend");
@@ -156,6 +162,82 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
         },
     )?;
 
+    let parent = args
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    file.persist(&args.output).map_err(|e| e.to_string())?;
+    Ok(0)
+}
+
+fn execute_sdk(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
+    if args.module.contains(':') {
+        return Err("--sdk expects a crate or module root, not an export path".into());
+    }
+    let mut inventory =
+        crate::static_input::Inventory::new(&context, args.module.starts_with("std/"))?;
+    inventory.normalize_eol();
+    let root = inventory.select(&args.module)?;
+    let crate_name = root.split('/').next().unwrap_or(&root).to_owned();
+    let mir = crate::wasm_cli::solve_and_expand_modules(&mut inventory, &[root]).map_err(
+        |(maybe_mir, msg)| {
+            if let Some(m) = maybe_mir
+                && !m.diagnostics.is_empty()
+            {
+                m.diagnostics
+                    .iter()
+                    .map(|d| m.sources.render(d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                msg
+            }
+        },
+    )?;
+    if mir
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return Err(mir
+            .diagnostics
+            .iter()
+            .map(|d| mir.sources.render(d))
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    let ws = inventory.workspace();
+    let resolver = match ws.as_deref() {
+        Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
+        None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
+    };
+    let bytes = telora_wasm_gc::sdk_build::build_sdk_artifact_with_data_loader(
+        &mir,
+        &resolver,
+        telora_wasm_gc::sdk_build::SdkBuildOptions {
+            crate_name,
+            publication: GcPublication {
+                version: PUBLICATION_VERSION,
+                initialization_fuel: config.initialization_fuel,
+                request_fuel: config.request_fuel,
+                memory_limit: config.memory_limit as u64,
+            },
+            bundled_data: Vec::new(),
+        },
+        |name| {
+            let (format, text) = inventory.read_data_text(name, config.data_limits.file_size)?;
+            if !matches!(format, Format::Json) {
+                return Err(format!(
+                    "YAML/TOML data module {name:?} is not supported in WasmGC SDK build (JSON only)"
+                ));
+            }
+            Ok(text.into_bytes())
+        },
+    )?;
     let parent = args
         .output
         .parent()

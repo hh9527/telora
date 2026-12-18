@@ -587,13 +587,8 @@ impl Plan {
         }
     }
 
-    fn staged_call_value_ty(&self, mir: &Mir, record: &StagedCallRecord) -> Result<TypeId, String> {
-        let rt_key = *self
-            .globals
-            .get(&record.runtime_symbol)
-            .ok_or("WasmGC: staged_fn runtime function not in sealed plan")?;
-        let rt_ty = rt_key.ty(mir, rt_key.node)?;
-        Ok(mir.types[rt_ty.index()].arguments[0])
+    fn staged_call_value_ty(&self, _mir: &Mir, record: &StagedCallRecord) -> Result<TypeId, String> {
+        Ok(record.value_type)
     }
 
     fn plan_encoders(

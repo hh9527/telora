@@ -4,11 +4,11 @@ use crate::{
     emit::Emitter,
     host_abi::*,
     plan::{Key, Special},
-    types::{TY_STR, ref_concrete},
+    types::{TY_STR, ref_abstract, ref_concrete},
 };
 use serde_json::Value as JsonValue;
-use telora_core::mir::{HirId, Role, TypeId};
-use wasm_encoder::{BlockType, Instruction as I, ValType};
+use telora_core::mir::{HirId, Role, StagedRuntimeTarget, TypeId};
+use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
 
 impl Emitter<'_> {
     pub fn emit_staged_call(&mut self, node: HirId) -> Result<u32, String> {
@@ -18,15 +18,14 @@ impl Emitter<'_> {
             .get(&node)
             .ok_or("WasmGC: missing staged call record")?
             .clone();
-        let rt_key = *self
-            .plan
-            .globals
-            .get(&record.runtime_symbol)
-            .ok_or("WasmGC: staged_fn runtime function not in sealed plan")?;
-        let rt_fn_ty = rt_key.ty(self.mir, rt_key.node)?;
-        let rt_args = &self.mir.types[rt_fn_ty.index()].arguments;
-        let value_ty = rt_args[0];
-        let args_arr_ty = rt_args[1];
+        let value_ty = record.value_type;
+        let arr_idx = self.types.layouts[value_ty.index()]
+            .variant_names
+            .iter()
+            .position(|v| v == "Array")
+            .ok_or("WasmGC: Value lacks Array variant")?;
+        let args_arr_ty = self.types.layouts[value_ty.index()].variant_payloads[arr_idx]
+            .ok_or("WasmGC: Value.Array lacks payload")?;
 
         let arg_nodes: Vec<HirId> = self.mir.hir[node.index()]
             .children
@@ -72,8 +71,42 @@ impl Emitter<'_> {
 
         let args_arr = self.build_gc_array(node, args_arr_ty, &encoded_args)?;
         let plan_val = self.emit_json_as_gc_value(node, value_ty, &record.plan)?;
-        let rt_cb = self.call_demand(rt_key)?;
-        let raw_ret = self.invoke_closure(node, rt_cb, &[plan_val, args_arr], rt_fn_ty)?;
+        let raw_ret = match &record.runtime_target {
+            StagedRuntimeTarget::Local(runtime_symbol) => {
+                let rt_key = *self
+                    .plan
+                    .globals
+                    .get(runtime_symbol)
+                    .ok_or("WasmGC: staged_fn runtime function not in sealed plan")?;
+                let rt_fn_ty = rt_key.ty(self.mir, rt_key.node)?;
+                let rt_cb = self.call_demand(rt_key)?;
+                self.invoke_closure(node, rt_cb, &[plan_val, args_arr], rt_fn_ty)?
+            }
+            StagedRuntimeTarget::External(op_name) => {
+                let args_val = self.staged_value_variant(node, value_ty, "Array", Some(args_arr))?;
+                let value_wasm_ty = self
+                    .types
+                    .wasm_type(value_ty)
+                    .ok_or("WasmGC: Value has no wasm type")?;
+                self.emit_bytes_array(op_name.as_bytes());
+                self.extend([I::I32Const(0), I::I32Const(op_name.len() as i32)]);
+                self.push_local(plan_val);
+                self.push_local(args_val);
+                self.push_node_loc(node)?;
+                self.emit(I::Call(IMP_SDK_STAGED_CALL));
+                let raw_struct = self.unwrap_or_return_null(
+                    ref_abstract(true, AbstractHeapType::Struct),
+                    self.current_return_valtype()?,
+                );
+                let out = self.local_val(value_ty);
+                self.push_local(raw_struct);
+                self.extend([
+                    I::RefCastNonNull(HeapType::Concrete(value_wasm_ty)),
+                    I::LocalSet(out),
+                ]);
+                out
+            }
+        };
 
         if record.result_type == value_ty {
             return Ok(raw_ret);

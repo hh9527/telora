@@ -41,7 +41,7 @@ pub struct AutoImplStats {
 }
 
 #[derive(Clone)]
-pub(crate) struct CompiledPlugin {
+pub struct CompiledPlugin {
     pub(crate) compiled: Arc<GcCompiled>,
     pub(crate) sha256: String,
 }
@@ -78,6 +78,17 @@ impl AutoImplCache {
 pub enum PluginResolver<'a> {
     Workspace(&'a ResolvedWorkspace),
     InMemory(BTreeMap<String, String>),
+    Prebuilt(BTreeMap<String, CompiledPlugin>),
+}
+
+pub(crate) fn compiled_plugin_from_wasm_bytes(wasm_bytes: Vec<u8>) -> Result<CompiledPlugin, String> {
+    let engine = plugin_engine()?;
+    let sha256 = sha256_hex(&[b"telora.auto_impl.plugin.gc.v1", &wasm_bytes]);
+    let compiled = GcCompiled::from_wasm_bytes(engine, wasm_bytes)?;
+    Ok(CompiledPlugin {
+        compiled: Arc::new(compiled),
+        sha256,
+    })
 }
 
 impl<'a> PluginResolver<'a> {
@@ -149,6 +160,7 @@ impl<'a> PluginResolver<'a> {
             PluginResolver::InMemory(map) => {
                 sources = map.clone();
             }
+            PluginResolver::Prebuilt(_) => unreachable!("handled in compile_stage0_plugin"),
         }
         if !sources.contains_key(&plugin_module) {
             return Err(format!(
@@ -217,6 +229,11 @@ pub(crate) fn compile_stage0_plugin(
     entry: &str,
     resolver: &PluginResolver<'_>,
 ) -> Result<CompiledPlugin, String> {
+    if let PluginResolver::Prebuilt(map) = resolver {
+        return map.get(entry).cloned().ok_or_else(|| {
+            format!("Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK")
+        });
+    }
     let (plugin_module, export_name, file_sources) =
         resolver.resolve_plugin_module(declaring_crate, entry)?;
 

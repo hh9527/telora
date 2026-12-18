@@ -137,6 +137,79 @@ impl<'a> SealedMir<'a> {
         self.publish_execution(node, roots, regex_parsers, checks)
     }
 
+    pub fn seal_sdk_roots(self, symbols: &[SymbolId]) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let failure = |message: &str| {
+            vec![Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: message.into(),
+                locs: vec![],
+            }]
+        };
+        if symbols.is_empty() {
+            return Err(failure("SDK build requires at least one exported @meta::staged_fn"));
+        }
+        let mut roots = Vec::with_capacity(symbols.len());
+        let mut first_node = None;
+        for &sym in symbols {
+            let Some(symbol) = mir.symbols.get(sym.index()) else {
+                return Err(failure("SDK runtime export has no symbol"));
+            };
+            if !matches!(
+                symbol.kind,
+                SymbolKind::Declaration(
+                    BindingKind::Let
+                        | BindingKind::Def
+                        | BindingKind::Native
+                        | BindingKind::Decl
+                        | BindingKind::Impl
+                )
+            ) {
+                return Err(failure("SDK runtime export must name a value declaration"));
+            }
+            let node = *symbol
+                .declarations
+                .last()
+                .ok_or_else(|| failure("SDK runtime export has no declaration"))?;
+            if first_node.is_none() {
+                first_node = Some(node);
+            }
+            roots.push(ExecutionRoot {
+                node,
+                instance: None,
+            });
+        }
+        let first_node = first_node.ok_or_else(|| failure("SDK build has no runtime roots"))?;
+        let regex_parsers: Vec<usize> = mir
+            .regex_parsers
+            .iter()
+            .enumerate()
+            .filter(|(_, parser)| parser.concrete)
+            .map(|(index, parser)| {
+                roots.push(ExecutionRoot {
+                    node: parser.regex_expr,
+                    instance: parser.instance,
+                });
+                index
+            })
+            .collect();
+        parse_adapter_roots(mir, &regex_parsers, &mut roots);
+        let checks = mir
+            .construction_checks
+            .iter()
+            .enumerate()
+            .filter(|(_, check)| check.concrete)
+            .map(|(index, check)| {
+                roots.push(ExecutionRoot {
+                    node: check.checker,
+                    instance: check.instance,
+                });
+                index
+            })
+            .collect();
+        self.publish_execution(first_node, roots, regex_parsers, checks)
+    }
+
     pub fn has_module_roots(&self, modules: &[ModuleId]) -> bool {
         let mir = self.mir();
         let modules = modules.iter().copied().collect::<BTreeSet<_>>();
@@ -683,11 +756,13 @@ impl SealedMir<'_> {
                 continue;
             }
             if let Some(record) = mir.staged_calls.get(&root.node) {
-                for &rt_decl in &mir.symbols[record.runtime_symbol.index()].declarations {
-                    pending.push(ExecutionRoot {
-                        node: rt_decl,
-                        instance: None,
-                    });
+                if let StagedRuntimeTarget::Local(runtime_symbol) = record.runtime_target {
+                    for &rt_decl in &mir.symbols[runtime_symbol.index()].declarations {
+                        pending.push(ExecutionRoot {
+                            node: rt_decl,
+                            instance: None,
+                        });
+                    }
                 }
                 let mut arg_index = 0usize;
                 for edge in &node.children {

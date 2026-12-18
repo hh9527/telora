@@ -295,6 +295,19 @@ pub fn json_parse_impl(
     }
 }
 
+pub fn stringify_value_ref(
+    caller: &mut Caller<'_, StoreState>,
+    val: &Rooted<StructRef>,
+) -> Result<Vec<u8>, String> {
+    let tags = match caller.data().value_pres.as_ref() {
+        Some(pres) => pres.tags,
+        None => ValueTags::from_manifest(&caller.data().manifest).map_err(|e| e.to_string())?,
+    };
+    let mut writer = Writer::new(None);
+    write_value_rec(caller, tags, val, &mut writer)?;
+    Ok(writer.output.into_bytes())
+}
+
 pub fn json_stringify_impl(
     mut caller: Caller<'_, StoreState>,
     val: Rooted<StructRef>,

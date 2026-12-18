@@ -75,6 +75,17 @@ impl GcCompiled {
         })
     }
 
+    pub fn from_wasm_bytes(engine: &GcEngine, wasm_bytes: Vec<u8>) -> Result<Self, String> {
+        let artifact = crate::artifact::read_artifact(&wasm_bytes)?;
+        let module = Module::new(&engine.engine, &wasm_bytes)
+            .map_err(|e| format!("WasmGC prebuilt compile: {e}"))?;
+        Ok(Self {
+            module,
+            wasm_bytes,
+            manifest: artifact.manifest,
+        })
+    }
+
     pub fn to_aot_bytes(&self) -> Result<Vec<u8>, String> {
         self.module
             .serialize()
@@ -227,7 +238,26 @@ impl GcSession {
         compiled: &GcCompiled,
         data_inputs: &[GcDataInput<'_>],
     ) -> Result<(GcEvalOutcome, StoreState), String> {
+        Self::eval_store_state_with_data_and_bridge(engine, compiled, data_inputs, None)
+    }
+
+    pub fn eval_with_bridge(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
+    ) -> Result<GcEvalOutcome, String> {
+        let (outcome, _) = Self::eval_store_state_with_data_and_bridge(engine, compiled, &[], bridge)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn eval_store_state_with_data_and_bridge(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        data_inputs: &[GcDataInput<'_>],
+        bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
+    ) -> Result<(GcEvalOutcome, StoreState), String> {
         let (mut store, instance) = instantiate_store(engine, &compiled.module, &compiled.manifest)?;
+        store.data_mut().sdk_bridge = bridge;
         inject_data_inputs(&mut store, &instance, data_inputs)?;
         let root_fn = instance
             .get_func(&mut store, "__telora_root")
@@ -275,6 +305,15 @@ impl GcSession {
         compiled: &GcCompiled,
         input_json: &serde_json::Value,
     ) -> Result<GcJsonCallOutcome, String> {
+        Self::call_root_json_with_bridge(engine, compiled, input_json, None)
+    }
+
+    pub fn call_root_json_with_bridge(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        input_json: &serde_json::Value,
+        bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
+    ) -> Result<GcJsonCallOutcome, String> {
         let root_info = &compiled.manifest.types[compiled.manifest.root_type as usize];
         if root_info.fn_params.len() != 1 {
             return Err("WasmGC call_root_json requires 1-argument root function".into());
@@ -283,6 +322,7 @@ impl GcSession {
         let ret_ty = root_info.fn_ret.ok_or("WasmGC root function missing return type")?;
 
         let (mut store, instance) = instantiate_store(engine, &compiled.module, &compiled.manifest)?;
+        store.data_mut().sdk_bridge = bridge;
         let type_pres = if let Some(witness) = instance.get_func(&mut store, "__telora_arg_witness")
         {
             TypePres::extract(&mut store, &compiled.manifest, &witness)

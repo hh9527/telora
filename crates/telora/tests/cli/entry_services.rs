@@ -712,3 +712,84 @@ fn standalone_artifact_preserves_type_identity_checks_and_memory_limits() {
         .is_err()
     );
 }
+
+#[test]
+fn build_sdk_cli_bundles_interface_and_executes_in_memory_without_sources() {
+    let example_app = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/staged-query/app")
+        .canonicalize()
+        .unwrap();
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let sdk_path = out_dir.path().join("staged-query-sdk.wasm");
+
+    let output = telora(&example_app)
+        .args(["build", "--sdk", "app", "-o", sdk_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "telora build --sdk failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let sdk_bytes = fs::read(&sdk_path).unwrap();
+    assert!(
+        !sdk_bytes
+            .windows(b"row_matches_filters".len())
+            .any(|w| w == b"row_matches_filters"),
+        "private SDK runtime helper name leaked into sdk.wasm"
+    );
+
+    let mut host = telora_wasm_gc::sdk_host::SdkHost::load(&sdk_bytes).unwrap();
+    let agent_src = r#"
+use std::array as array;
+use app::domain::{ DateTimeUtc, Table, UserId };
+use app::query::{ from, filter_gt, take, project, execute };
+
+type User = struct {
+    id: UserId,
+    name: String,
+    age: Int,
+    created_at: DateTimeUtc,
+    secret_hash: String,
+};
+
+type Req = struct { min_age: Int };
+
+pub def run: Fn(Req) -> Array((String, String, Int)) = fn(req) {
+    let db: Array(User) = [
+        { id: UserId("u1"), name: "Alice", age: 17, created_at: DateTimeUtc(100), secret_hash: "s1" },
+        { id: UserId("u2"), name: "Bob", age: 25, created_at: DateTimeUtc(200), secret_hash: "s2" },
+        { id: UserId("u3"), name: "Carol", age: 31, created_at: DateTimeUtc(300), secret_hash: "s3" },
+    ];
+    let Table(rows) = from(User)
+        |> filter_gt\(_, "age", req.min_age)
+        |> take\(_, 2)
+        |> project\(_, ["id", "name", "created_at"])
+        |> execute\(_, db);
+    array::map(rows, fn(r) {
+        let UserId(uid) = r.id;
+        let DateTimeUtc(ts) = r.created_at;
+        (uid, r.name, ts)
+    })
+};
+"#;
+    let outcome = host
+        .eval_fn_json(
+            "isolated_agent",
+            agent_src,
+            "run",
+            &serde_json::json!({ "min_age": 20 }),
+        )
+        .unwrap();
+    assert!(
+        outcome.trap.is_none(),
+        "trap={:?} diags={:?}",
+        outcome.trap,
+        outcome.diagnostics
+    );
+    assert_eq!(
+        outcome.json,
+        Some(serde_json::json!([["u2", "Bob", 200], ["u3", "Carol", 300]]))
+    );
+}

@@ -48,9 +48,7 @@ pub struct BlameRecord {
     pub message: String,
     pub locs: Vec<i64>,
 }
-
 pub use crate::host_util::FmtNode;
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GcDebugEvent {
     pub name: String,
@@ -92,6 +90,7 @@ pub struct StoreState {
     pub active_globals: Vec<u32>,
     pub service_metadata: BTreeMap<String, String>,
     pub build_information: BTreeMap<String, String>,
+    pub sdk_bridge: Option<Arc<dyn crate::sdk_host::SdkCallBridge>>,
 }
 
 impl StoreState {
@@ -124,6 +123,7 @@ impl StoreState {
             active_globals: Vec::new(),
             service_metadata: BTreeMap::new(),
             build_information: BTreeMap::new(),
+            sdk_bridge: None,
         }
     }
 
@@ -1493,6 +1493,6 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
             Ok(id)
         },
     )?;
-
+    crate::sdk_host::bind_sdk_host_import(&mut linker)?;
     Ok(linker)
 }

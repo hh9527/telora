@@ -67,7 +67,8 @@ pub const IMP_GLOBAL_ENTER: u32 = 61;
 pub const IMP_GLOBAL_LEAVE: u32 = 62;
 pub const IMP_REGEX_CHECK_FIELDS: u32 = 63;
 pub const IMP_FMT_CONCAT: u32 = 64;
-pub const HOST_IMPORT_COUNT: u32 = 65;
+pub const IMP_SDK_STAGED_CALL: u32 = 65;
+pub const HOST_IMPORT_COUNT: u32 = 66;
 
 pub const ERROR_OVERFLOW: i32 = 1;
 pub const ERROR_DIVISION: i32 = 2;
@@ -163,6 +164,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("global_leave", vec![], vec![]),
         ("regex_check_fields", vec![ValType::I64, ValType::I32, any_arr_r], vec![ValType::I32]),
         ("fmt_concat", vec![abs_arr, ValType::I32, ValType::I32, abs_arr, ValType::I32, ValType::I32], vec![ValType::I32]),
+        ("sdk_staged_call", vec![arr_r, ValType::I32, ValType::I32, abs_struct, abs_struct, ValType::I64], vec![abs_struct_opt]),
     ];
 
     for (name, params, results) in specs {

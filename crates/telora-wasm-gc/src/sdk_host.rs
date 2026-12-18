@@ -1,0 +1,563 @@
+//! Pure in-memory SDK host: loads `sdk.wasm` once and checks/runs transient scripts in memory.
+use crate::{
+    artifact::GcBundledData,
+    auto_impl::runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes},
+    host::{GcRuntimeConfig, StoreState, read_bytes_slice},
+    host_json::{parse_json_bytes_to_value_ref, stringify_value_ref},
+    output::{decode_anyref, decode_diagnostics, gc_value_to_serde_json},
+    sdk::{SdkMetadata, read_sdk_artifact},
+    session::{GcCompiled, GcDataInput, GcEngine, GcEvalOutcome, GcJsonCallOutcome, GcSession, inject_data_inputs, instantiate_store},
+    type_fn::{TypeFnStats, WasmGcTypeFnEvaluator},
+    types::Manifest,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use telora_core::{
+    CompilerOptions,
+    mir::{MetaStagedCallOutput, MetaTypeData, Mir, ModuleKind, ModuleTarget},
+    module_resolve::{self, ModuleSpec},
+    source::Severity,
+    static_sources::{BUILTINS, native_module},
+    symbol_resolve, type_resolve,
+};
+use wasmtime::{Caller, Instance, Module, RootScope, Rooted, Store, StructRef, Val};
+
+#[derive(Clone, Debug)]
+pub struct SdkCallError {
+    pub message: String,
+}
+
+pub trait SdkCallBridge: Send + Sync {
+    fn call_op(
+        &self,
+        op_name: &str,
+        plan_json: &[u8],
+        args_json: &[u8],
+    ) -> Result<Vec<u8>, SdkCallError>;
+}
+
+pub fn bind_sdk_host_import(linker: &mut wasmtime::Linker<StoreState>) -> wasmtime::Result<()> {
+    linker.func_wrap(
+        "telora_host",
+        "sdk_staged_call",
+        |mut caller: Caller<'_, StoreState>,
+         op_arr: Rooted<wasmtime::ArrayRef>,
+         op_start: i32,
+         op_len: i32,
+         plan: Rooted<StructRef>,
+         args: Rooted<StructRef>,
+         loc_val: i64|
+         -> wasmtime::Result<Option<Rooted<StructRef>>> {
+            let op_bytes = read_bytes_slice(&mut caller, &op_arr, op_start, op_start + op_len)?;
+            let Ok(op_name) = core::str::from_utf8(&op_bytes) else {
+                caller
+                    .data_mut()
+                    .push_error("sdk_staged_call: invalid UTF-8 op name", loc_val);
+                return Ok(None);
+            };
+            let plan_json = match stringify_value_ref(&mut caller, &plan) {
+                Ok(b) => b,
+                Err(msg) => {
+                    caller
+                        .data_mut()
+                        .push_error(format!("sdk_staged_call encode plan: {msg}"), loc_val);
+                    return Ok(None);
+                }
+            };
+            let args_json = match stringify_value_ref(&mut caller, &args) {
+                Ok(b) => b,
+                Err(msg) => {
+                    caller
+                        .data_mut()
+                        .push_error(format!("sdk_staged_call encode args: {msg}"), loc_val);
+                    return Ok(None);
+                }
+            };
+            let Some(bridge) = caller.data().sdk_bridge.clone() else {
+                caller
+                    .data_mut()
+                    .push_error("sdk_staged_call invoked without an attached SdkHost", loc_val);
+                return Ok(None);
+            };
+            let ret_json = match bridge.call_op(op_name, &plan_json, &args_json) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    caller.data_mut().push_error(err.message, loc_val);
+                    return Ok(None);
+                }
+            };
+            match parse_json_bytes_to_value_ref(&mut caller, &ret_json, "sdk:return", None, loc_val)? {
+                Ok(vref) => Ok(Some(vref)),
+                Err(msg) => {
+                    caller
+                        .data_mut()
+                        .push_error(format!("sdk_staged_call decode return: {msg}"), loc_val);
+                    Ok(None)
+                }
+            }
+        },
+    )?;
+    Ok(())
+}
+
+struct WarmSdkRuntime {
+    engine: GcEngine,
+    module: Module,
+    manifest: Manifest,
+    bundled_data: Vec<GcBundledData>,
+    op_index: BTreeMap<String, i32>,
+    store: Store<StoreState>,
+    instance: Instance,
+    init_fuel: u64,
+    request_fuel: u64,
+}
+
+impl WarmSdkRuntime {
+    fn boot(
+        engine: &GcEngine,
+        module: &Module,
+        manifest: &Manifest,
+        bundled_data: &[GcBundledData],
+    ) -> Result<(Store<StoreState>, Instance), String> {
+        let (mut store, instance) = instantiate_store(engine, module, manifest)?;
+        if !bundled_data.is_empty() {
+            let inputs: Vec<GcDataInput<'_>> = bundled_data
+                .iter()
+                .map(|d| GcDataInput {
+                    symbol: d.symbol,
+                    name: &d.name,
+                    src_id: None,
+                    bytes: &d.json_bytes,
+                })
+                .collect();
+            inject_data_inputs(&mut store, &instance, &inputs)?;
+        }
+        let init_fn = instance
+            .get_func(&mut store, "__telora_sdk_init")
+            .ok_or("SDK artifact missing __telora_sdk_init export")?;
+        let mut res = [Val::I32(0)];
+        init_fn
+            .call(&mut store, &[], &mut res)
+            .map_err(|e| format!("SDK init trapped: {e:?}"))?;
+        if res[0].i32() != Some(1) {
+            let msg = decode_diagnostics(store.data())
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(if msg.is_empty() {
+                "SDK initialization failed".into()
+            } else {
+                format!("SDK initialization failed: {msg}")
+            });
+        }
+        Ok((store, instance))
+    }
+
+    fn reboot(&mut self) -> Result<(), String> {
+        let _ = self.store.set_fuel(self.init_fuel);
+        let (store, instance) = Self::boot(
+            &self.engine,
+            &self.module,
+            &self.manifest,
+            &self.bundled_data,
+        )?;
+        self.store = store;
+        self.instance = instance;
+        Ok(())
+    }
+
+    fn invoke(&mut self, op_name: &str, plan_json: &[u8], args_json: &[u8]) -> Result<Vec<u8>, SdkCallError> {
+        let Some(&op_idx) = self.op_index.get(op_name) else {
+            return Err(SdkCallError {
+                message: format!("unknown SDK operation `{op_name}`"),
+            });
+        };
+        let vty = self.manifest.value_type.ok_or_else(|| SdkCallError {
+            message: "SDK manifest missing std::value::Value".into(),
+        })?;
+        self.store.data_mut().diagnostics.clear();
+        self.store.data_mut().debug_events.clear();
+        if self.store.set_fuel(self.request_fuel).is_err() {
+            let _ = self.reboot();
+            return Err(SdkCallError {
+                message: "SDK fuel reset failed".into(),
+            });
+        }
+
+        let call_fn = match self.instance.get_func(&mut self.store, "__telora_sdk_call") {
+            Some(f) => f,
+            None => {
+                return Err(SdkCallError {
+                    message: "SDK artifact missing __telora_sdk_call export".into(),
+                });
+            }
+        };
+
+        let mut trap_or_err: Option<String> = None;
+        let out_bytes: Option<Vec<u8>> = {
+            let mut scope = RootScope::new(&mut self.store);
+            let plan_ref =
+                parse_json_bytes_to_value_ref(&mut scope, plan_json, "sdk:plan", None, 0)
+                    .map_err(|e| SdkCallError {
+                        message: format!("SDK plan parse: {e}"),
+                    })?
+                    .map_err(|msg| SdkCallError {
+                        message: format!("SDK plan parse: {msg}"),
+                    })?;
+            let args_ref =
+                parse_json_bytes_to_value_ref(&mut scope, args_json, "sdk:args", None, 0)
+                    .map_err(|e| SdkCallError {
+                        message: format!("SDK args parse: {e}"),
+                    })?
+                    .map_err(|msg| SdkCallError {
+                        message: format!("SDK args parse: {msg}"),
+                    })?;
+            let mut results = [Val::I32(0)];
+            match call_fn.call(
+                &mut scope,
+                &[
+                    Val::I32(op_idx),
+                    Val::AnyRef(Some(plan_ref.to_anyref())),
+                    Val::AnyRef(Some(args_ref.to_anyref())),
+                    Val::I64(0),
+                ],
+                &mut results,
+            ) {
+                Ok(()) => match results[0].anyref() {
+                    Some(Some(any_ref)) => {
+                        match decode_anyref(&mut scope, &self.manifest, vty, *any_ref) {
+                            Ok(gc_val) => match gc_value_to_serde_json(&gc_val, &self.manifest, vty) {
+                                Ok(json) => match serde_json::to_vec(&json) {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(e) => {
+                                        trap_or_err = Some(format!("SDK return encode: {e}"));
+                                        None
+                                    }
+                                },
+                                Err(e) => {
+                                    trap_or_err = Some(format!("SDK return json: {e}"));
+                                    None
+                                }
+                            },
+                            Err(e) => {
+                                trap_or_err = Some(format!("SDK return decode: {e}"));
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                },
+                Err(err) => {
+                    trap_or_err = Some(format!("SDK operation `{op_name}` trapped: {err:?}"));
+                    None
+                }
+            }
+        };
+
+        if let Some(bytes) = out_bytes {
+            return Ok(bytes);
+        }
+        let diags = decode_diagnostics(self.store.data())
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let msg = trap_or_err.unwrap_or_else(|| {
+            if diags.is_empty() {
+                format!("SDK operation `{op_name}` failed")
+            } else {
+                format!("SDK operation `{op_name}` failed: {diags}")
+            }
+        });
+        // Recover warm SDK runtime cleanly if a trap left state partially evaluated.
+        if msg.contains("trapped") {
+            let _ = self.reboot();
+        }
+        Err(SdkCallError { message: msg })
+    }
+}
+
+struct SharedWarmSdk(Mutex<WarmSdkRuntime>);
+
+impl SdkCallBridge for SharedWarmSdk {
+    fn call_op(
+        &self,
+        op_name: &str,
+        plan_json: &[u8],
+        args_json: &[u8],
+    ) -> Result<Vec<u8>, SdkCallError> {
+        let mut guard = self.0.lock().map_err(|_| SdkCallError {
+            message: "SDK runtime lock poisoned".into(),
+        })?;
+        guard.invoke(op_name, plan_json, args_json)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SdkCheckOutcome {
+    pub success: bool,
+    pub diagnostics: Vec<String>,
+}
+
+pub struct SdkHost {
+    meta: SdkMetadata,
+    stage0_plugins: BTreeMap<String, CompiledPlugin>,
+    stage0_outputs: BTreeMap<String, MetaTypeData>,
+    stage0_staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
+    pub stage0_stats: TypeFnStats,
+    warm_sdk: Arc<SharedWarmSdk>,
+    transient_engine: GcEngine,
+}
+
+impl SdkHost {
+    pub fn load(sdk_wasm_bytes: &[u8]) -> Result<Self, String> {
+        let artifact = read_sdk_artifact(sdk_wasm_bytes)?;
+        let (init_fuel, request_fuel, memory_limit) = if let Some(ref pub_meta) = artifact.gc.publication
+        {
+            (
+                pub_meta.initialization_fuel,
+                pub_meta.request_fuel,
+                pub_meta.memory_limit as usize,
+            )
+        } else {
+            (200_000_000, 200_000_000, 64 << 20)
+        };
+        Self::load_with_limits(sdk_wasm_bytes, init_fuel, request_fuel, memory_limit)
+    }
+
+    pub fn load_with_limits(
+        sdk_wasm_bytes: &[u8],
+        init_fuel: u64,
+        request_fuel: u64,
+        memory_limit: usize,
+    ) -> Result<Self, String> {
+        let artifact = read_sdk_artifact(sdk_wasm_bytes)?;
+        let mut stage0_plugins = BTreeMap::new();
+        for (entry, bytes) in artifact.stage0_wasms {
+            let compiled = compiled_plugin_from_wasm_bytes(bytes)?;
+            stage0_plugins.insert(entry, compiled);
+        }
+        let sdk_config = GcRuntimeConfig {
+            fuel_budget: init_fuel,
+            gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
+            gc_heap_limit_bytes: memory_limit as u64,
+            linear_memory_limit_bytes: memory_limit,
+        };
+        let sdk_engine = GcEngine::new(sdk_config)?;
+        let sdk_module = Module::new(&sdk_engine.engine, sdk_wasm_bytes)
+            .map_err(|e| format!("SDK module compile: {e}"))?;
+        let (store, instance) = WarmSdkRuntime::boot(
+            &sdk_engine,
+            &sdk_module,
+            &artifact.gc.manifest,
+            &artifact.gc.bundled_data,
+        )?;
+        let op_index = artifact
+            .meta
+            .runtime_ops
+            .iter()
+            .enumerate()
+            .map(|(i, op)| (op.op_name.clone(), i as i32))
+            .collect();
+        let warm_sdk = Arc::new(SharedWarmSdk(Mutex::new(WarmSdkRuntime {
+            engine: sdk_engine,
+            module: sdk_module,
+            manifest: artifact.gc.manifest,
+            bundled_data: artifact.gc.bundled_data,
+            op_index,
+            store,
+            instance,
+            init_fuel,
+            request_fuel,
+        })));
+        let transient_engine = GcEngine::new(GcRuntimeConfig {
+            fuel_budget: request_fuel,
+            gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
+            gc_heap_limit_bytes: memory_limit as u64,
+            linear_memory_limit_bytes: memory_limit,
+        })?;
+        Ok(Self {
+            meta: artifact.meta,
+            stage0_plugins,
+            stage0_outputs: BTreeMap::new(),
+            stage0_staged_outputs: BTreeMap::new(),
+            stage0_stats: TypeFnStats::default(),
+            warm_sdk,
+            transient_engine,
+        })
+    }
+
+    pub fn metadata(&self) -> &SdkMetadata {
+        &self.meta
+    }
+
+    pub fn set_transient_limits(&mut self, fuel: u64, memory_limit: usize) -> Result<(), String> {
+        self.transient_engine = GcEngine::new(GcRuntimeConfig {
+            fuel_budget: fuel,
+            gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
+            gc_heap_limit_bytes: memory_limit as u64,
+            linear_memory_limit_bytes: memory_limit,
+        })?;
+        Ok(())
+    }
+
+    fn resolve_transient_mir(&mut self, root_module: &str, source: &str) -> Result<Mir, Vec<String>> {
+        if root_module == self.meta.crate_name
+            || root_module.starts_with(&format!("{}/", self.meta.crate_name))
+        {
+            return Err(vec![format!(
+                "script module name {:?} conflicts with SDK crate {:?}",
+                root_module, self.meta.crate_name
+            )]);
+        }
+        let mut inventory = Vec::new();
+        let mut texts = BTreeMap::new();
+        for &(name, text) in BUILTINS {
+            inventory.push(ModuleSpec {
+                native: native_module(name),
+                name: name.to_owned(),
+                kind: ModuleKind::Source,
+                implicit_imports: if name == "std/prelude" {
+                    vec![]
+                } else {
+                    vec!["std/prelude".into()]
+                },
+            });
+            texts.insert(name.to_owned(), text.to_owned());
+        }
+        for iface in &self.meta.modules {
+            inventory.push(ModuleSpec {
+                native: None,
+                name: iface.name.clone(),
+                kind: ModuleKind::Source,
+                implicit_imports: vec!["std/prelude".into()],
+            });
+            texts.insert(iface.name.clone(), iface.source.clone());
+        }
+        inventory.push(ModuleSpec {
+            native: None,
+            name: root_module.to_owned(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        });
+        texts.insert(root_module.to_owned(), source.to_owned());
+
+        let roots = vec![root_module.to_owned()];
+        let mut mir = module_resolve::resolve(inventory, &roots, |_, name| {
+            texts
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing module {name:?}"))
+        });
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
+        }
+        symbol_resolve::resolve(&mut mir);
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
+        }
+
+        let resolver = PluginResolver::Prebuilt(self.stage0_plugins.clone());
+        let mut evaluator = WasmGcTypeFnEvaluator::new(&resolver);
+        evaluator.outputs = std::mem::take(&mut self.stage0_outputs);
+        evaluator.staged_outputs = std::mem::take(&mut self.stage0_staged_outputs);
+        evaluator.stats = self.stage0_stats.clone();
+        type_resolve::resolve_with_hooks(
+            &mut mir,
+            CompilerOptions::default(),
+            &Default::default(),
+            Some(&mut evaluator),
+        );
+        self.stage0_outputs = std::mem::take(&mut evaluator.outputs);
+        self.stage0_staged_outputs = std::mem::take(&mut evaluator.staged_outputs);
+        self.stage0_stats = evaluator.stats.clone();
+
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
+        }
+        Ok(mir)
+    }
+
+    fn compile_transient_export(
+        &mut self,
+        root_module: &str,
+        source: &str,
+        export_name: &str,
+    ) -> Result<GcCompiled, String> {
+        let mir = self
+            .resolve_transient_mir(root_module, source)
+            .map_err(|ds| ds.join("\n"))?;
+        let sealed = mir.seal().map_err(|ds| {
+            ds.iter()
+                .map(|d| mir.sources.render(d))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+            return Err("transient script root did not bind".into());
+        };
+        let symbol = *mir.exports[root_id.index()]
+            .iter()
+            .find(|s| mir.symbols[s.index()].name == export_name)
+            .ok_or_else(|| format!("transient script does not export `{export_name}`"))?;
+        let exe = sealed.seal_export(symbol).map_err(|ds| {
+            ds.iter()
+                .map(|d| mir.sources.render(d))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        GcCompiled::compile(&self.transient_engine, &exe)
+    }
+
+    pub fn check_source(&mut self, root_module: &str, source: &str) -> SdkCheckOutcome {
+        match self.resolve_transient_mir(root_module, source) {
+            Ok(mir) => match mir.seal() {
+                Ok(_) => SdkCheckOutcome {
+                    success: true,
+                    diagnostics: mir
+                        .diagnostics
+                        .iter()
+                        .map(|d| mir.sources.render(d))
+                        .collect(),
+                },
+                Err(ds) => SdkCheckOutcome {
+                    success: false,
+                    diagnostics: ds.iter().map(|d| mir.sources.render(d)).collect(),
+                },
+            },
+            Err(diagnostics) => SdkCheckOutcome {
+                success: false,
+                diagnostics,
+            },
+        }
+    }
+
+    pub fn eval_export(
+        &mut self,
+        root_module: &str,
+        source: &str,
+        export_name: &str,
+    ) -> Result<GcEvalOutcome, String> {
+        let compiled = self.compile_transient_export(root_module, source, export_name)?;
+        GcSession::eval_with_bridge(&self.transient_engine, &compiled, Some(self.warm_sdk.clone()))
+    }
+
+    pub fn eval_fn_json(
+        &mut self,
+        root_module: &str,
+        source: &str,
+        export_name: &str,
+        input_json: &serde_json::Value,
+    ) -> Result<GcJsonCallOutcome, String> {
+        let compiled = self.compile_transient_export(root_module, source, export_name)?;
+        GcSession::call_root_json_with_bridge(
+            &self.transient_engine,
+            &compiled,
+            input_json,
+            Some(self.warm_sdk.clone()),
+        )
+    }
+}
