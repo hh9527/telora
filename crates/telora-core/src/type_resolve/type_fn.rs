@@ -3,7 +3,7 @@ use crate::mir::{
     CanonicalTypeIndex, MetaNamedTypeRef, MetaOpaqueFieldDecl, MetaOpaqueTypeDecl, MetaOpaqueTypeRef,
     MetaOpaqueVariantDecl, MetaTypeAttrArg, MetaTypeAttrInstance, MetaTypeData, MetaTypeDiagnostic,
     MetaTypeEvalArg, MetaTypeEvalInput, MetaTypeIndex, MetaTypeKind, MetaTypeLoc, MetaTypeSym,
-    TypeFnEvalRequest, TypeFnId, TypeFnSpec, TypeIndexId, canonicalize_json,
+    Stage0Target, TypeFnEvalRequest, TypeFnId, TypeFnSpec, TypeIndexId, canonicalize_json,
 };
 use crate::source::TextRange;
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,6 +124,100 @@ impl Solver<'_> {
         None
     }
 
+    pub(super) fn find_meta_abi_type_symbol(&self, name: &str) -> Option<SymbolId> {
+        for idx in 0..self.mir.symbols.len() {
+            let sym = SymbolId(idx as u32);
+            if self.nominal_index[idx].is_some() && self.is_meta_abi_symbol(sym, name) {
+                return Some(sym);
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_stage0_target(
+        &mut self,
+        arg_node: HirId,
+        attr_name: &str,
+        input_type_name: &str,
+        ok_type_name: &str,
+    ) -> Option<Stage0Target> {
+        let arg_loc = self.mir.hir[arg_node.index()].location;
+        if let HirKind::String(s) = &self.mir.hir[arg_node.index()].kind {
+            if let Some(entry) = s.strip_prefix("sdk_stage0:") {
+                if entry.is_empty() {
+                    self.mir.diagnostics.push(Diagnostic::error(
+                        format!("{attr_name} `sdk_stage0:` target requires an entry name"),
+                        arg_loc,
+                    ));
+                    return None;
+                }
+                return Some(Stage0Target::SdkEntry(entry.to_owned()));
+            }
+            if !s.is_empty() && s.contains(':') && s.contains('/') {
+                return Some(Stage0Target::ExternalPlugin(s.clone()));
+            }
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!(
+                    "{attr_name} first argument must be `\"crate/module:export\"`, `\"sdk_stage0:<entry>\"`, or a visible Stage 0 function"
+                ),
+                arg_loc,
+            ));
+            return None;
+        }
+        let Some(stage0_sym) = self.resolve_static_symbol(arg_node) else {
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!(
+                    "{attr_name} first argument must be `\"crate/module:export\"`, `\"sdk_stage0:<entry>\"`, or a visible Stage 0 function"
+                ),
+                arg_loc,
+            ));
+            return None;
+        };
+        if !matches!(
+            self.mir.symbols[stage0_sym.index()].kind,
+            SymbolKind::Declaration(
+                BindingKind::Def | BindingKind::Let | BindingKind::Decl | BindingKind::Native
+            )
+        ) {
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!("{attr_name} Stage 0 function target must refer to a value/function declaration"),
+                arg_loc,
+            ));
+            return None;
+        }
+        if !self.mir.symbol_generics[stage0_sym.index()].is_empty() {
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!(
+                    "{attr_name} Stage 0 function must not be generic; it must have type `Fn(meta::{input_type_name}) -> Result(meta::{ok_type_name}, meta::Diagnostic)`"
+                ),
+                arg_loc,
+            ));
+            return None;
+        }
+        let (Some(input_sym), Some(ok_sym), Some(diag_sym)) = (
+            self.find_meta_abi_type_symbol(input_type_name),
+            self.find_meta_abi_type_symbol(ok_type_name),
+            self.find_meta_abi_type_symbol("Diagnostic"),
+        ) else {
+            self.mir.diagnostics.push(Diagnostic::error(
+                format!("{attr_name} requires std::meta types in compilation unit"),
+                arg_loc,
+            ));
+            return None;
+        };
+        let input_ty = self.structure(TypeConstructor::Nominal(input_sym), vec![]);
+        let ok_ty = self.structure(TypeConstructor::Nominal(ok_sym), vec![]);
+        let diag_ty = self.structure(TypeConstructor::Nominal(diag_sym), vec![]);
+        let res_ty = self.structure(TypeConstructor::Result, vec![ok_ty, diag_ty]);
+        let expected_fn_ty = self.structure(TypeConstructor::Function, vec![input_ty, res_ty]);
+        self.equal(
+            self.mir.symbol_types[stage0_sym.index()],
+            expected_fn_ty,
+            Some(arg_loc),
+        );
+        Some(Stage0Target::Local(stage0_sym))
+    }
+
     fn mark_type_fn_const_subtree(&mut self, root: HirId) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -209,25 +303,18 @@ impl Solver<'_> {
                     continue;
                 }
 
-                // Handle @meta::type_fn("crate/module:export"[, { Alias: Type, ... }])
+                // Handle @meta::type_fn(plugin_or_local[, { Alias: Type, ... }])
                 if !(1..=2).contains(&args.len()) {
                     self.mir.diagnostics.push(Diagnostic::error(
-                        "@meta::type_fn requires 1 or 2 arguments: (\"crate/module:export\"[, vocab])",
+                        "@meta::type_fn requires 1 or 2 arguments: (\"crate/module:export\" | stage0_fn[, vocab])",
                         decor_loc,
                     ));
                     continue;
                 }
-                let plugin_entry = match &self.mir.hir[args[0].index()].kind {
-                    HirKind::String(s) if !s.is_empty() && s.contains(':') && s.contains('/') => {
-                        s.clone()
-                    }
-                    _ => {
-                        self.mir.diagnostics.push(Diagnostic::error(
-                            "@meta::type_fn first argument must be a string literal `\"crate/module:export\"`",
-                            self.mir.hir[args[0].index()].location,
-                        ));
-                        continue;
-                    }
+                let Some(stage0_target) =
+                    self.parse_stage0_target(args[0], "@meta::type_fn", "TypeEvalInput", "TypeData")
+                else {
+                    continue;
                 };
 
                 let Some(vocab) = args
@@ -270,7 +357,7 @@ impl Solver<'_> {
                 self.mir.type_fns.push(TypeFnSpec {
                     symbol: type_sym,
                     declaring_module: module,
-                    plugin_entry,
+                    stage0_target,
                     param_count,
                     vocab,
                     rhs_node: Some(rhs_node),
@@ -1166,8 +1253,25 @@ impl Solver<'_> {
             }
         }
 
+        let plugin_entry_str = match &spec.stage0_target {
+            Stage0Target::ExternalPlugin(entry) => entry.clone(),
+            Stage0Target::SdkEntry(entry) => format!("sdk_stage0:{entry}"),
+            Stage0Target::Local(sym) => {
+                self.conflict(
+                    result_slot,
+                    result_slot,
+                    Some(call_loc),
+                    format!(
+                        "type function `{tf_name}` uses in-SDK Stage 0 function `{}` and must be called from a downstream module via a built SDK artifact (`telora build --sdk`)",
+                        self.mir.symbols[sym.index()].name
+                    ),
+                );
+                return None;
+            }
+        };
+
         let cache_payload = serde_json::json!({
-            "entry": spec.plugin_entry,
+            "entry": plugin_entry_str,
             "vocab": vocab_by_sym.values().collect::<Vec<_>>(),
             "args": args,
             "decls": registry.decls,
@@ -1192,7 +1296,7 @@ impl Solver<'_> {
                 .to_owned();
             let req = TypeFnEvalRequest {
                 declaring_crate,
-                plugin_entry: spec.plugin_entry.clone(),
+                plugin_entry: plugin_entry_str,
                 input: MetaTypeEvalInput {
                     args,
                     arg_locs,
@@ -1209,8 +1313,7 @@ impl Solver<'_> {
         } else {
             Err(MetaTypeDiagnostic {
                 message: format!(
-                    "type function `{tf_name}` ({}) requires a Stage 0 evaluator",
-                    spec.plugin_entry
+                    "type function `{tf_name}` ({plugin_entry_str}) requires a Stage 0 evaluator",
                 ),
                 loc: None,
             })

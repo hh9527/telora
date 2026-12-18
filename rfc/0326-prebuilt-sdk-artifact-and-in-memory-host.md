@@ -43,3 +43,19 @@ pub type from = meta::StagedFn;
 
 - **本地绑定（`StagedRuntimeTarget::Local(SymbolId)`）**：同包编译或构建 `--sdk` 时绑定至本地 `def` 闭包。
 - **外部绑定（`StagedRuntimeTarget::External(String)`）**：下游脚本检查与编译期无需本地实现函数，类型求解与冻结 `plan` 后，WasmGC 代码生成发出 `telora_host::sdk_staged_call(op_name, plan, args, loc)` 宿主导入调用，随后对返回值执行 `Special::Decode(Value, result_type)`。
+
+---
+
+## 统一热实例 Stage 0：`sdk_stage0:<entry_name>`
+
+为支持 Stage 0 在类型检查期直接读取 `sdk.wasm` 已初始化的本体/领域元数据与静态数据（`data ... = import(json)` 及预计算 `def` 全局索引），并消除多个独立 Stage 0 `.wasm` 副本：
+
+1. **SDK 本地 Stage 0 符号绑定（`Stage0Target::Local(SymbolId)`）**：
+   - `@meta::type_fn(local_stage0_fn[, vocab])`：编译器校验 `local_stage0_fn` 为非泛型值绑定，类型为 `Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnostic)`。
+   - `@meta::staged_fn(local_stage0_fn, runtime_fn[, vocab])`：编译器校验 `local_stage0_fn` 为非泛型值绑定，类型为 `Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic)`。
+2. **合成接口绑定（`Stage0Target::SdkEntry(String)`）**：
+   - `telora build --sdk` 为使用本地 Stage 0 函数的导出符号在 `telora.sdk.meta` 合成接口中生成 `"sdk_stage0:<entry_name>"`（不暴露私有 Stage 0 辅助函数名），且不为这些条目打包冗余的 `telora.sdk.stage0` 二进制。
+3. **单一 `sdk.wasm` 热执行**：
+   - `sdk.wasm` 将 `stage0_symbols` 与 `runtime_symbols` 一并 seal 进同一模块，额外导出 `__telora_arg_witness` 与 `__telora_sdk_stage0_call(s0_idx: i32, input: (ref null any)) -> (ref null any)`；`SdkMetadata::stage0_entries` 记录 `{ entry_name, module, export_name, arg_type, ret_type }`。
+   - `SdkHost` 在启动时从 `__telora_arg_witness` 提取一次 `TypePres`，并在类型检查期间将 `"sdk_stage0:<entry_name>"` 直接路由至同一常驻热实例的 `__telora_sdk_stage0_call`（命中结果同样按 `sdk_sha256` 缓存在内存表）。
+4. **向后兼容**：继续通过 `"crate/module:export"` 与 `telora.sdk.stage0` + `PluginResolver::Prebuilt` 支持外部独立 Stage 0 插件 crate。

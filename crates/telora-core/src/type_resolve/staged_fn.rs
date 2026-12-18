@@ -1,7 +1,7 @@
 use super::type_fn::{GroundCheck, OpaqueRegistry};
 use super::*;
 use crate::mir::{
-    MetaStagedCallArg, MetaStagedCallInput, MetaTypeDiagnostic, StagedCallRecord,
+    MetaStagedCallArg, MetaStagedCallInput, MetaTypeDiagnostic, Stage0Target, StagedCallRecord,
     StagedFnEvalRequest, StagedFnId, StagedFnSpec, StagedRuntimeTarget, canonicalize_json,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,22 +56,18 @@ impl Solver<'_> {
 
                 if !(2..=3).contains(&args.len()) {
                     self.mir.diagnostics.push(Diagnostic::error(
-                        "@meta::staged_fn requires 2 or 3 arguments: (\"crate/module:export\", runtime_fn[, vocab])",
+                        "@meta::staged_fn requires 2 or 3 arguments: (\"crate/module:export\" | stage0_fn, runtime_fn[, vocab])",
                         decor_loc,
                     ));
                     continue;
                 }
-                let plugin_entry = match &self.mir.hir[args[0].index()].kind {
-                    HirKind::String(s) if !s.is_empty() && s.contains(':') && s.contains('/') => {
-                        s.clone()
-                    }
-                    _ => {
-                        self.mir.diagnostics.push(Diagnostic::error(
-                            "@meta::staged_fn first argument must be a string literal `\"crate/module:export\"`",
-                            self.mir.hir[args[0].index()].location,
-                        ));
-                        continue;
-                    }
+                let Some(stage0_target) = self.parse_stage0_target(
+                    args[0],
+                    "@meta::staged_fn",
+                    "StagedCallInput",
+                    "StagedCallOutput",
+                ) else {
+                    continue;
                 };
 
                 let runtime_loc = self.mir.hir[args[1].index()].location;
@@ -188,7 +184,7 @@ impl Solver<'_> {
                 self.mir.staged_fns.push(StagedFnSpec {
                     symbol: sym,
                     declaring_module: module,
-                    plugin_entry,
+                    stage0_target,
                     runtime_target,
                     vocab,
                     rhs_node: Some(rhs_node),
@@ -309,8 +305,25 @@ impl Solver<'_> {
             }
         }
 
+        let plugin_entry_str = match &spec.stage0_target {
+            Stage0Target::ExternalPlugin(entry) => entry.clone(),
+            Stage0Target::SdkEntry(entry) => format!("sdk_stage0:{entry}"),
+            Stage0Target::Local(sym) => {
+                self.conflict(
+                    node.ty(),
+                    node.ty(),
+                    Some(call_loc),
+                    format!(
+                        "staged_fn `{sf_name}` uses in-SDK Stage 0 function `{}` and must be called from a downstream module via a built SDK artifact (`telora build --sdk`)",
+                        self.mir.symbols[sym.index()].name
+                    ),
+                );
+                return None;
+            }
+        };
+
         let cache_payload = serde_json::json!({
-            "entry": spec.plugin_entry,
+            "entry": plugin_entry_str,
             "vocab": vocab_by_sym.values().collect::<Vec<_>>(),
             "args": args,
             "decls": registry.decls,
@@ -335,7 +348,7 @@ impl Solver<'_> {
                 .to_owned();
             let req = StagedFnEvalRequest {
                 declaring_crate,
-                plugin_entry: spec.plugin_entry.clone(),
+                plugin_entry: plugin_entry_str,
                 input: MetaStagedCallInput {
                     args,
                     arg_locs,
@@ -352,8 +365,7 @@ impl Solver<'_> {
         } else {
             Err(MetaTypeDiagnostic {
                 message: format!(
-                    "staged_fn `{sf_name}` ({}) requires a Stage 0 evaluator",
-                    spec.plugin_entry
+                    "staged_fn `{sf_name}` ({plugin_entry_str}) requires a Stage 0 evaluator",
                 ),
                 loc: None,
             })

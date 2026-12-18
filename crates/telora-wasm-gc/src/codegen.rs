@@ -90,8 +90,9 @@ pub fn compile_service(executable: &SealedExecutable<'_>) -> Result<CompiledGcMo
 pub fn compile_sdk(
     executable: &SealedExecutable<'_>,
     runtime_symbols: &[SymbolId],
+    stage0_symbols: &[SymbolId],
 ) -> Result<CompiledGcModule, String> {
-    compile_with_mode_and_sdk(executable, CompileMode::Sdk, runtime_symbols)
+    compile_with_mode_and_sdk(executable, CompileMode::Sdk, runtime_symbols, stage0_symbols)
 }
 
 struct ServiceContract {
@@ -182,13 +183,14 @@ pub fn compile_with_mode(
     executable: &SealedExecutable<'_>,
     mode: CompileMode,
 ) -> Result<CompiledGcModule, String> {
-    compile_with_mode_and_sdk(executable, mode, &[])
+    compile_with_mode_and_sdk(executable, mode, &[], &[])
 }
 
 pub fn compile_with_mode_and_sdk(
     executable: &SealedExecutable<'_>,
     mode: CompileMode,
     sdk_ops: &[SymbolId],
+    sdk_stage0: &[SymbolId],
 ) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
     let mut types = TypeRegistry::build(mir)?;
@@ -247,6 +249,7 @@ pub fn compile_with_mode_and_sdk(
     };
 
     // Seed arg witness types when root is a 1-arg Function (for Stage 0 AutoImpl / JSON callers)
+    // or for in-SDK Stage 0 entry parameter types in CompileMode::Sdk.
     let apply_root_sig = if mode == CompileMode::Export
         && mir.types[root_ty.index()].constructor == T::Function
         && mir.types[root_ty.index()].arguments.len() == 2
@@ -256,6 +259,24 @@ pub fn compile_with_mode_and_sdk(
         collect_witness_types(&manifest, arg_ty.index() as u32, &mut BTreeSet::new(), &mut set);
         manifest.arg_witness_types = set.into_iter().collect();
         Some((arg_ty, types.layouts[root_ty.index()].wasm_type.unwrap(), types.layouts[root_ty.index()].sig_type.unwrap()))
+    } else if mode == CompileMode::Sdk && !sdk_stage0.is_empty() {
+        let mut visited = BTreeSet::new();
+        let mut set = BTreeSet::new();
+        for &s0_sym in sdk_stage0 {
+            let key = *plan
+                .globals
+                .get(&s0_sym)
+                .ok_or("WasmGC SDK stage0 function missing from sealed plan")?;
+            let fn_ty = key.ty(mir, key.node)?;
+            if mir.types[fn_ty.index()].constructor == T::Function
+                && mir.types[fn_ty.index()].arguments.len() == 2
+            {
+                let arg_ty = mir.types[fn_ty.index()].arguments[0];
+                collect_witness_types(&manifest, arg_ty.index() as u32, &mut visited, &mut set);
+            }
+        }
+        manifest.arg_witness_types = set.into_iter().collect();
+        None
     } else {
         None
     };
@@ -802,6 +823,8 @@ pub fn compile_with_mode_and_sdk(
         call_f.instruction(&I::I32Const(0));
         call_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
         call_f.instruction(&I::I32Const(0));
+        call_f.instruction(&I::GlobalSet(GLOBAL_PARSE_DEPTH));
+        call_f.instruction(&I::I32Const(0));
         call_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
         if let Some((_, value_w, arr_var_w, _)) = dispatch_info {
             let clo_l = 4u32;
@@ -859,6 +882,93 @@ pub fn compile_with_mode_and_sdk(
             name: "__telora_sdk_call",
             ty_idx: call_ty,
             func: call_f,
+        });
+
+        let s0_call_ty = types.alloc_fn_type(vec![ValType::I32, any_opt], vec![any_opt]);
+        let mut clo_local_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut s0_locals: Vec<(u32, ValType)> = Vec::new();
+        let mut next_s0_local = 2u32;
+        for &s0_sym in sdk_stage0 {
+            let s0_key = *plan
+                .globals
+                .get(&s0_sym)
+                .ok_or("WasmGC SDK stage0 function missing from sealed plan")?;
+            let s0_fn_ty = s0_key.ty(mir, s0_key.node)?;
+            let clo_w = types.layouts[s0_fn_ty.index()]
+                .wasm_type
+                .ok_or("WasmGC SDK stage0 fn lacks closure wasm type")?;
+            if let std::collections::btree_map::Entry::Vacant(e) = clo_local_map.entry(clo_w) {
+                e.insert(next_s0_local);
+                s0_locals.push((1u32, ref_concrete(true, clo_w)));
+                next_s0_local += 1;
+            }
+        }
+        let mut s0_f = Function::new(s0_locals);
+        s0_f.instruction(&I::I32Const(0));
+        s0_f.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
+        s0_f.instruction(&I::I32Const(0));
+        s0_f.instruction(&I::GlobalSet(GLOBAL_PARSE_DEPTH));
+        s0_f.instruction(&I::I32Const(0));
+        s0_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
+        for (idx, &s0_sym) in sdk_stage0.iter().enumerate() {
+            let s0_key = *plan
+                .globals
+                .get(&s0_sym)
+                .ok_or("WasmGC SDK stage0 function missing from sealed plan")?;
+            let s0_fn_ty = s0_key.ty(mir, s0_key.node)?;
+            if mir.types[s0_fn_ty.index()].constructor != T::Function
+                || mir.types[s0_fn_ty.index()].arguments.len() != 2
+            {
+                return Err("WasmGC SDK stage0 function must take 1 argument".into());
+            }
+            let arg_ty = mir.types[s0_fn_ty.index()].arguments[0];
+            let arg_heap = match types.wasm_type(arg_ty) {
+                Some(w) => HeapType::Concrete(w),
+                None => any_heap,
+            };
+            let clo_w = types.layouts[s0_fn_ty.index()]
+                .wasm_type
+                .ok_or("WasmGC SDK stage0 fn lacks closure wasm type")?;
+            let sig_w = types.layouts[s0_fn_ty.index()]
+                .sig_type
+                .ok_or("WasmGC SDK stage0 fn lacks sig_type")?;
+            let clo_l = clo_local_map[&clo_w];
+
+            s0_f.instruction(&I::LocalGet(0));
+            s0_f.instruction(&I::I32Const(idx as i32));
+            s0_f.instruction(&I::I32Eq);
+            s0_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            s0_f.instruction(&I::Call(plan.functions[&s0_key]));
+            s0_f.instruction(&I::LocalTee(clo_l));
+            s0_f.instruction(&I::RefIsNull);
+            s0_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            s0_f.instruction(&I::RefNull(any_heap));
+            s0_f.instruction(&I::Return);
+            s0_f.instruction(&I::End);
+            s0_f.instruction(&I::LocalGet(clo_l));
+            s0_f.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 2,
+            });
+            s0_f.instruction(&I::LocalGet(1));
+            s0_f.instruction(&I::RefCastNonNull(arg_heap));
+            s0_f.instruction(&I::I64Const(0));
+            s0_f.instruction(&I::LocalGet(clo_l));
+            s0_f.instruction(&I::StructGet {
+                struct_type_index: clo_w,
+                field_index: 1,
+            });
+            s0_f.instruction(&I::RefAsNonNull);
+            s0_f.instruction(&I::CallRef(sig_w));
+            s0_f.instruction(&I::Return);
+            s0_f.instruction(&I::End);
+        }
+        s0_f.instruction(&I::RefNull(any_heap));
+        s0_f.instruction(&I::End);
+        helpers.push(Helper {
+            name: "__telora_sdk_stage0_call",
+            ty_idx: s0_call_ty,
+            func: s0_f,
         });
     }
 

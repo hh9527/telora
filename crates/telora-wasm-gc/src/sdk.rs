@@ -28,12 +28,23 @@ pub struct SdkStage0Plugin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SdkStage0Entry {
+    pub entry_name: String,
+    pub module: String,
+    pub export_name: String,
+    pub arg_type: u32,
+    pub ret_type: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SdkMetadata {
     pub version: u32,
     pub crate_name: String,
     pub modules: Vec<SdkModuleIface>,
     pub runtime_ops: Vec<SdkRuntimeOp>,
     pub stage0_plugins: Vec<SdkStage0Plugin>,
+    #[serde(default)]
+    pub stage0_entries: Vec<SdkStage0Entry>,
 }
 
 pub struct SdkArtifact {

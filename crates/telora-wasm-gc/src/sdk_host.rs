@@ -1,13 +1,14 @@
 //! Pure in-memory SDK host: loads `sdk.wasm` once and checks/runs transient scripts in memory.
 use crate::{
     artifact::GcBundledData,
-    auto_impl::runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes},
+    auto_impl::runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes, sha256_hex},
     host::{GcRuntimeConfig, StoreState, read_bytes_slice},
+    host_encode::{TypePres, encode_json_to_anyref},
     host_json::{parse_json_bytes_to_value_ref, stringify_value_ref},
     output::{decode_anyref, decode_diagnostics, gc_value_to_serde_json},
     sdk::{SdkMetadata, read_sdk_artifact},
     session::{GcCompiled, GcDataInput, GcEngine, GcEvalOutcome, GcJsonCallOutcome, GcSession, inject_data_inputs, instantiate_store},
-    type_fn::{TypeFnStats, WasmGcTypeFnEvaluator},
+    type_fn::{PluginStagedFnResult, PluginTypeFnResult, TypeFnStats, WasmGcTypeFnEvaluator},
     types::Manifest,
 };
 use std::{
@@ -16,7 +17,10 @@ use std::{
 };
 use telora_core::{
     CompilerOptions,
-    mir::{MetaStagedCallOutput, MetaTypeData, Mir, ModuleKind, ModuleTarget},
+    mir::{
+        MetaStagedCallOutput, MetaTypeData, MetaTypeDiagnostic, Mir, ModuleKind, ModuleTarget,
+        StagedFnEvalRequest, TypeFnEvalRequest, TypeFnEvaluator,
+    },
     module_resolve::{self, ModuleSpec},
     source::Severity,
     static_sources::{BUILTINS, native_module},
@@ -102,12 +106,21 @@ pub fn bind_sdk_host_import(linker: &mut wasmtime::Linker<StoreState>) -> wasmti
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct WarmStage0Meta {
+    idx: i32,
+    arg_type: u32,
+    ret_type: u32,
+}
+
 struct WarmSdkRuntime {
     engine: GcEngine,
     module: Module,
     manifest: Manifest,
     bundled_data: Vec<GcBundledData>,
     op_index: BTreeMap<String, i32>,
+    stage0_index: BTreeMap<String, WarmStage0Meta>,
+    type_pres: TypePres,
     store: Store<StoreState>,
     instance: Instance,
     init_fuel: u64,
@@ -120,8 +133,15 @@ impl WarmSdkRuntime {
         module: &Module,
         manifest: &Manifest,
         bundled_data: &[GcBundledData],
-    ) -> Result<(Store<StoreState>, Instance), String> {
+    ) -> Result<(Store<StoreState>, Instance, TypePres), String> {
         let (mut store, instance) = instantiate_store(engine, module, manifest)?;
+        let type_pres =
+            if let Some(witness) = instance.get_func(&mut store, "__telora_arg_witness") {
+                TypePres::extract(&mut store, manifest, &witness)
+                    .map_err(|e| format!("SDK arg witness extract: {e}"))?
+            } else {
+                TypePres::default()
+            };
         if !bundled_data.is_empty() {
             let inputs: Vec<GcDataInput<'_>> = bundled_data
                 .iter()
@@ -153,12 +173,12 @@ impl WarmSdkRuntime {
                 format!("SDK initialization failed: {msg}")
             });
         }
-        Ok((store, instance))
+        Ok((store, instance, type_pres))
     }
 
     fn reboot(&mut self) -> Result<(), String> {
         let _ = self.store.set_fuel(self.init_fuel);
-        let (store, instance) = Self::boot(
+        let (store, instance, type_pres) = Self::boot(
             &self.engine,
             &self.module,
             &self.manifest,
@@ -166,6 +186,7 @@ impl WarmSdkRuntime {
         )?;
         self.store = store;
         self.instance = instance;
+        self.type_pres = type_pres;
         Ok(())
     }
 
@@ -278,9 +299,108 @@ impl WarmSdkRuntime {
         }
         Err(SdkCallError { message: msg })
     }
+
+    fn invoke_stage0(
+        &mut self,
+        entry_name: &str,
+        input_json: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let Some(&meta) = self.stage0_index.get(entry_name) else {
+            return Err(format!("unknown SDK Stage 0 entry `{entry_name}`"));
+        };
+        self.store.data_mut().diagnostics.clear();
+        self.store.data_mut().debug_events.clear();
+        if self.store.set_fuel(self.request_fuel).is_err() {
+            let _ = self.reboot();
+            return Err("SDK fuel reset failed".into());
+        }
+        let stage0_fn = self
+            .instance
+            .get_func(&mut self.store, "__telora_sdk_stage0_call")
+            .ok_or("SDK artifact missing __telora_sdk_stage0_call export")?;
+
+        let mut trap_or_err: Option<String> = None;
+        let out_json: Option<serde_json::Value> = {
+            let mut scope = RootScope::new(&mut self.store);
+            let arg_ref = encode_json_to_anyref(
+                &mut scope,
+                &self.type_pres,
+                &self.manifest,
+                meta.arg_type,
+                input_json,
+                0,
+            )?;
+            let mut results = [Val::I32(0)];
+            match stage0_fn.call(
+                &mut scope,
+                &[Val::I32(meta.idx), Val::AnyRef(Some(arg_ref))],
+                &mut results,
+            ) {
+                Ok(()) => match results[0].anyref() {
+                    Some(Some(any_ref)) => {
+                        match decode_anyref(&mut scope, &self.manifest, meta.ret_type, *any_ref) {
+                            Ok(gc_val) => {
+                                match gc_value_to_serde_json(&gc_val, &self.manifest, meta.ret_type)
+                                {
+                                    Ok(json) => Some(json),
+                                    Err(e) => {
+                                        trap_or_err = Some(format!("SDK Stage 0 return json: {e}"));
+                                        None
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                trap_or_err = Some(format!("SDK Stage 0 return decode: {e}"));
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                },
+                Err(err) => {
+                    trap_or_err = Some(format!("SDK Stage 0 `{entry_name}` trapped: {err:?}"));
+                    None
+                }
+            }
+        };
+
+        if let Some(json) = out_json {
+            return Ok(json);
+        }
+        let diags = decode_diagnostics(self.store.data())
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let msg = trap_or_err.unwrap_or_else(|| {
+            if diags.is_empty() {
+                format!("SDK Stage 0 `{entry_name}` failed")
+            } else {
+                format!("SDK Stage 0 `{entry_name}` failed: {diags}")
+            }
+        });
+        if msg.contains("trapped") {
+            let _ = self.reboot();
+        }
+        Err(msg)
+    }
 }
 
 struct SharedWarmSdk(Mutex<WarmSdkRuntime>);
+
+impl SharedWarmSdk {
+    fn call_stage0(
+        &self,
+        entry_name: &str,
+        input_json: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| "SDK runtime lock poisoned".to_owned())?;
+        guard.invoke_stage0(entry_name, input_json)
+    }
+}
 
 impl SdkCallBridge for SharedWarmSdk {
     fn call_op(
@@ -302,8 +422,112 @@ pub struct SdkCheckOutcome {
     pub diagnostics: Vec<String>,
 }
 
+struct SdkTypeFnEvaluator<'a> {
+    sdk_sha256: &'a str,
+    warm_sdk: &'a Arc<SharedWarmSdk>,
+    fallback: WasmGcTypeFnEvaluator<'a>,
+}
+
+impl SdkTypeFnEvaluator<'_> {
+    fn diag(message: impl Into<String>) -> MetaTypeDiagnostic {
+        MetaTypeDiagnostic {
+            message: message.into(),
+            loc: None,
+        }
+    }
+
+    fn call_warm_stage0<I: serde::Serialize, P: serde::de::DeserializeOwned>(
+        &mut self,
+        entry_name: &str,
+        kind_label: &str,
+        plugin_entry: &str,
+        expected_desc: &str,
+        input: &I,
+    ) -> Result<P, MetaTypeDiagnostic> {
+        let input_json = serde_json::to_value(input)
+            .map_err(|e| Self::diag(format!("failed to serialize {kind_label} input: {e}")))?;
+        let result_json = self
+            .warm_sdk
+            .call_stage0(entry_name, &input_json)
+            .map_err(Self::diag)?;
+        self.fallback.stats.executions += 1;
+        serde_json::from_value::<P>(result_json).map_err(|e| {
+            Self::diag(format!(
+                "Stage 0 {kind_label} `{plugin_entry}` returned incompatible {expected_desc}: {e}"
+            ))
+        })
+    }
+}
+
+impl TypeFnEvaluator for SdkTypeFnEvaluator<'_> {
+    fn eval_type_fn(
+        &mut self,
+        request: &TypeFnEvalRequest,
+    ) -> Result<MetaTypeData, MetaTypeDiagnostic> {
+        let Some(entry_name) = request.plugin_entry.strip_prefix("sdk_stage0:") else {
+            return self.fallback.eval_type_fn(request);
+        };
+        let cache_key = sha256_hex(&[
+            b"telora.sdk.stage0.type_fn.v1",
+            self.sdk_sha256.as_bytes(),
+            request.cache_key.as_bytes(),
+        ]);
+        if let Some(cached) = self.fallback.outputs.get(&cache_key) {
+            self.fallback.stats.cache_hits += 1;
+            return Ok(cached.clone());
+        }
+        let parsed: PluginTypeFnResult = self.call_warm_stage0(
+            entry_name,
+            "type_fn",
+            &request.plugin_entry,
+            "Result(TypeData, Diagnostic)",
+            &request.input,
+        )?;
+        match parsed {
+            PluginTypeFnResult::Ok(data) => {
+                self.fallback.outputs.insert(cache_key, data.clone());
+                Ok(data)
+            }
+            PluginTypeFnResult::Err(diag) => Err(diag),
+        }
+    }
+
+    fn eval_staged_fn(
+        &mut self,
+        request: &StagedFnEvalRequest,
+    ) -> Result<MetaStagedCallOutput, MetaTypeDiagnostic> {
+        let Some(entry_name) = request.plugin_entry.strip_prefix("sdk_stage0:") else {
+            return self.fallback.eval_staged_fn(request);
+        };
+        let cache_key = sha256_hex(&[
+            b"telora.sdk.stage0.staged_fn.v1",
+            self.sdk_sha256.as_bytes(),
+            request.cache_key.as_bytes(),
+        ]);
+        if let Some(cached) = self.fallback.staged_outputs.get(&cache_key) {
+            self.fallback.stats.cache_hits += 1;
+            return Ok(cached.clone());
+        }
+        let parsed: PluginStagedFnResult = self.call_warm_stage0(
+            entry_name,
+            "staged_fn",
+            &request.plugin_entry,
+            "Result(StagedCallOutput, Diagnostic)",
+            &request.input,
+        )?;
+        match parsed {
+            PluginStagedFnResult::Ok(output) => {
+                self.fallback.staged_outputs.insert(cache_key, output.clone());
+                Ok(output)
+            }
+            PluginStagedFnResult::Err(diag) => Err(diag),
+        }
+    }
+}
+
 pub struct SdkHost {
     meta: SdkMetadata,
+    sdk_sha256: String,
     stage0_plugins: BTreeMap<String, CompiledPlugin>,
     stage0_outputs: BTreeMap<String, MetaTypeData>,
     stage0_staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
@@ -335,6 +559,7 @@ impl SdkHost {
         memory_limit: usize,
     ) -> Result<Self, String> {
         let artifact = read_sdk_artifact(sdk_wasm_bytes)?;
+        let sdk_sha256 = sha256_hex(&[b"telora.sdk.wasm.v1", sdk_wasm_bytes]);
         let mut stage0_plugins = BTreeMap::new();
         for (entry, bytes) in artifact.stage0_wasms {
             let compiled = compiled_plugin_from_wasm_bytes(bytes)?;
@@ -349,7 +574,7 @@ impl SdkHost {
         let sdk_engine = GcEngine::new(sdk_config)?;
         let sdk_module = Module::new(&sdk_engine.engine, sdk_wasm_bytes)
             .map_err(|e| format!("SDK module compile: {e}"))?;
-        let (store, instance) = WarmSdkRuntime::boot(
+        let (store, instance, type_pres) = WarmSdkRuntime::boot(
             &sdk_engine,
             &sdk_module,
             &artifact.gc.manifest,
@@ -362,12 +587,30 @@ impl SdkHost {
             .enumerate()
             .map(|(i, op)| (op.op_name.clone(), i as i32))
             .collect();
+        let stage0_index = artifact
+            .meta
+            .stage0_entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                (
+                    entry.entry_name.clone(),
+                    WarmStage0Meta {
+                        idx: i as i32,
+                        arg_type: entry.arg_type,
+                        ret_type: entry.ret_type,
+                    },
+                )
+            })
+            .collect();
         let warm_sdk = Arc::new(SharedWarmSdk(Mutex::new(WarmSdkRuntime {
             engine: sdk_engine,
             module: sdk_module,
             manifest: artifact.gc.manifest,
             bundled_data: artifact.gc.bundled_data,
             op_index,
+            stage0_index,
+            type_pres,
             store,
             instance,
             init_fuel,
@@ -381,6 +624,7 @@ impl SdkHost {
         })?;
         Ok(Self {
             meta: artifact.meta,
+            sdk_sha256,
             stage0_plugins,
             stage0_outputs: BTreeMap::new(),
             stage0_staged_outputs: BTreeMap::new(),
@@ -461,19 +705,24 @@ impl SdkHost {
         }
 
         let resolver = PluginResolver::Prebuilt(self.stage0_plugins.clone());
-        let mut evaluator = WasmGcTypeFnEvaluator::new(&resolver);
-        evaluator.outputs = std::mem::take(&mut self.stage0_outputs);
-        evaluator.staged_outputs = std::mem::take(&mut self.stage0_staged_outputs);
-        evaluator.stats = self.stage0_stats.clone();
+        let mut fallback = WasmGcTypeFnEvaluator::new(&resolver);
+        fallback.outputs = std::mem::take(&mut self.stage0_outputs);
+        fallback.staged_outputs = std::mem::take(&mut self.stage0_staged_outputs);
+        fallback.stats = self.stage0_stats.clone();
+        let mut evaluator = SdkTypeFnEvaluator {
+            sdk_sha256: &self.sdk_sha256,
+            warm_sdk: &self.warm_sdk,
+            fallback,
+        };
         type_resolve::resolve_with_hooks(
             &mut mir,
             CompilerOptions::default(),
             &Default::default(),
             Some(&mut evaluator),
         );
-        self.stage0_outputs = std::mem::take(&mut evaluator.outputs);
-        self.stage0_staged_outputs = std::mem::take(&mut evaluator.staged_outputs);
-        self.stage0_stats = evaluator.stats.clone();
+        self.stage0_outputs = std::mem::take(&mut evaluator.fallback.outputs);
+        self.stage0_staged_outputs = std::mem::take(&mut evaluator.fallback.staged_outputs);
+        self.stage0_stats = evaluator.fallback.stats.clone();
 
         if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());

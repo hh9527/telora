@@ -3,12 +3,15 @@ use crate::{
     artifact::{GcBundledData, GcPublication, attach_data, finish_publication},
     auto_impl::runner::{PluginResolver, compile_stage0_plugin},
     codegen::compile_sdk,
-    sdk::{SDK_VERSION, SdkMetadata, SdkModuleIface, SdkRuntimeOp, SdkStage0Plugin, attach_sdk_sections},
+    sdk::{
+        SDK_VERSION, SdkMetadata, SdkModuleIface, SdkRuntimeOp, SdkStage0Entry, SdkStage0Plugin,
+        attach_sdk_sections,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
-    Mir, ModuleId, ResolveState, Role, StagedFnSpec, StagedRuntimeTarget, SymbolId, SymbolKind,
-    TypeConstructor as T, TypeDefinition, TypeFnSpec, TypeId, TypeOperation, TypeSlotId,
+    Mir, ModuleId, ResolveState, Role, Stage0Target, StagedFnSpec, StagedRuntimeTarget, SymbolId,
+    SymbolKind, TypeConstructor as T, TypeDefinition, TypeFnSpec, TypeId, TypeOperation, TypeSlotId,
     TypeState,
 };
 use telora_core::syntax::kinds::BindingKind;
@@ -314,11 +317,15 @@ pub fn build_sdk_artifact_with_data_loader(
     }
 
     // Collect exported @meta::staged_fn ops (from defining modules in deterministic module/export order)
-    // and all Stage 0 plugins referenced by exported @meta::staged_fn and @meta::type_fn.
+    // and all Stage 0 targets (external plugin crates or in-SDK Stage 0 functions) referenced by
+    // exported @meta::staged_fn and @meta::type_fn.
     let mut runtime_ops: Vec<SdkRuntimeOp> = Vec::new();
     let mut runtime_symbols: Vec<SymbolId> = Vec::new();
     let mut op_names_by_staged_sym: BTreeMap<SymbolId, String> = BTreeMap::new();
     let mut plugin_entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut stage0_symbols: Vec<SymbolId> = Vec::new();
+    let mut stage0_entry_stubs: Vec<(String, String, String, SymbolId)> = Vec::new();
+    let mut stage0_entry_by_sym: BTreeMap<SymbolId, String> = BTreeMap::new();
 
     for &mod_id in &sdk_module_ids {
         let mod_name = &mir.modules[mod_id.index()].name;
@@ -327,43 +334,82 @@ pub fn build_sdk_artifact_with_data_loader(
             if mir.symbols[canon.index()].module != Some(mod_id) {
                 continue;
             }
+            let canon_name = mir.symbols[canon.index()].name.clone();
             if let Some(tf_spec) = type_fns_by_sym.get(&canon) {
-                let decl_crate = mir.modules[tf_spec.declaring_module.index()]
-                    .name
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                plugin_entries
-                    .entry(tf_spec.plugin_entry.clone())
-                    .or_insert(decl_crate);
+                match &tf_spec.stage0_target {
+                    Stage0Target::ExternalPlugin(entry) => {
+                        let decl_crate = mir.modules[tf_spec.declaring_module.index()]
+                            .name
+                            .split('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        plugin_entries.entry(entry.clone()).or_insert(decl_crate);
+                    }
+                    Stage0Target::Local(s0_sym) => {
+                        if !stage0_entry_by_sym.contains_key(&canon) {
+                            let entry_name = format!("{mod_name}:{canon_name}");
+                            stage0_entry_by_sym.insert(canon, entry_name.clone());
+                            stage0_symbols.push(*s0_sym);
+                            stage0_entry_stubs.push((
+                                entry_name,
+                                mod_name.clone(),
+                                canon_name.clone(),
+                                *s0_sym,
+                            ));
+                        }
+                    }
+                    Stage0Target::SdkEntry(_) => {
+                        return Err(format!(
+                            "SDK build cannot re-export external sdk_stage0 `{canon_name}`"
+                        ));
+                    }
+                }
             }
             if let Some(sf_spec) = staged_fns_by_sym.get(&canon) {
                 let StagedRuntimeTarget::Local(rt_sym) = sf_spec.runtime_target else {
                     return Err(format!(
-                        "SDK build cannot export staged_fn `{}` with external runtime target",
-                        mir.symbols[canon.index()].name
+                        "SDK build cannot export staged_fn `{canon_name}` with external runtime target"
                     ));
                 };
-                let op_name = format!("{mod_name}:{}", mir.symbols[canon.index()].name);
+                let op_name = format!("{mod_name}:{canon_name}");
                 if !op_names_by_staged_sym.contains_key(&canon) {
                     op_names_by_staged_sym.insert(canon, op_name.clone());
                     runtime_ops.push(SdkRuntimeOp {
-                        op_name,
+                        op_name: op_name.clone(),
                         module: mod_name.clone(),
-                        export_name: mir.symbols[canon.index()].name.clone(),
+                        export_name: canon_name.clone(),
                     });
                     runtime_symbols.push(rt_sym);
                 }
-                let decl_crate = mir.modules[sf_spec.declaring_module.index()]
-                    .name
-                    .split('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                plugin_entries
-                    .entry(sf_spec.plugin_entry.clone())
-                    .or_insert(decl_crate);
+                match &sf_spec.stage0_target {
+                    Stage0Target::ExternalPlugin(entry) => {
+                        let decl_crate = mir.modules[sf_spec.declaring_module.index()]
+                            .name
+                            .split('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        plugin_entries.entry(entry.clone()).or_insert(decl_crate);
+                    }
+                    Stage0Target::Local(s0_sym) => {
+                        if !stage0_entry_by_sym.contains_key(&canon) {
+                            stage0_entry_by_sym.insert(canon, op_name.clone());
+                            stage0_symbols.push(*s0_sym);
+                            stage0_entry_stubs.push((
+                                op_name,
+                                mod_name.clone(),
+                                canon_name,
+                                *s0_sym,
+                            ));
+                        }
+                    }
+                    Stage0Target::SdkEntry(_) => {
+                        return Err(format!(
+                            "SDK build cannot re-export external sdk_stage0 `{canon_name}`"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -425,6 +471,20 @@ pub fn build_sdk_artifact_with_data_loader(
             if defined_here && seen_defined.insert(canon) {
                 let orig_name = &mir.symbols[canon.index()].name;
                 if let Some(tf_spec) = type_fns_by_sym.get(&canon) {
+                    let stage0_arg = match &tf_spec.stage0_target {
+                        Stage0Target::ExternalPlugin(entry) => entry.clone(),
+                        Stage0Target::Local(_) => {
+                            let entry_name = stage0_entry_by_sym
+                                .get(&canon)
+                                .ok_or("missing assigned SDK stage0 entry")?;
+                            format!("sdk_stage0:{entry_name}")
+                        }
+                        Stage0Target::SdkEntry(_) => {
+                            return Err(format!(
+                                "SDK build cannot re-export external sdk_stage0 `{orig_name}`"
+                            ));
+                        }
+                    };
                     let vocab_suffix = emitter.render_vocab(&tf_spec.vocab)?;
                     let params = (0..tf_spec.param_count)
                         .map(|i| format!("P{i}"))
@@ -436,18 +496,30 @@ pub fn build_sdk_artifact_with_data_loader(
                         format!("({params})")
                     };
                     decl_blocks.push(format!(
-                        "@__sdk_meta::type_fn({:?}{vocab_suffix})\npub type {orig_name}{params_str} = __sdk_meta::TypeFn;",
-                        tf_spec.plugin_entry
+                        "@__sdk_meta::type_fn({stage0_arg:?}{vocab_suffix})\npub type {orig_name}{params_str} = __sdk_meta::TypeFn;",
                     ));
                 } else if let Some(sf_spec) = staged_fns_by_sym.get(&canon) {
+                    let stage0_arg = match &sf_spec.stage0_target {
+                        Stage0Target::ExternalPlugin(entry) => entry.clone(),
+                        Stage0Target::Local(_) => {
+                            let entry_name = stage0_entry_by_sym
+                                .get(&canon)
+                                .ok_or("missing assigned SDK stage0 entry")?;
+                            format!("sdk_stage0:{entry_name}")
+                        }
+                        Stage0Target::SdkEntry(_) => {
+                            return Err(format!(
+                                "SDK build cannot re-export external sdk_stage0 `{orig_name}`"
+                            ));
+                        }
+                    };
                     let op_name = op_names_by_staged_sym
                         .get(&canon)
                         .ok_or("missing assigned SDK runtime op")?;
                     let vocab_suffix = emitter.render_vocab(&sf_spec.vocab)?;
                     let sdk_target = format!("sdk:{op_name}");
                     decl_blocks.push(format!(
-                        "@__sdk_meta::staged_fn({:?}, {:?}{vocab_suffix})\npub type {orig_name} = __sdk_meta::StagedFn;",
-                        sf_spec.plugin_entry, sdk_target
+                        "@__sdk_meta::staged_fn({stage0_arg:?}, {sdk_target:?}{vocab_suffix})\npub type {orig_name} = __sdk_meta::StagedFn;",
                     ));
                 } else if let Some(def) = type_defs_by_sym.get(&canon) {
                     let indexed_attr = if mir.indexed_types.contains_key(&canon) {
@@ -549,19 +621,51 @@ pub fn build_sdk_artifact_with_data_loader(
         });
     }
 
+    let mut all_sdk_roots = Vec::with_capacity(runtime_symbols.len() + stage0_symbols.len());
+    let mut seen_roots = BTreeSet::new();
+    for &sym in runtime_symbols.iter().chain(stage0_symbols.iter()) {
+        if seen_roots.insert(sym) {
+            all_sdk_roots.push(sym);
+        }
+    }
+
     let sealed = mir.seal().map_err(|ds| {
         ds.iter()
             .map(|d| mir.sources.render(d))
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    let executable = sealed.seal_sdk_roots(&runtime_symbols).map_err(|ds| {
+    let executable = sealed.seal_sdk_roots(&all_sdk_roots).map_err(|ds| {
         ds.iter()
             .map(|d| mir.sources.render(d))
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    let compiled = compile_sdk(&executable, &runtime_symbols)?;
+    let compiled = compile_sdk(&executable, &runtime_symbols, &stage0_symbols)?;
+    let mut stage0_entries = Vec::with_capacity(stage0_entry_stubs.len());
+    for (entry_name, module, export_name, s0_sym) in stage0_entry_stubs {
+        let fn_ty = slot_type_id(mir, mir.symbol_types[s0_sym.index()])
+            .ok_or_else(|| format!("SDK stage0 entry `{entry_name}` type unresolved"))?;
+        let fn_info = compiled
+            .manifest
+            .types
+            .get(fn_ty.index())
+            .ok_or_else(|| format!("SDK stage0 entry `{entry_name}` missing from manifest"))?;
+        let arg_type = *fn_info
+            .fn_params
+            .first()
+            .ok_or_else(|| format!("SDK stage0 entry `{entry_name}` missing parameter type"))?;
+        let ret_type = fn_info
+            .fn_ret
+            .ok_or_else(|| format!("SDK stage0 entry `{entry_name}` missing return type"))?;
+        stage0_entries.push(SdkStage0Entry {
+            entry_name,
+            module,
+            export_name,
+            arg_type,
+            ret_type,
+        });
+    }
     let mut bundled = Vec::with_capacity(compiled.manifest.data_modules.len());
     for data in &compiled.manifest.data_modules {
         bundled.push(GcBundledData {
@@ -578,6 +682,7 @@ pub fn build_sdk_artifact_with_data_loader(
         modules: iface_modules,
         runtime_ops,
         stage0_plugins,
+        stage0_entries,
     };
     attach_sdk_sections(&published, &meta, &stage0_wasms)
 }

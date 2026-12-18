@@ -22,11 +22,18 @@ impl TypeIndexId {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage0Target {
+    ExternalPlugin(String),
+    Local(SymbolId),
+    SdkEntry(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct TypeFnSpec {
     pub symbol: SymbolId,
     pub declaring_module: ModuleId,
-    pub plugin_entry: String,
+    pub stage0_target: Stage0Target,
     pub param_count: usize,
     pub vocab: BTreeMap<String, SymbolId>,
     pub rhs_node: Option<HirId>,
@@ -279,7 +286,7 @@ pub enum StagedRuntimeTarget {
 pub struct StagedFnSpec {
     pub symbol: SymbolId,
     pub declaring_module: ModuleId,
-    pub plugin_entry: String,
+    pub stage0_target: Stage0Target,
     pub runtime_target: StagedRuntimeTarget,
     pub vocab: BTreeMap<String, SymbolId>,
     pub rhs_node: Option<HirId>,

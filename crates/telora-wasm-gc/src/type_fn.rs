@@ -19,13 +19,13 @@ pub struct TypeFnStats {
 }
 
 #[derive(Debug, Deserialize)]
-enum PluginTypeFnResult {
+pub(crate) enum PluginTypeFnResult {
     Ok(MetaTypeData),
     Err(MetaTypeDiagnostic),
 }
 
 #[derive(Debug, Deserialize)]
-enum PluginStagedFnResult {
+pub(crate) enum PluginStagedFnResult {
     Ok(MetaStagedCallOutput),
     Err(MetaTypeDiagnostic),
 }

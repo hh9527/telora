@@ -793,3 +793,149 @@ pub def run: Fn(Req) -> Array((String, String, Int)) = fn(req) {
         Some(serde_json::json!([["u2", "Bob", 200], ["u3", "Carol", 300]]))
     );
 }
+
+#[test]
+fn build_sdk_cli_supports_in_sdk_warm_stage0_with_bundled_ontology() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let onto_dir = dir.path().join("onto");
+    let src_dir = onto_dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        dir.path().join("telora-config.json"),
+        r#"{
+  "version": 1,
+  "members": ["onto"],
+  "runtime": {
+    "initializationFuel": 200000,
+    "requestFuel": 200000,
+    "memoryLimit": 256
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        onto_dir.join("telora-crate.json"),
+        r#"{
+  "name": "onto",
+  "dependencies": [],
+  "metaDependencies": []
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("onto_data.json"),
+        r#"{"tables":{"orders":{"cols":["id","amount"],"rows":[{"id":"o1","amount":120},{"id":"o2","amount":40}]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("lib.telora"),
+        r#"
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+data onto_data = import(json) "./onto_data.json";
+
+def tables_map: Dict(Value) = match onto_data {
+    Value::Object(root) => match dict::get(root, "tables") {
+        Some(Value::Object(m)) => m,
+        _ => {},
+    },
+    _ => {},
+};
+
+def infer_row: Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(meta::TypeEvalArg::Value(Value::String(tname))) => match dict::get(tables_map, tname) {
+            Some(_) => Ok(meta::TypeData::Record([("id", meta::TypeData::String), ("amount", meta::TypeData::Int)])),
+            None => Err({ message: `unknown table '\{tname}'`, loc: array::get(input.arg_locs, 0) }),
+        },
+        _ => Err({ message: "RowType expects a table name", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_fetch: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(arg) => match arg.const_val {
+            Some(Value::String(tname)) => match dict::get(tables_map, tname) {
+                Some(_) => Ok({
+                    result_type: meta::TypeData::Array(meta::TypeData::Record([
+                        ("id", meta::TypeData::String),
+                        ("amount", meta::TypeData::Int),
+                    ])),
+                    plan: Value::String(tname),
+                }),
+                None => Err({ message: `fetch_table: unknown table '\{tname}'`, loc: array::get(input.arg_locs, 0) }),
+            },
+            _ => Err({ message: "fetch_table expects constant String", loc: array::get(input.arg_locs, 0) }),
+        },
+        None => Err({ message: "fetch_table requires 1 argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def fetch_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) {
+    match plan {
+        Value::String(tname) => match dict::get(tables_map, tname) {
+            Some(Value::Object(tbl)) => match dict::get(tbl, "rows") {
+                Some(rs) => rs,
+                None => Value::Array([]),
+            },
+            _ => Value::Array([]),
+        },
+        _ => Value::Array([]),
+    }
+};
+
+@meta::type_fn(infer_row)
+pub type RowType(Name) = meta::TypeFn;
+
+@meta::staged_fn(stage_fetch, fetch_rt)
+pub type fetch_table = meta::StagedFn;
+"#,
+    )
+    .unwrap();
+
+    let lock_out = telora(&onto_dir).arg("lock").output().unwrap();
+    assert!(
+        lock_out.status.success(),
+        "telora lock failed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+
+    let sdk_path = dir.path().join("onto.sdk.wasm");
+    let output = telora(&onto_dir)
+        .args(["build", "--sdk", "onto", "-o", sdk_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "telora build --sdk onto failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let sdk_bytes = fs::read(&sdk_path).unwrap();
+    let artifact = telora_wasm_gc::sdk::read_sdk_artifact(&sdk_bytes).unwrap();
+    assert!(artifact.stage0_wasms.is_empty());
+    assert_eq!(artifact.meta.stage0_entries.len(), 2);
+    assert!(!sdk_bytes.windows(b"infer_row".len()).any(|w| w == b"infer_row"));
+    assert!(!sdk_bytes.windows(b"fetch_rt".len()).any(|w| w == b"fetch_rt"));
+
+    let mut host = telora_wasm_gc::sdk_host::SdkHost::load(&sdk_bytes).unwrap();
+    let ok = host.check_source(
+        "agent",
+        "use std::array as array;\nuse onto::{ RowType, fetch_table };\ntype OrderRow = RowType(\"orders\");\npub def f: Fn(OrderRow) -> Int = fn(r) { array::length(fetch_table(\"orders\")) + r.amount };\n",
+    );
+    assert!(ok.success, "diags={:?}", ok.diagnostics);
+
+    let out = host
+        .eval_fn_json(
+            "agent_run",
+            "use std::array as array;\nuse onto::{ RowType, fetch_table };\ntype OrderRow = RowType(\"orders\");\npub def f: Fn(OrderRow) -> (Int, String) = fn(r) { let rs = fetch_table(\"orders\"); (r.amount + array::length(rs), rs[0].id) };\n",
+            "f",
+            &serde_json::json!({ "id": "x", "amount": 5 }),
+        )
+        .unwrap();
+    assert!(out.trap.is_none(), "trap={:?} diags={:?}", out.trap, out.diagnostics);
+    assert_eq!(out.json, Some(serde_json::json!([7, "o1"])));
+}

@@ -147,7 +147,9 @@ impl<'a> SealedMir<'a> {
             }]
         };
         if symbols.is_empty() {
-            return Err(failure("SDK build requires at least one exported @meta::staged_fn"));
+            return Err(failure(
+                "SDK build requires at least one exported @meta::staged_fn or in-SDK @meta::type_fn",
+            ));
         }
         let mut roots = Vec::with_capacity(symbols.len());
         let mut first_node = None;
