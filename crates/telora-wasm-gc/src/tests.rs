@@ -17,6 +17,7 @@ mod bench_type_structure;
 mod core_lang;
 mod testing;
 mod transform;
+mod type_fn;
 
 fn empty_manifest() -> Manifest {
     Manifest::default()

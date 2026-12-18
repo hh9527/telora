@@ -152,6 +152,12 @@ pub fn meta_type_ref(mir: &Mir, ty: TypeId) -> MetaTypeRef {
             resolved
                 .arguments
                 .iter()
+                .filter(|&&a| {
+                    !matches!(
+                        mir.types[a.index()].constructor,
+                        TypeConstructor::TypeIndex(_)
+                    )
+                })
                 .map(|&a| meta_type_ref(mir, a))
                 .collect(),
         )),

@@ -1,0 +1,97 @@
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+def extract_fields: Fn(meta::TypeEvalInput, meta::TypeData) -> Result(Array((String, meta::TypeData)), String) =
+    fn(input, target) {
+        match target {
+            meta::TypeData::Record(fields) => Ok(fields),
+            meta::TypeData::Opaque(opaque) => match dict::get(input.decls, `\{opaque.id}`) {
+                Some(decl) => match decl.kind {
+                    meta::TypeKind::Struct => Ok(array::map(decl.fields, fn(f) { (f.name, f.ty) })),
+                    _ => Err(`expected struct type '\{decl.name}'`),
+                },
+                None => Err("missing opaque type decl"),
+            },
+            _ => Err("expected struct or record type"),
+        }
+    };
+
+def pick: Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(meta::TypeEvalArg::Type(target)) => match array::get(input.args, 1) {
+            Some(meta::TypeEvalArg::Value(Value::Array(field_names_val))) => {
+                match extract_fields(input, target) {
+                    Ok(all_fields) => {
+                        let res = array::fold(field_names_val, Ok([]), fn(acc, item) {
+                            match acc {
+                                Err(e) => Err(e),
+                                Ok(picked) => match item {
+                                    Value::String(fname) => match array::find(all_fields, fn(pair) { pair.0 == fname }) {
+                                        Some(found) => Ok(array::push(picked, found)),
+                                        None => Err({ message: `Pick: unknown field '\{fname}'`, loc: array::get(input.arg_locs, 1) }),
+                                    },
+                                    _ => Err({ message: "Pick field names must be Strings", loc: array::get(input.arg_locs, 1) }),
+                                },
+                            }
+                        });
+                        match res {
+                            Ok(picked) => Ok(meta::TypeData::Record(picked)),
+                            Err(diag) => Err(diag),
+                        }
+                    },
+                    Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+                }
+            },
+            _ => Err({ message: "Pick expects a constant array of field names", loc: array::get(input.arg_locs, 1) }),
+        },
+        _ => Err({ message: "Pick expects a target type as first argument", loc: array::get(input.arg_locs, 0) }),
+    }
+};
+
+def option_field: Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(meta::TypeEvalArg::Type(target)) => match extract_fields(input, target) {
+            Ok(all_fields) => {
+                let mapped = array::map(all_fields, fn(pair) {
+                    match pair.1 {
+                        meta::TypeData::Option(_) => (pair.0, pair.1),
+                        other => (pair.0, meta::TypeData::Option(other)),
+                    }
+                });
+                Ok(meta::TypeData::Record(mapped))
+            },
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+        },
+        _ => Err({ message: "OptionField expects a target type", loc: array::get(input.arg_locs, 0) }),
+    }
+};
+
+def infer_report: Fn(meta::TypeEvalInput) -> Result(meta::TypeData, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(meta::TypeEvalArg::Value(q_val)) => {
+            let row = meta::TypeData::Record([
+                ("at", meta::TypeData::Named({ name: "DateTimeUtc", type_args: [], index: meta::TypeIndex::Unindexed })),
+                ("name", meta::TypeData::String),
+            ]);
+            let table_ty = meta::TypeData::Named({
+                name: "Table",
+                type_args: [row],
+                index: meta::TypeIndex::Unindexed,
+            });
+            let intent_ty = meta::TypeData::Named({
+                name: "Intent",
+                type_args: [],
+                index: meta::TypeIndex::Data(q_val),
+            });
+            Ok(meta::TypeData::Record([
+                ("intent", intent_ty),
+                ("table", table_ty),
+            ]))
+        },
+        _ => Err({ message: "InferReport expects a query spec constant", loc: array::get(input.arg_locs, 0) }),
+    }
+};
+
+pub use self::{ pick, option_field, infer_report };

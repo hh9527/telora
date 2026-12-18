@@ -853,7 +853,20 @@ impl Inventory {
         if cancelled() {
             return None;
         }
-        telora_core::type_resolve::resolve_with_expanded(&mut mir, self.compiler, expanded);
+        let resolver = match self.workspace.as_deref() {
+            Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
+            None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
+        };
+        let mut evaluator = telora_wasm_gc::type_fn::WasmGcTypeFnEvaluator::new(&resolver);
+        if let Some(ws) = self.workspace.as_deref() {
+            evaluator = evaluator.with_disk_dir(ws.root().join(".telora-cache/type-fn"));
+        }
+        telora_core::type_resolve::resolve_with_hooks(
+            &mut mir,
+            self.compiler,
+            expanded,
+            Some(&mut evaluator),
+        );
         if cancelled() { None } else { Some(mir) }
     }
 }

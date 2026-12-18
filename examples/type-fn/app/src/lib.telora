@@ -1,0 +1,90 @@
+pub mod domain;
+
+use std::codec as codec;
+use std::meta as meta;
+use std::transform_service as service;
+use std::value::{ Value };
+use crate::domain::{ DateTimeUtc, Table };
+
+@meta::indexed
+type Intent = struct(Array(Value));
+
+@meta::type_fn("plugins/lib:pick")
+type Pick(Row, Fields) = meta::TypeFn;
+
+@meta::type_fn("plugins/lib:option_field")
+type OptionField(Row) = meta::TypeFn;
+
+@meta::type_fn("plugins/lib:infer_report", { DateTimeUtc: DateTimeUtc, Table: Table, Intent: Intent })
+type InferReport(QuerySpec) = meta::TypeFn;
+
+type UserId = struct(String);
+
+type User = struct {
+    id: UserId,
+    name: String,
+    updated_at: DateTimeUtc,
+    secret_token: String,
+};
+
+type PublicUser = Pick(User, ["id", "name", "updated_at"]);
+type PatchUser = OptionField(PublicUser);
+type ReportSpecA = InferReport({ source: "users", take: 10 });
+type ReportSpecB = InferReport({ take: 10, source: "users" });
+
+def accept_report: Fn(ReportSpecB) -> Int = fn(bundle) {
+    let Table(rows) = bundle.table;
+    let DateTimeUtc(ms) = rows[0].at;
+    ms
+};
+
+type Req = struct {
+    id: String,
+    name: String,
+    at: Int,
+};
+
+type EchoService = struct {};
+
+impl service::TransformService for EchoService {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) {
+        let req = codec::decode@[Req](input).unwrap!();
+        let view: PublicUser = {
+            id: UserId(req.id),
+            name: req.name,
+            updated_at: DateTimeUtc(req.at),
+        };
+        let patch: PatchUser = {
+            id: None,
+            name: Some(view.name),
+            updated_at: Some(view.updated_at),
+        };
+        let DateTimeUtc(ts) = match patch.updated_at {
+            Some(d) => d,
+            None => DateTimeUtc(0),
+        };
+        let tbl: Table(PublicUser) = Table([view]);
+        let Table(rows) = tbl;
+        let report_fn: Fn(ReportSpecA) -> Int = accept_report;
+        let _ = report_fn;
+        let UserId(uid) = rows[0].id;
+        codec::encode({
+            uid,
+            name: rows[0].name,
+            ts,
+        }.ty!(Out))
+    },
+};
+
+type Out = struct {
+    uid: String,
+    name: String,
+    ts: Int,
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("echo")
+    echo: EchoService,
+};

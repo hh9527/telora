@@ -228,6 +228,19 @@ impl Mir {
                 Some("native declaration requires a function signature")
             }
             HirKind::Dict | HirKind::FieldProjection => {
+                if self
+                    .type_fn_const_nodes
+                    .get(node.index())
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                let inner_ty = if shape.constructor == TypeConstructor::Unchecked {
+                    shape.arguments[0]
+                } else {
+                    ty
+                };
                 if matches!(shape.constructor, TypeConstructor::Record(_))
                     && construction_inputs[node.index()]
                 {
@@ -238,6 +251,11 @@ impl Mir {
                 } else {
                     shape
                 };
+                if matches!(shape.constructor, TypeConstructor::Record(_))
+                    && self.computed_record_types.contains(&inner_ty)
+                {
+                    return None;
+                }
                 let supported = match shape.constructor {
                     TypeConstructor::Dict => true,
                     TypeConstructor::Nominal(symbol) => {
@@ -427,6 +445,24 @@ impl Mir {
                 }
                 recorded[attr_use.decorator_node.index()] = true;
             }
+        }
+        for spec in &self.type_fns {
+            let Some(hir) = self.hir.get(spec.marker_node.index()) else {
+                return false;
+            };
+            if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            recorded[spec.marker_node.index()] = true;
+        }
+        for &marker_node in self.indexed_types.values() {
+            let Some(hir) = self.hir.get(marker_node.index()) else {
+                return false;
+            };
+            if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            recorded[marker_node.index()] = true;
         }
         if self
             .hir

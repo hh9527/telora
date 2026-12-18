@@ -63,11 +63,14 @@ impl Lower<'_> {
                 let [inner] = self.operands(node)?;
                 Ok(Shape::Alias(inner, Mode::TypeArgument))
             }
+            Some(Rule::IntExpr | Rule::FloatExpr | Rule::StringExpr | Rule::DictExpr) => {
+                self.expr(node)
+            }
             Some(Rule::ArrayExpr) => Ok(Shape::Node(
                 HirKind::Array,
                 self.expressions(node)
                     .into_iter()
-                    .map(|node| Input::with(Role::Item, node, Mode::Type))
+                    .map(|node| Input::with(Role::Item, node, Mode::TypeArgument))
                     .collect(),
             )),
             _ => Ok(Shape::Alias(node, Mode::Type)),

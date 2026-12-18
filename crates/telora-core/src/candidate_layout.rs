@@ -156,6 +156,8 @@ fn constructor_name(c: &T) -> &'static str {
         T::FoldControl => "FoldControl",
         T::Unchecked => "Unchecked",
         T::TypeFunction(_) => "TypeFunction",
+        T::StagedTypeFn(_) => "StagedTypeFn",
+        T::TypeIndex(_) => "TypeIndex",
         T::Nominal(_) => "Nominal",
         T::Native(_) => "Native",
         T::Tuple => "Tuple",
@@ -181,6 +183,8 @@ fn compile_time(c: &T) -> bool {
         T::Meta
             | T::Namespace(_)
             | T::TypeFunction(_)
+            | T::StagedTypeFn(_)
+            | T::TypeIndex(_)
             | T::TypeList
             | T::Bound(_)
     )

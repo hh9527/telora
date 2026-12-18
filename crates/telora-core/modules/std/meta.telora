@@ -1,3 +1,5 @@
+use std::value::{ Value };
+
 type Loc = struct {
     source: String,
     start: Int,
@@ -146,10 +148,86 @@ type Diagnostic = struct {
     loc: Option(Loc),
 };
 
+type TypeFn = struct {
+    _tag: Int,
+};
+
+type TypeIndex = enum {
+    Unindexed,
+    Data(Value),
+};
+
+type NamedTypeRef = struct {
+    name: String,
+    type_args: Array(TypeData),
+    index: TypeIndex,
+};
+
+type OpaqueTypeRef = struct {
+    id: Int,
+    display_name: String,
+    type_args: Array(TypeData),
+};
+
+type TypeData = enum {
+    Int,
+    Float,
+    String,
+    Bool,
+    Bytes,
+    Unit,
+    Never,
+    Value,
+    Tuple(Array(TypeData)),
+    Array(TypeData),
+    Option(TypeData),
+    Result((TypeData, TypeData)),
+    Dict(TypeData),
+    Record(Array((String, TypeData))),
+    Fn((Array(TypeData), TypeData)),
+    Named(NamedTypeRef),
+    Opaque(OpaqueTypeRef),
+};
+
+type TypeEvalArg = enum {
+    Type(TypeData),
+    Value(Value),
+};
+
+type OpaqueFieldDecl = struct {
+    name: String,
+    ty: TypeData,
+    attrs: Array(AttrInstance),
+};
+
+type OpaqueVariantDecl = struct {
+    name: String,
+    payload: Option(TypeData),
+    attrs: Array(AttrInstance),
+};
+
+type OpaqueTypeDecl = struct {
+    id: Int,
+    name: String,
+    kind: TypeKind,
+    fields: Array(OpaqueFieldDecl),
+    variants: Array(OpaqueVariantDecl),
+    attrs: Array(AttrInstance),
+};
+
+type TypeEvalInput = struct {
+    args: Array(TypeEvalArg),
+    arg_locs: Array(Loc),
+    decls: Dict(OpaqueTypeDecl),
+    call_loc: Loc,
+};
+
 def auto_impl: Fn(String) -> Unit = fn(_entry) { () };
 def auto_impl_params: Fn(ParamMode) -> Unit = fn(_mode) { () };
 def attr: Fn(TargetSite) -> Unit = fn(_site) { () };
 def attr_for: Fn(Type, TargetSite, Attr) -> Unit = fn(_trait_ty, _site, _attr) { () };
+def type_fn: Fn(String) -> Unit = fn(_entry) { () };
+def indexed: Unit = ();
 
 pub use self::{
     Loc,
@@ -172,8 +250,20 @@ pub use self::{
     ImplBound,
     AutoImplOutput,
     Diagnostic,
+    TypeFn,
+    TypeIndex,
+    NamedTypeRef,
+    OpaqueTypeRef,
+    TypeData,
+    TypeEvalArg,
+    OpaqueFieldDecl,
+    OpaqueVariantDecl,
+    OpaqueTypeDecl,
+    TypeEvalInput,
     auto_impl,
     auto_impl_params,
     attr,
     attr_for,
+    type_fn,
+    indexed,
 };

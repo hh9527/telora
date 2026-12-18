@@ -27,6 +27,7 @@ pub mod poc;
 pub mod session;
 pub mod testing;
 pub mod transform;
+pub mod type_fn;
 pub mod types;
 
 pub use codegen::{CompiledGcModule, compile_check, compile_export, compile_service, compile_tests};

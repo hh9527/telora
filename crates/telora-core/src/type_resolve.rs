@@ -32,6 +32,7 @@ mod sequence_spreads;
 #[cfg(test)]
 mod tests;
 mod type_facets;
+mod type_fn;
 
 enum Task {
     TypeFacet {
@@ -195,6 +196,10 @@ struct Solver<'a> {
     auto_impl_decorators: Vec<bool>,
     auto_impl_attr_uses: Vec<Option<usize>>,
     auto_impl_attr_params: Vec<Vec<TypeSlotId>>,
+    type_fn_evaluator: Option<&'a mut dyn crate::mir::TypeFnEvaluator>,
+    type_fn_memo: std::collections::BTreeMap<String, crate::mir::MetaTypeData>,
+    computed_record_slots: Vec<TypeSlotId>,
+    type_fn_decorators: Vec<bool>,
     quote_splice_nodes: Vec<HirId>,
     bottom_candidates: Vec<TypeSlotId>,
     literal_bottom_candidates: Vec<TypeSlotId>,
@@ -218,6 +223,15 @@ pub fn resolve_with_expanded(
     options: crate::CompilerOptions,
     expanded_auto_impls: &BTreeSet<(String, String)>,
 ) {
+    resolve_with_hooks(mir, options, expanded_auto_impls, None);
+}
+
+pub fn resolve_with_hooks<'a>(
+    mir: &'a mut Mir,
+    options: crate::CompilerOptions,
+    expanded_auto_impls: &BTreeSet<(String, String)>,
+    type_fn_evaluator: Option<&'a mut dyn crate::mir::TypeFnEvaluator>,
+) {
     if let Err(message) = options.validate() {
         mir.diagnostics.push(Diagnostic {
             severity: crate::source::Severity::Error,
@@ -240,12 +254,14 @@ pub fn resolve_with_expanded(
     let mut solver = Solver::new(mir);
     solver.options = options;
     solver.expanded_auto_impls = expanded_auto_impls.clone();
+    solver.type_fn_evaluator = type_fn_evaluator;
     for _ in 0..solver.mir.symbols.len() {
         let slot = solver.fresh();
         solver.mir.symbol_types.push(slot);
     }
     solver.prepare_definitions();
     solver.prepare_type_uses();
+    solver.prepare_type_fns();
     solver.prepare_generalization();
     for index in 0..solver.mir.symbols.len() {
         let slot = solver.mir.symbol_types[index];
@@ -321,10 +337,12 @@ pub fn resolve_with_expanded(
             }
         }
     }
+    solver.finish_unreduced_type_fns();
     solver.validate_field_projections();
     solver.resolve_constructor_patterns();
     solver.diagnose_pending_constraints();
     solver.finalize();
+    solver.populate_computed_record_types();
     solver.finalize_quotes();
     if !solver.check_type_expansion(None) {
         solver.mir.types_solved = true;
@@ -442,6 +460,10 @@ impl Solver<'_> {
             auto_impl_decorators: vec![false; mir.hir.len()],
             auto_impl_attr_uses: vec![None; mir.hir.len()],
             auto_impl_attr_params: vec![],
+            type_fn_evaluator: None,
+            type_fn_memo: std::collections::BTreeMap::new(),
+            computed_record_slots: vec![],
+            type_fn_decorators: vec![false; mir.hir.len()],
             quote_splice_nodes: vec![],
             bottom_candidates: vec![],
             literal_bottom_candidates: vec![],
@@ -914,7 +936,9 @@ impl Solver<'_> {
                         if *kind == BindingKind::Type {
                             // A type declaration names its initializer's identity;
                             // it is not a value conversion waiting in the Fit queue.
-                            self.same(node, value.ty());
+                            if !self.is_staged_type_fn_rhs(value) {
+                                self.same(node, value.ty());
+                            }
                         } else {
                             self.fit(node, node.ty(), value.ty());
                         }
@@ -935,6 +959,9 @@ impl Solver<'_> {
             HirKind::Decorator { .. } => {
                 if self.auto_impl_decorators[node.index()] {
                     self.check_auto_impl_decorator(node);
+                    return;
+                }
+                if self.type_fn_decorators[node.index()] {
                     return;
                 }
                 self.mir.required_types[node.index()] = false;

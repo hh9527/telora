@@ -544,7 +544,8 @@ impl TypeRegistry {
                     info.wasm_type = Some(clo_idx);
                 }
                 T::Unchecked | T::Meta | T::Namespace(_) | T::Parameter(_) | T::Bound(_)
-                | T::Quantified(_) | T::TypeFunction(_) | T::TypeList | T::ArrayLiteral
+                | T::Quantified(_) | T::TypeFunction(_) | T::StagedTypeFn(_) | T::TypeIndex(_)
+                | T::TypeList | T::ArrayLiteral
                 | T::TupleLiteral => {}
             }
             reg.infos.push(info);

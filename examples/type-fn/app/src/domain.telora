@@ -1,0 +1,2 @@
+pub type DateTimeUtc = struct(Int);
+pub type Table(Row) = struct(Array(Row));

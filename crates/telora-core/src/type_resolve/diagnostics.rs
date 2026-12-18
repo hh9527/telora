@@ -161,6 +161,18 @@ impl Solver<'_> {
                 format!("opaque(native:{}#{})", native.module, native.slot)
             }
             TypeConstructor::TypeFunction(function) => format!("type constructor {function:?}"),
+            TypeConstructor::StagedTypeFn(id) => self
+                .mir
+                .type_fns
+                .get(id.index())
+                .map(|spec| format!("type function {}", self.mir.symbols[spec.symbol.index()].name))
+                .unwrap_or_else(|| format!("staged type fn #{id:?}")),
+            TypeConstructor::TypeIndex(id) => self
+                .mir
+                .type_indices
+                .get(id.index())
+                .map(|idx| format!("#{}", idx.canonical_json))
+                .unwrap_or_else(|| format!("#{id:?}")),
             TypeConstructor::ArrayLiteral => {
                 args.dedup();
                 format!(

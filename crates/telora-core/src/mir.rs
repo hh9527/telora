@@ -16,6 +16,7 @@ mod record_boundaries;
 mod resolution;
 mod seal;
 mod substitution;
+mod type_fn;
 mod type_schemes;
 pub use auto_impl::{
     AutoImplAttrSpec, AutoImplAttrUse, AutoImplParamMode, AutoImplRecord, AutoImplSite,
@@ -29,6 +30,7 @@ pub use function_dependencies::{
 pub use resolution::{ResolutionFacts, ResolveTask};
 pub use seal::SealedMir;
 pub use substitution::TypeSubstitution;
+pub use type_fn::*;
 
 macro_rules! id {
     ($($name:ident),*) => {$(
@@ -321,6 +323,8 @@ pub enum TypeConstructor {
     FoldControl,
     Unchecked,
     TypeFunction(TypeFunction),
+    StagedTypeFn(TypeFnId),
+    TypeIndex(TypeIndexId),
     Nominal(SymbolId),
     Native(NativeTypeId),
     Tuple,
@@ -762,6 +766,11 @@ pub struct Mir {
     pub auto_impl_traits: Vec<AutoImplTraitSpec>,
     pub auto_impl_attrs: Vec<AutoImplAttrSpec>,
     pub auto_impls: Vec<AutoImplRecord>,
+    pub type_fns: Vec<TypeFnSpec>,
+    pub indexed_types: std::collections::BTreeMap<SymbolId, HirId>,
+    pub type_indices: Vec<CanonicalTypeIndex>,
+    pub computed_record_types: std::collections::BTreeSet<TypeId>,
+    pub type_fn_const_nodes: Vec<bool>,
     pub evidence: Vec<EvidenceNode>,
     pub parse_adapters: Vec<ParseAdapter>,
     pub type_conflicts: Vec<TypeConflict>,

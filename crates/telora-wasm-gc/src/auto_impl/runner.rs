@@ -18,7 +18,7 @@ const PLUGIN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 static PLUGIN_ENGINE: OnceLock<Result<GcEngine, String>> = OnceLock::new();
 static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<String, CompiledPlugin>>> = OnceLock::new();
 
-fn plugin_engine() -> Result<&'static GcEngine, String> {
+pub(crate) fn plugin_engine() -> Result<&'static GcEngine, String> {
     PLUGIN_ENGINE
         .get_or_init(|| {
             GcEngine::new(GcRuntimeConfig {
@@ -41,9 +41,9 @@ pub struct AutoImplStats {
 }
 
 #[derive(Clone)]
-struct CompiledPlugin {
-    compiled: Arc<GcCompiled>,
-    sha256: String,
+pub(crate) struct CompiledPlugin {
+    pub(crate) compiled: Arc<GcCompiled>,
+    pub(crate) sha256: String,
 }
 
 impl std::fmt::Debug for CompiledPlugin {
@@ -203,7 +203,7 @@ fn collect_crate_sources(
     walk(crate_name, src_dir, src_dir, out)
 }
 
-fn sha256_hex(parts: &[&[u8]]) -> String {
+pub(crate) fn sha256_hex(parts: &[&[u8]]) -> String {
     let mut ctx = telora_sha256::Context::default();
     for part in parts {
         ctx.update(&(part.len() as u64).to_be_bytes());
@@ -212,7 +212,7 @@ fn sha256_hex(parts: &[&[u8]]) -> String {
     ctx.finish().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn compile_stage0_plugin(
+pub(crate) fn compile_stage0_plugin(
     declaring_crate: &str,
     entry: &str,
     resolver: &PluginResolver<'_>,
@@ -569,6 +569,7 @@ pub fn expand_auto_impls(
 
 struct InMemoryHost<'a> {
     sources: &'a mut BTreeMap<String, String>,
+    resolver: &'a PluginResolver<'a>,
     root_module: String,
     export_name: String,
 }
@@ -613,10 +614,12 @@ impl AutoImplHost for InMemoryHost<'_> {
         if !mir.diagnostics.is_empty() {
             return mir;
         }
-        telora_core::type_resolve::resolve_with_expanded(
+        let mut evaluator = crate::type_fn::WasmGcTypeFnEvaluator::new(self.resolver);
+        telora_core::type_resolve::resolve_with_hooks(
             &mut mir,
             telora_core::CompilerOptions::default(),
             expanded,
+            Some(&mut evaluator),
         );
         mir
     }
@@ -669,6 +672,7 @@ pub fn expand_auto_impls_in_mir(
     let resolver = PluginResolver::InMemory(plugins);
     let mut host = InMemoryHost {
         sources,
+        resolver: &resolver,
         root_module: root_module.to_owned(),
         export_name: export_name.to_owned(),
     };
