@@ -367,6 +367,7 @@ fn collect_reachable_types(executable: &SealedExecutable<'_>) -> Vec<bool> {
 
     for &index in executable.regex_parsers() {
         let parser = &mir.regex_parsers[index];
+        mark_ty(&mut reachable, &mut work, parser.owner);
         seed_node_type(mir, parser.regex_expr, parser.instance, &mut reachable, &mut work);
     }
 
