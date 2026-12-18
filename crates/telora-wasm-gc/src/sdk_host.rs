@@ -649,12 +649,15 @@ impl SdkHost {
     }
 
     fn resolve_transient_mir(&mut self, root_module: &str, source: &str) -> Result<Mir, Vec<String>> {
-        if root_module == self.meta.crate_name
-            || root_module.starts_with(&format!("{}/", self.meta.crate_name))
+        let script_crate = root_module.split('/').next().unwrap_or(root_module);
+        if script_crate == self.meta.crate_name
+            || self.meta.modules.iter().any(|m| {
+                m.name.split('/').next().unwrap_or(&m.name) == script_crate
+            })
         {
             return Err(vec![format!(
-                "script module name {:?} conflicts with SDK crate {:?}",
-                root_module, self.meta.crate_name
+                "script module name {:?} conflicts with bundled SDK crate {:?}",
+                root_module, script_crate
             )]);
         }
         let mut inventory = Vec::new();

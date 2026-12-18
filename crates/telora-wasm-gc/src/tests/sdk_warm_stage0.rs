@@ -715,3 +715,653 @@ pub def answer: Int = 40 + 2;
     assert!(out.trap.is_none());
     assert_eq!(out.value, Some(GcValue::Int(42)));
 }
+
+#[test]
+fn static_linked_ontology_auto_impl_builds_self_contained_model_sdk() {
+    use crate::auto_impl::{AutoImplCache, AutoImplHost, expand_auto_impls};
+    use telora_core::Diagnostic;
+    use telora_core::mir::{AutoImplId, Mir, SealedMir};
+
+    let onto_meta_src = r#"
+use std::array as array;
+use std::meta as meta;
+
+# SECRET_ONTO_IMPL
+def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) = fn(attrs, name) {
+    array::find(attrs, fn(a) { a.attr.name == name })
+};
+
+def string_arg: Fn(meta::AttrInstance, Int) -> Option(String) = fn(attr, idx) {
+    match array::get(attr.args, idx) {
+        Some(meta::AttrArg::String(s)) => Some(s),
+        _ => None,
+    }
+};
+
+def expand_dimension: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) = fn(input) {
+    match input.target.kind {
+        meta::TypeKind::Enum => {
+            let empty_sym: meta::Sym = { module: "", name: "" };
+            let members = array::map(input.target.variants, fn(v) {
+                let wire = match find_attr(v.attrs, "rename") {
+                    Some(a) => match string_arg(a, 0) { Some(s) => s, None => v.name },
+                    None => v.name,
+                };
+                meta::Expr::RecordLit((empty_sym, [
+                    ("id", quote!($(v.name))),
+                    ("wire", quote!($(wire))),
+                ]))
+            });
+            let dim_expr = meta::Expr::RecordLit((empty_sym, [
+                ("name", quote!($(input.target.sym.name))),
+                ("members", meta::Expr::ArrayLit(members)),
+            ]));
+            let bounds: Array(meta::ImplBound) = [];
+            Ok({ bounds, methods: [{ name: "spec", body: meta::Expr::Lambda(([], dim_expr)) }] })
+        },
+        _ => Err({ message: "DimensionMeta expects enum", loc: Some(input.target.loc) }),
+    }
+};
+
+def type_name: Fn(meta::TypeRef) -> String = fn(ty) {
+    match ty {
+        meta::TypeRef::Int => "Int",
+        meta::TypeRef::String => "String",
+        meta::TypeRef::Named((sym, _)) => sym.name,
+        _ => "Other",
+    }
+};
+
+def expand_dataset: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) = fn(input) {
+    match input.target.kind {
+        meta::TypeKind::Struct => match find_attr(input.target.attrs, "dataset") {
+            None => Err({ message: "DatasetMeta requires @dataset(id)", loc: Some(input.target.loc) }),
+            Some(ds_attr) => {
+                let ds_id = match string_arg(ds_attr, 0) { Some(s) => s, None => input.target.sym.name };
+                let empty_sym: meta::Sym = { module: "", name: "" };
+                let fields = array::map(input.target.fields, fn(f) {
+                    let dim_ref_expr = match find_attr(f.attrs, "dim_ref") {
+                        Some(a) => match string_arg(a, 0) { Some(s) => quote!(Some($(s))), None => quote!(None) },
+                        None => quote!(None),
+                    };
+                    meta::Expr::RecordLit((empty_sym, [
+                        ("name", quote!($(f.name))),
+                        ("field_type", quote!($(type_name(f.ty)))),
+                        ("dim_ref", dim_ref_expr),
+                    ]))
+                });
+                let ds_expr = meta::Expr::RecordLit((empty_sym, [
+                    ("id", quote!($(ds_id))),
+                    ("fields", meta::Expr::ArrayLit(fields)),
+                ]));
+                let bounds: Array(meta::ImplBound) = [];
+                Ok({ bounds, methods: [{ name: "spec", body: meta::Expr::Lambda(([], ds_expr)) }] })
+            },
+        },
+        _ => Err({ message: "DatasetMeta expects struct", loc: Some(input.target.loc) }),
+    }
+};
+
+pub use self::{ expand_dimension, expand_dataset };
+"#;
+
+    let onto_lib_src = "pub mod onto;\n";
+    let onto_src = r#"
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+pub type DateTimeUtc = struct(Int);
+pub type Table(Row) = struct(Array(Row));
+
+@meta::indexed
+pub type Query = struct(Value);
+
+type EnumMemberSpec = struct { id: String, wire: String };
+type DimensionSpec = struct { name: String, members: Array(EnumMemberSpec) };
+type FieldSpec = struct { name: String, field_type: String, dim_ref: Option(String) };
+type DatasetSpec = struct { id: String, fields: Array(FieldSpec) };
+
+type World = struct {
+    dimension_index: Dict(DimensionSpec),
+    dataset_index: Dict(DatasetSpec),
+};
+
+@meta::auto_impl("onto_meta/lib:expand_dimension")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DimensionMeta {
+    @meta::attr(Variant) rename: Fn(String),
+    spec: Fn() -> DimensionSpec,
+};
+
+@meta::auto_impl("onto_meta/lib:expand_dataset")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DatasetMeta {
+    @meta::attr(Type) dataset: Fn(String),
+    @meta::attr(Field) dim_ref: Fn(String),
+    spec: Fn() -> DatasetSpec,
+};
+
+def build_world: Fn(Array(DimensionSpec), Array(DatasetSpec)) -> World = fn(dims, datasets) {
+    {
+        dimension_index: dict::from_pairs(array::map(dims, fn(d) { (d.name, d) })),
+        dataset_index: dict::from_pairs(array::map(datasets, fn(d) { (d.id, d) })),
+    }
+};
+
+def field_type_to_meta: Fn(String) -> Result(meta::TypeData, String) = fn(ft) {
+    if ft == "Int" { Ok(meta::TypeData::Int) }
+    else if ft == "String" { Ok(meta::TypeData::String) }
+    else if ft == "DateTimeUtc" {
+        Ok(meta::TypeData::Named({ name: "DateTimeUtc", type_args: [], index: meta::TypeIndex::Unindexed }))
+    } else {
+        Ok(meta::TypeData::String)
+    }
+};
+
+def make_query_type: Fn(Value) -> meta::TypeData = fn(state) {
+    meta::TypeData::Named({ name: "Query", type_args: [], index: meta::TypeIndex::Data(state) })
+};
+
+def extract_query_state: Fn(meta::StagedCallArg) -> Result(Dict(Value), String) = fn(arg) {
+    if arg.is_type { Err("expected Query value") }
+    else {
+        match arg.ty {
+            meta::TypeData::Named(n) => match n.index {
+                meta::TypeIndex::Data(Value::Object(state)) => Ok(state),
+                _ => Err("expected indexed Query"),
+            },
+            _ => Err("expected Query value"),
+        }
+    }
+};
+
+def stage_from: Fn(World, meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(world, input) {
+    match array::get(input.args, 0) {
+        Some(arg) => match arg.const_val {
+            Some(Value::String(ds_id)) => match dict::get(world.dataset_index, ds_id) {
+                None => Err({ message: `unknown dataset '\{ds_id}'`, loc: array::get(input.arg_locs, 0) }),
+                Some(ds) => {
+                    let cols = array::map(ds.fields, fn(f) {
+                        Value::Object({
+                            name: Value::String(f.name),
+                            ty: Value::String(f.field_type),
+                            dim_ref: match f.dim_ref { Some(d) => Value::String(d), None => Value::None },
+                        })
+                    });
+                    let state = Value::Object({
+                        table: Value::String(ds_id),
+                        schema: Value::Array(cols),
+                        projected: Value::None,
+                    });
+                    Ok({ result_type: make_query_type(state), plan: Value::String(ds_id) })
+                },
+            },
+            _ => Err({ message: "from_dataset expects constant String", loc: array::get(input.arg_locs, 0) }),
+        },
+        None => Err({ message: "from_dataset expects 1 argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_filter_dim: Fn(World, meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(world, input) {
+    match (array::get(input.args, 0), array::get(input.args, 1), array::get(input.args, 2)) {
+        (Some(q_arg), Some(col_arg), Some(val_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match (col_arg.const_val, val_arg.const_val) {
+                (Some(Value::String(cname)), Some(Value::String(dim_val))) => match dict::get(state, "schema") {
+                    Some(Value::Array(schema)) => match array::find(schema, fn(c) {
+                        match c { Value::Object(cm) => dict::get(cm, "name") == Some(Value::String(cname)), _ => False }
+                    }) {
+                        Some(Value::Object(col)) => match dict::get(col, "dim_ref") {
+                            Some(Value::String(dim_name)) => match dict::get(world.dimension_index, dim_name) {
+                                Some(dim) => {
+                                    let valid = array::any(dim.members, fn(m) { m.wire == dim_val });
+                                    if valid {
+                                        Ok({ result_type: make_query_type(Value::Object(state)), plan: Value::Object({ col: Value::String(cname), val: Value::String(dim_val) }) })
+                                    } else {
+                                        Err({ message: `unknown dimension value '\{dim_val}' for '\{dim_name}'`, loc: array::get(input.arg_locs, 2) })
+                                    }
+                                },
+                                None => Err({ message: `missing dimension '\{dim_name}'`, loc: array::get(input.arg_locs, 1) }),
+                            },
+                            _ => Err({ message: `column '\{cname}' is not a dimension`, loc: array::get(input.arg_locs, 1) }),
+                        },
+                        _ => Err({ message: `unknown column '\{cname}'`, loc: array::get(input.arg_locs, 1) }),
+                    },
+                    _ => Err({ message: "corrupt schema", loc: array::get(input.arg_locs, 0) }),
+                },
+                _ => Err({ message: "filter_dim expects constant col and dimension wire String", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "filter_dim expects 3 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_project: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(q_arg), Some(cols_arg)) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => match (dict::get(state, "schema"), cols_arg.const_val) {
+                (Some(Value::Array(schema)), Some(Value::Array(cvals))) => {
+                    let proj = array::map(cvals, fn(cv) {
+                        match cv {
+                            Value::String(cn) => match array::find(schema, fn(item) {
+                                match item { Value::Object(cm) => dict::get(cm, "name") == Some(Value::String(cn)), _ => False }
+                            }) {
+                                Some(found) => found,
+                                None => Value::None,
+                            },
+                            _ => Value::None,
+                        }
+                    });
+                    if array::any(proj, fn(x) { match x { Value::None => True, _ => False } }) {
+                        Err({ message: "project: unknown column", loc: array::get(input.arg_locs, 1) })
+                    } else {
+                        let next_state = Value::Object({
+                            table: match dict::get(state, "table") { Some(t) => t, None => Value::None },
+                            schema: Value::Array(schema),
+                            projected: Value::Array(proj),
+                        });
+                        Ok({ result_type: make_query_type(next_state), plan: Value::Array(cvals) })
+                    }
+                },
+                _ => Err({ message: "project expects constant column list", loc: array::get(input.arg_locs, 1) }),
+            },
+        },
+        _ => Err({ message: "project expects 2 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def stage_execute: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(input) {
+    match array::get(input.args, 0) {
+        Some(q_arg) => match extract_query_state(q_arg) {
+            Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+            Ok(state) => {
+                let cols_val = match dict::get(state, "projected") {
+                    Some(Value::Array(p)) => p,
+                    _ => match dict::get(state, "schema") { Some(Value::Array(s)) => s, _ => [] },
+                };
+                let rec_fields_res = array::fold(cols_val, Ok([]), fn(acc, cval) {
+                    match acc {
+                        Err(e) => Err(e),
+                        Ok(fs) => match cval {
+                            Value::Object(cm) => match (dict::get(cm, "name"), dict::get(cm, "ty")) {
+                                (Some(Value::String(n)), Some(Value::String(ft))) => match field_type_to_meta(ft) {
+                                    Ok(td) => Ok(array::push(fs, (n, td))),
+                                    Err(e) => Err(e),
+                                },
+                                _ => Err("corrupt column"),
+                            },
+                            _ => Err("corrupt entry"),
+                        },
+                    }
+                });
+                match rec_fields_res {
+                    Err(msg) => Err({ message: msg, loc: array::get(input.arg_locs, 0) }),
+                    Ok(rec_fields) => {
+                        let col_names = array::map(rec_fields, fn(p) { Value::String(p.0) });
+                        let tbl_ty = meta::TypeData::Named({
+                            name: "Table",
+                            type_args: [meta::TypeData::Record(rec_fields)],
+                            index: meta::TypeIndex::Unindexed,
+                        });
+                        Ok({ result_type: tbl_ty, plan: Value::Object({ cols: Value::Array(col_names) }) })
+                    },
+                }
+            },
+        },
+        None => Err({ message: "execute expects 1 argument", loc: Some(input.call_loc) }),
+    }
+};
+
+def from_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) {
+    Value::Object({ table: plan, filters: Value::Array([]) })
+};
+
+def filter_dim_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) {
+    match array::get(args, 0) {
+        Some(Value::Object(m)) => {
+            let prev = match dict::get(m, "filters") { Some(Value::Array(fs)) => fs, _ => [] };
+            Value::Object({
+                table: match dict::get(m, "table") { Some(t) => t, None => Value::None },
+                filters: Value::Array(array::push(prev, plan)),
+            })
+        },
+        _ => Value::None,
+    }
+};
+
+def project_rt: Fn(Value, Array(Value)) -> Value = fn(_plan, args) {
+    match array::get(args, 0) { Some(q) => q, None => Value::None }
+};
+
+def execute_rt: Fn(Dict(Array(Value)), Value, Array(Value)) -> Value = fn(rows_idx, plan, args) {
+    let tname = match array::get(args, 0) {
+        Some(Value::Object(qm)) => match dict::get(qm, "table") { Some(Value::String(s)) => s, _ => "" },
+        _ => "",
+    };
+    let filters = match array::get(args, 0) {
+        Some(Value::Object(qm)) => match dict::get(qm, "filters") { Some(Value::Array(fs)) => fs, _ => [] },
+        _ => [],
+    };
+    let cols = match plan {
+        Value::Object(pm) => match dict::get(pm, "cols") { Some(Value::Array(cs)) => cs, _ => [] },
+        _ => [],
+    };
+    let rows = match dict::get(rows_idx, tname) { Some(rs) => rs, None => [] };
+    let filtered = array::filter(rows, fn(r) {
+        match r {
+            Value::Object(rm) => array::all(filters, fn(f) {
+                match f {
+                    Value::Object(fm) => match (dict::get(fm, "col"), dict::get(fm, "val")) {
+                        (Some(Value::String(c)), Some(v)) => dict::get(rm, c) == Some(v),
+                        _ => False,
+                    },
+                    _ => False,
+                }
+            }),
+            _ => False,
+        }
+    });
+    Value::Array(array::map(filtered, fn(r) {
+        match r {
+            Value::Object(rm) => {
+                let pairs = array::map(cols, fn(cv) {
+                    match cv {
+                        Value::String(cn) => (cn, match dict::get(rm, cn) { Some(v) => v, None => Value::None }),
+                        _ => ("", Value::None),
+                    }
+                });
+                Value::Object(dict::from_pairs(pairs))
+            },
+            _ => Value::Object({}),
+        }
+    }))
+};
+
+pub use self::{
+    DimensionMeta,
+    DatasetMeta,
+    DimensionSpec,
+    DatasetSpec,
+    World,
+    build_world,
+    stage_from,
+    stage_filter_dim,
+    stage_project,
+    stage_execute,
+    from_rt,
+    filter_dim_rt,
+    project_rt,
+    execute_rt,
+};
+"#;
+
+    let model_foo_src = r#"
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+use onto::onto as o;
+
+data rows_data = import(json) "./rows.json";
+
+@o::DimensionMeta
+type OrderStatus = enum {
+    @o::DimensionMeta::rename("active")
+    Active,
+    @o::DimensionMeta::rename("closed")
+    Closed,
+};
+
+@o::DatasetMeta
+@o::DatasetMeta::dataset("orders")
+type Orders = struct {
+    id: String,
+    @o::DatasetMeta::dim_ref("OrderStatus")
+    status: OrderStatus,
+    amount: Int,
+    created_at: o::DateTimeUtc,
+};
+
+def world: o::World = o::build_world(
+    [o::DimensionMeta(OrderStatus).spec()],
+    [o::DatasetMeta(Orders).spec()]
+);
+
+def rows_index: Dict(Array(Value)) = match rows_data {
+    Value::Object(m) => dict::map_values(m, fn(v) { match v { Value::Array(arr) => arr, _ => [] } }),
+    _ => {},
+};
+
+def stage_from: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) =
+    fn(input) { o::stage_from(world, input) };
+def stage_filter_dim: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) =
+    fn(input) { o::stage_filter_dim(world, input) };
+def stage_project: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) =
+    fn(input) { o::stage_project(input) };
+def stage_execute: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) =
+    fn(input) { o::stage_execute(input) };
+
+def from_rt: Fn(Value, Array(Value)) -> Value = o::from_rt;
+def filter_dim_rt: Fn(Value, Array(Value)) -> Value = o::filter_dim_rt;
+def project_rt: Fn(Value, Array(Value)) -> Value = o::project_rt;
+def execute_rt: Fn(Value, Array(Value)) -> Value = fn(plan, args) { o::execute_rt(rows_index, plan, args) };
+
+@meta::staged_fn(stage_from, from_rt, { Query: o::Query })
+pub type from_dataset = meta::StagedFn;
+
+@meta::staged_fn(stage_filter_dim, filter_dim_rt, { Query: o::Query })
+pub type filter_dim = meta::StagedFn;
+
+@meta::staged_fn(stage_project, project_rt, { Query: o::Query })
+pub type project = meta::StagedFn;
+
+@meta::staged_fn(stage_execute, execute_rt, { DateTimeUtc: o::DateTimeUtc, Table: o::Table, Query: o::Query })
+pub type execute = meta::StagedFn;
+
+pub use onto::onto::{ DateTimeUtc, Query, Table };
+"#;
+
+    let rows_json = r#"{"orders":[{"id":"o1","status":"active","amount":120,"created_at":1000},{"id":"o2","status":"closed","amount":300,"created_at":2000},{"id":"o3","status":"active","amount":450,"created_at":3000}]}"#;
+
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    for &(name, text) in BUILTINS {
+        texts.insert(name.to_owned(), text.to_owned());
+    }
+    texts.insert("onto".into(), onto_lib_src.into());
+    texts.insert("onto/onto".into(), onto_src.into());
+    texts.insert("model_foo".into(), model_foo_src.into());
+    texts.insert("model_foo/rows.json".into(), rows_json.into());
+
+    struct MultiCrateHost {
+        texts: BTreeMap<String, String>,
+    }
+    impl AutoImplHost for MultiCrateHost {
+        fn solve(&mut self, expanded: &BTreeSet<(String, String)>) -> Mir {
+            let mut inventory = Vec::new();
+            for &(name, _) in BUILTINS {
+                inventory.push(ModuleSpec {
+                    native: native_module(name),
+                    name: name.to_owned(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: if name == "std/prelude" { vec![] } else { vec!["std/prelude".into()] },
+                });
+            }
+            for name in ["onto", "onto/onto", "model_foo"] {
+                inventory.push(ModuleSpec {
+                    native: None,
+                    name: name.into(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: vec!["std/prelude".into()],
+                });
+            }
+            inventory.push(ModuleSpec {
+                native: None,
+                name: "model_foo/rows.json".into(),
+                kind: ModuleKind::Data,
+                implicit_imports: vec![],
+            });
+            let mut mir = module_resolve::resolve(inventory, &["model_foo".into()], |_, n| {
+                self.texts.get(n).cloned().ok_or_else(|| format!("missing {n:?}"))
+            });
+            if !mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                symbol_resolve::resolve(&mut mir);
+            }
+            if !mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                let empty = PluginResolver::InMemory(BTreeMap::new());
+                let mut eval = WasmGcTypeFnEvaluator::new(&empty);
+                type_resolve::resolve_with_hooks(
+                    &mut mir,
+                    CompilerOptions::default(),
+                    expanded,
+                    Some(&mut eval),
+                );
+            }
+            mir
+        }
+
+        fn select_auto_impls(
+            &self,
+            mir: &Mir,
+            sealed: SealedMir<'_>,
+        ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+            let mods: Vec<_> = mir
+                .hir
+                .iter()
+                .map(|n| n.module)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            sealed.auto_impls_in_modules(&mods)
+        }
+
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            self.texts
+                .get_mut(target_module)
+                .ok_or_else(|| format!("missing {target_module:?}"))?
+                .push_str(snippet);
+            Ok(())
+        }
+    }
+
+    let mut plugins = BTreeMap::new();
+    plugins.insert("onto_meta".into(), onto_meta_src.into());
+    let resolver = PluginResolver::InMemory(plugins);
+    let mut cache = AutoImplCache::default();
+    let mut ai_host = MultiCrateHost { texts };
+    let mir = expand_auto_impls(&resolver, &mut cache, &mut ai_host)
+        .map_err(|(m, msg)| (m.map(|mir| mir.diagnostics), msg))
+        .expect("expand_auto_impls");
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "model_foo solve failed: {:?}",
+        mir.diagnostics
+    );
+
+    let model_foo_wasm = build_sdk_artifact(
+        &mir,
+        &resolver,
+        SdkBuildOptions {
+            crate_name: "model_foo".into(),
+            publication: GcPublication {
+                version: PUBLICATION_VERSION,
+                initialization_fuel: 200_000_000,
+                request_fuel: 200_000_000,
+                memory_limit: 64 << 20,
+            },
+            bundled_data: vec![GcBundledData {
+                symbol: 0,
+                name: "model_foo/rows.json".into(),
+                json_bytes: rows_json.as_bytes().to_vec(),
+            }],
+        },
+    )
+    .expect("build self-contained model_foo.wasm");
+
+    // Verify self-contained single artifact: 0 external stage0 wasms, 0 private onto/onto_meta leaks.
+    let artifact = read_sdk_artifact(&model_foo_wasm).expect("read model_foo artifact");
+    assert!(artifact.stage0_wasms.is_empty());
+    let mod_names: BTreeSet<&str> = artifact.meta.modules.iter().map(|m| m.name.as_str()).collect();
+    assert!(mod_names.contains("model_foo"));
+    assert!(mod_names.contains("onto"));
+    assert!(mod_names.contains("onto/onto"));
+    let onto_iface = artifact
+        .meta
+        .modules
+        .iter()
+        .find(|m| m.name == "onto/onto")
+        .unwrap();
+    assert!(onto_iface.source.contains("pub type DateTimeUtc"));
+    assert!(onto_iface.source.contains("pub type Query"));
+    assert!(onto_iface.source.contains("pub type Table"));
+    assert!(!onto_iface.source.contains("DimensionMeta"));
+    assert!(!onto_iface.source.contains("DatasetMeta"));
+    assert!(!onto_iface.source.contains("type World"));
+    for secret in [
+        b"SECRET_ONTO_IMPL" as &[u8],
+        b"expand_dimension",
+        b"expand_dataset",
+        b"onto_meta",
+    ] {
+        assert!(
+            !model_foo_wasm.windows(secret.len()).any(|w| w == secret),
+            "private modeling detail {:?} leaked into model_foo.wasm",
+            String::from_utf8_lossy(secret)
+        );
+    }
+
+    // Field runtime: ONLY `model_foo.wasm` exists — zero `ontology.wasm` and zero `.telora` sources!
+    let mut host = SdkHost::load(&model_foo_wasm).expect("load model_foo.wasm");
+
+    let bad = host.check_source(
+        "bad_plan",
+        r#"
+use model_foo::{ from_dataset, filter_dim };
+pub def q: Unit = { let _ = from_dataset("orders") |> filter_dim\(_, "status", "bogus"); () };
+"#,
+    );
+    assert!(!bad.success);
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.contains("unknown dimension value 'bogus'")),
+        "expected AutoImpl dimension check error, got {:?}",
+        bad.diagnostics
+    );
+
+    let plan_src = r#"
+use std::array as array;
+use model_foo::{ DateTimeUtc, Table, from_dataset, filter_dim, project, execute };
+
+pub def answer: Array((String, Int, Int)) = {
+    let Table(rows) = from_dataset("orders")
+        |> filter_dim\(_, "status", "active")
+        |> project\(_, ["id", "amount", "created_at"])
+        |> execute\(_);
+    array::map(rows, fn(r) {
+        let DateTimeUtc(ts) = r.created_at;
+        (r.id, r.amount, ts)
+    })
+};
+"#;
+    let out = host
+        .eval_export("agent_plan", plan_src, "answer")
+        .expect("eval plan");
+    assert!(out.trap.is_none(), "trap={:?} diags={:?}", out.trap, out.diagnostics);
+    assert_eq!(
+        out.value,
+        Some(GcValue::Array(vec![
+            GcValue::Tuple(vec![
+                GcValue::String("o1".into()),
+                GcValue::Int(120),
+                GcValue::Int(1000),
+            ]),
+            GcValue::Tuple(vec![
+                GcValue::String("o3".into()),
+                GcValue::Int(450),
+                GcValue::Int(3000),
+            ]),
+        ]))
+    );
+}

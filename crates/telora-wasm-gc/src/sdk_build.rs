@@ -79,6 +79,10 @@ fn is_service_collection_symbol(mir: &Mir, sym: SymbolId) -> bool {
     false
 }
 
+fn is_std_module(mod_name: &str) -> bool {
+    mod_name == "std" || mod_name.starts_with("std/")
+}
+
 fn is_public_symbol_in_sdk(
     mir: &Mir,
     sym: SymbolId,
@@ -104,12 +108,14 @@ struct IfaceEmitter<'a> {
     mir: &'a Mir,
     current_mod: ModuleId,
     current_crate: &'a str,
+    is_primary_crate: bool,
     sdk_modules: &'a BTreeSet<ModuleId>,
     exported_types: &'a BTreeSet<SymbolId>,
     type_defs_by_sym: &'a BTreeMap<SymbolId, &'a TypeDefinition>,
     next_alias_id: usize,
     imports: Vec<String>,
     imported_aliases: BTreeMap<SymbolId, String>,
+    referenced_external: Vec<SymbolId>,
 }
 
 impl<'a> IfaceEmitter<'a> {
@@ -119,22 +125,34 @@ impl<'a> IfaceEmitter<'a> {
             return Ok(existing.clone());
         }
         let info = &self.mir.symbols[sym.index()];
-        if info.module == Some(self.current_mod) {
-            return Ok(info.name.clone());
-        }
         let Some(target_mod) = info.module else {
             return Err(format!(
                 "SDK public type references built-in symbol `{}` without module origin",
                 info.name
             ));
         };
-        if !is_public_symbol_in_sdk(self.mir, sym, self.sdk_modules, self.exported_types) {
+        let mod_name = &self.mir.modules[target_mod.index()].name;
+        if !self.sdk_modules.contains(&target_mod) && !is_std_module(mod_name) {
+            self.referenced_external.push(sym);
+        }
+        if info.module == Some(self.current_mod) {
+            return Ok(info.name.clone());
+        }
+        if self.is_primary_crate
+            && !is_public_symbol_in_sdk(self.mir, sym, self.sdk_modules, self.exported_types)
+        {
             return Err(format!(
                 "SDK public interface cannot reference private type `{}` from `{}`",
-                info.name, self.mir.modules[target_mod.index()].name
+                info.name, mod_name
             ));
         }
-        let mod_name = &self.mir.modules[target_mod.index()].name;
+        if !self.is_primary_crate && self.sdk_modules.contains(&target_mod) {
+            return Err(format!(
+                "external dependency type in `{}` cannot reference primary SDK symbol `{}`",
+                self.mir.modules[self.current_mod.index()].name,
+                info.name
+            ));
+        }
         let mod_path = format_use_module_path(self.current_crate, mod_name);
         self.next_alias_id += 1;
         let alias = format!("__sdk_t{}", self.next_alias_id);
@@ -248,6 +266,106 @@ fn format_use_module_path(current_crate: &str, target_module: &str) -> String {
     let mut out = vec![head];
     out.extend(parts);
     out.join("::")
+}
+
+fn render_nominal_type_decl(
+    mir: &Mir,
+    emitter: &mut IfaceEmitter<'_>,
+    canon: SymbolId,
+    def: &TypeDefinition,
+) -> Result<String, String> {
+    let orig_name = &mir.symbols[canon.index()].name;
+    let indexed_attr = if mir.indexed_types.contains_key(&canon) {
+        "@__sdk_meta::indexed\n"
+    } else {
+        ""
+    };
+    let params_str = if def.parameters.is_empty() {
+        String::new()
+    } else {
+        let ps = def
+            .parameters
+            .iter()
+            .map(|&p| mir.symbols[p.index()].name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("({ps})")
+    };
+    let body = match def.operation {
+        TypeOperation::Newtype => {
+            let member = def.members.first().ok_or("SDK newtype missing payload")?;
+            let payload_slot = member.payload.ok_or("SDK newtype missing payload slot")?;
+            let payload_ty =
+                slot_type_id(mir, payload_slot).ok_or("SDK newtype payload type unresolved")?;
+            let rendered = emitter.render_type_id(payload_ty)?;
+            format!("struct({rendered})")
+        }
+        TypeOperation::Struct => {
+            if def.members.is_empty() {
+                "struct {}".into()
+            } else {
+                let mut fields = Vec::with_capacity(def.members.len());
+                for m in &def.members {
+                    let fslot = m.payload.ok_or("SDK struct field missing payload")?;
+                    let fty =
+                        slot_type_id(mir, fslot).ok_or("SDK struct field type unresolved")?;
+                    let rendered = emitter.render_type_id(fty)?;
+                    fields.push(format!("    {}: {rendered},", m.name));
+                }
+                format!("struct {{\n{}\n}}", fields.join("\n"))
+            }
+        }
+        TypeOperation::Enum => {
+            let mut variants = Vec::with_capacity(def.members.len());
+            for m in &def.members {
+                if let Some(vslot) = m.payload {
+                    let vty =
+                        slot_type_id(mir, vslot).ok_or("SDK enum variant type unresolved")?;
+                    let rendered = emitter.render_type_id(vty)?;
+                    variants.push(format!("    {}({rendered}),", m.name));
+                } else {
+                    variants.push(format!("    {},", m.name));
+                }
+            }
+            format!("enum {{\n{}\n}}", variants.join("\n"))
+        }
+        other => {
+            return Err(format!(
+                "unsupported type operation {other:?} in SDK header for `{orig_name}`"
+            ));
+        }
+    };
+    Ok(format!("{indexed_attr}pub type {orig_name}{params_str} = {body};"))
+}
+
+fn assemble_iface_source(
+    child_mods: &[String],
+    imports: &[String],
+    decl_blocks: &[String],
+    reexports: &[String],
+    needs_meta_import: bool,
+) -> String {
+    let mut source_parts = Vec::new();
+    if !child_mods.is_empty() {
+        source_parts.push(child_mods.join("\n"));
+    }
+    if needs_meta_import {
+        source_parts.push("use std::meta as __sdk_meta;".to_owned());
+    }
+    if !imports.is_empty() {
+        source_parts.push(imports.join("\n"));
+    }
+    if !decl_blocks.is_empty() {
+        source_parts.push(decl_blocks.join("\n\n"));
+    }
+    if !reexports.is_empty() {
+        source_parts.push(reexports.join("\n"));
+    }
+    if source_parts.is_empty() {
+        String::new()
+    } else {
+        source_parts.join("\n\n") + "\n"
+    }
 }
 
 pub fn build_sdk_artifact(
@@ -428,6 +546,7 @@ pub fn build_sdk_artifact_with_data_loader(
 
     // Synthesize pure-interface header files from MIR public exports (zero upstream source / fn bodies).
     let mut iface_modules = Vec::with_capacity(sdk_module_ids.len());
+    let mut pending_external: Vec<SymbolId> = Vec::new();
     for &mod_id in &sdk_module_ids {
         let mod_name = &mir.modules[mod_id.index()].name;
         let mut child_mods = Vec::new();
@@ -438,12 +557,14 @@ pub fn build_sdk_artifact_with_data_loader(
             mir,
             current_mod: mod_id,
             current_crate: &opts.crate_name,
+            is_primary_crate: true,
             sdk_modules: &sdk_module_set,
             exported_types: &exported_types,
             type_defs_by_sym: &type_defs_by_sym,
             next_alias_id: 0,
             imports: Vec::new(),
             imported_aliases: BTreeMap::new(),
+            referenced_external: Vec::new(),
         };
 
         let mut seen_defined = BTreeSet::new();
@@ -522,69 +643,7 @@ pub fn build_sdk_artifact_with_data_loader(
                         "@__sdk_meta::staged_fn({stage0_arg:?}, {sdk_target:?}{vocab_suffix})\npub type {orig_name} = __sdk_meta::StagedFn;",
                     ));
                 } else if let Some(def) = type_defs_by_sym.get(&canon) {
-                    let indexed_attr = if mir.indexed_types.contains_key(&canon) {
-                        "@__sdk_meta::indexed\n"
-                    } else {
-                        ""
-                    };
-                    let params_str = if def.parameters.is_empty() {
-                        String::new()
-                    } else {
-                        let ps = def
-                            .parameters
-                            .iter()
-                            .map(|&p| mir.symbols[p.index()].name.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("({ps})")
-                    };
-                    let body = match def.operation {
-                        TypeOperation::Newtype => {
-                            let member = def.members.first().ok_or("SDK newtype missing payload")?;
-                            let payload_slot = member.payload.ok_or("SDK newtype missing payload slot")?;
-                            let payload_ty = slot_type_id(mir, payload_slot)
-                                .ok_or("SDK newtype payload type unresolved")?;
-                            let rendered = emitter.render_type_id(payload_ty)?;
-                            format!("struct({rendered})")
-                        }
-                        TypeOperation::Struct => {
-                            if def.members.is_empty() {
-                                "struct {}".into()
-                            } else {
-                                let mut fields = Vec::with_capacity(def.members.len());
-                                for m in &def.members {
-                                    let fslot = m.payload.ok_or("SDK struct field missing payload")?;
-                                    let fty = slot_type_id(mir, fslot)
-                                        .ok_or("SDK struct field type unresolved")?;
-                                    let rendered = emitter.render_type_id(fty)?;
-                                    fields.push(format!("    {}: {rendered},", m.name));
-                                }
-                                format!("struct {{\n{}\n}}", fields.join("\n"))
-                            }
-                        }
-                        TypeOperation::Enum => {
-                            let mut variants = Vec::with_capacity(def.members.len());
-                            for m in &def.members {
-                                if let Some(vslot) = m.payload {
-                                    let vty = slot_type_id(mir, vslot)
-                                        .ok_or("SDK enum variant type unresolved")?;
-                                    let rendered = emitter.render_type_id(vty)?;
-                                    variants.push(format!("    {}({rendered}),", m.name));
-                                } else {
-                                    variants.push(format!("    {},", m.name));
-                                }
-                            }
-                            format!("enum {{\n{}\n}}", variants.join("\n"))
-                        }
-                        other => {
-                            return Err(format!(
-                                "unsupported type operation {other:?} in SDK header for `{orig_name}`"
-                            ));
-                        }
-                    };
-                    decl_blocks.push(format!(
-                        "{indexed_attr}pub type {orig_name}{params_str} = {body};"
-                    ));
+                    decl_blocks.push(render_nominal_type_decl(mir, &mut emitter, canon, def)?);
                 }
                 if exp_name != orig_name {
                     reexports.push(format!("pub use self::{{ {orig_name} as {exp_name} }};"));
@@ -601,24 +660,117 @@ pub fn build_sdk_artifact_with_data_loader(
             }
         }
 
-        let mut source_parts = Vec::new();
-        if !child_mods.is_empty() {
-            source_parts.push(child_mods.join("\n"));
-        }
-        source_parts.push("use std::meta as __sdk_meta;".to_owned());
-        if !emitter.imports.is_empty() {
-            source_parts.push(emitter.imports.join("\n"));
-        }
-        if !decl_blocks.is_empty() {
-            source_parts.push(decl_blocks.join("\n\n"));
-        }
-        if !reexports.is_empty() {
-            source_parts.push(reexports.join("\n"));
-        }
+        let needs_meta = !decl_blocks.is_empty();
         iface_modules.push(SdkModuleIface {
             name: mod_name.clone(),
-            source: source_parts.join("\n\n") + "\n",
+            source: assemble_iface_source(
+                &child_mods,
+                &emitter.imports,
+                &decl_blocks,
+                &reexports,
+                needs_meta,
+            ),
         });
+        pending_external.extend(emitter.referenced_external);
+    }
+
+    // Statically link referenced non-std dependency crate public type skeletons into telora.sdk.meta.
+    let mut seen_external: BTreeSet<SymbolId> = BTreeSet::new();
+    let mut dep_types_by_mod: BTreeMap<ModuleId, BTreeSet<SymbolId>> = BTreeMap::new();
+    while let Some(sym) = pending_external.pop() {
+        let canon = canonical_symbol(mir, sym);
+        if !seen_external.insert(canon) {
+            continue;
+        }
+        let info = &mir.symbols[canon.index()];
+        let Some(target_mod) = info.module else {
+            continue;
+        };
+        let mod_name = &mir.modules[target_mod.index()].name;
+        if sdk_module_set.contains(&target_mod) || is_std_module(mod_name) {
+            continue;
+        }
+        let Some(def) = type_defs_by_sym.get(&canon) else {
+            return Err(format!(
+                "SDK build cannot statically link non-nominal external symbol `{}` from `{mod_name}`",
+                info.name
+            ));
+        };
+        dep_types_by_mod.entry(target_mod).or_default().insert(canon);
+        let ext_crate = mod_name.split('/').next().unwrap_or("");
+        let mut dry = IfaceEmitter {
+            mir,
+            current_mod: target_mod,
+            current_crate: ext_crate,
+            is_primary_crate: false,
+            sdk_modules: &sdk_module_set,
+            exported_types: &exported_types,
+            type_defs_by_sym: &type_defs_by_sym,
+            next_alias_id: 0,
+            imports: Vec::new(),
+            imported_aliases: BTreeMap::new(),
+            referenced_external: Vec::new(),
+        };
+        let _ = render_nominal_type_decl(mir, &mut dry, canon, def)?;
+        pending_external.extend(dry.referenced_external);
+    }
+
+    if !dep_types_by_mod.is_empty() {
+        let mut mod_name_to_id: BTreeMap<String, ModuleId> = BTreeMap::new();
+        let mut all_ext_mod_names: BTreeSet<String> = BTreeSet::new();
+        let mut ext_children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for &mod_id in dep_types_by_mod.keys() {
+            let full = mir.modules[mod_id.index()].name.clone();
+            mod_name_to_id.insert(full.clone(), mod_id);
+            all_ext_mod_names.insert(full.clone());
+            let mut cur = full.as_str();
+            while let Some((parent, child)) = cur.rsplit_once('/') {
+                all_ext_mod_names.insert(parent.to_owned());
+                ext_children
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .insert(child.to_owned());
+                cur = parent;
+            }
+        }
+        for ext_mod_name in all_ext_mod_names {
+            let child_mods: Vec<String> = ext_children
+                .get(&ext_mod_name)
+                .map(|cs| cs.iter().map(|c| format!("pub mod {c};")).collect())
+                .unwrap_or_default();
+            let mut decl_blocks = Vec::new();
+            let mut imports = Vec::new();
+            if let Some(&mod_id) = mod_name_to_id.get(&ext_mod_name) {
+                let ext_crate = ext_mod_name.split('/').next().unwrap_or("");
+                let mut emitter = IfaceEmitter {
+                    mir,
+                    current_mod: mod_id,
+                    current_crate: ext_crate,
+                    is_primary_crate: false,
+                    sdk_modules: &sdk_module_set,
+                    exported_types: &exported_types,
+                    type_defs_by_sym: &type_defs_by_sym,
+                    next_alias_id: 0,
+                    imports: Vec::new(),
+                    imported_aliases: BTreeMap::new(),
+                    referenced_external: Vec::new(),
+                };
+                for &canon in &dep_types_by_mod[&mod_id] {
+                    decl_blocks.push(render_nominal_type_decl(
+                        mir,
+                        &mut emitter,
+                        canon,
+                        type_defs_by_sym[&canon],
+                    )?);
+                }
+                imports = emitter.imports;
+            }
+            let needs_meta = decl_blocks.iter().any(|b| b.contains("__sdk_meta::"));
+            iface_modules.push(SdkModuleIface {
+                name: ext_mod_name,
+                source: assemble_iface_source(&child_mods, &imports, &decl_blocks, &[], needs_meta),
+            });
+        }
     }
 
     let mut all_sdk_roots = Vec::with_capacity(runtime_symbols.len() + stage0_symbols.len());

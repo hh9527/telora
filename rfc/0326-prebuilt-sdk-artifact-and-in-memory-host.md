@@ -59,3 +59,12 @@ pub type from = meta::StagedFn;
    - `sdk.wasm` 将 `stage0_symbols` 与 `runtime_symbols` 一并 seal 进同一模块，额外导出 `__telora_arg_witness` 与 `__telora_sdk_stage0_call(s0_idx: i32, input: (ref null any)) -> (ref null any)`；`SdkMetadata::stage0_entries` 记录 `{ entry_name, module, export_name, arg_type, ret_type }`。
    - `SdkHost` 在启动时从 `__telora_arg_witness` 提取一次 `TypePres`，并在类型检查期间将 `"sdk_stage0:<entry_name>"` 直接路由至同一常驻热实例的 `__telora_sdk_stage0_call`（命中结果同样按 `sdk_sha256` 缓存在内存表）。
 4. **向后兼容**：继续通过 `"crate/module:export"` 与 `telora.sdk.stage0` + `PluginResolver::Prebuilt` 支持外部独立 Stage 0 插件 crate。
+
+---
+
+## 跨 crate 依赖类型静态链接（`ontology -> model_foo.wasm`）
+
+在双层两阶段工作流中，`ontology` crate 向 `model_foo` 提供建模用 `trait` / `@meta::auto_impl` 与通用查询算子（中间不独立分发 `ontology.wasm`），最终仅交付单一制品 `model_foo.wasm`：
+
+1. **按需静态链接外部纯类型骨架**：当 `model_foo` 的公有类型、`vocab` 或 `pub use` 引用了非 `std` 依赖 crate（如 `onto::onto::{ DateTimeUtc, Query, Table }`) 的类型时，`build_sdk_artifact` 传递闭包收集这些被引用的外部类型（以及所需的祖先 `pub mod` 模块壳），在 `telora.sdk.meta` 中一并合成脱源码纯类型骨架。
+2. **裁剪内部建模资产**：依赖 crate 中的建模 `trait`、`@meta::auto_impl`、`onto_meta` 插件信息以及所有函数体均不写入 `telora.sdk.meta`；运行期与 Stage 0 函数实现已由编译器静态链接进 `model_foo.wasm` 的 WasmGC 字节码，现场 `SdkHost` 只需加载这一个 `.wasm` 文件。
