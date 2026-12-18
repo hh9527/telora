@@ -616,7 +616,7 @@ impl SdkHost {
             init_fuel,
             request_fuel,
         })));
-        let transient_engine = GcEngine::new(GcRuntimeConfig {
+        let transient_engine = GcEngine::new_fast(GcRuntimeConfig {
             fuel_budget: request_fuel,
             gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
             gc_heap_limit_bytes: memory_limit as u64,
@@ -639,7 +639,7 @@ impl SdkHost {
     }
 
     pub fn set_transient_limits(&mut self, fuel: u64, memory_limit: usize) -> Result<(), String> {
-        self.transient_engine = GcEngine::new(GcRuntimeConfig {
+        self.transient_engine = GcEngine::new_fast(GcRuntimeConfig {
             fuel_budget: fuel,
             gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
             gc_heap_limit_bytes: memory_limit as u64,
@@ -758,7 +758,7 @@ impl SdkHost {
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
-        GcCompiled::compile(&self.transient_engine, &exe)
+        GcCompiled::compile_transient(&self.transient_engine, &exe)
     }
 
     pub fn check_source(&mut self, root_module: &str, source: &str) -> SdkCheckOutcome {

@@ -520,13 +520,8 @@ impl Plan {
         let mir = executable.sealed_mir().mir();
         let mut seen = BTreeSet::new();
         let mut work = Vec::new();
-        for slot in &mir.ty_slots {
-            if let TypeState::Known(ty) = *slot {
-                work.push(ty);
-            }
-        }
-        for inst in &mir.generic_instances {
-            work.push(inst.signature);
+        for &inst_id in executable.instances() {
+            work.push(mir.generic_instances[inst_id.index()].signature);
         }
         for r in executable.closure().nodes() {
             let key = Key {

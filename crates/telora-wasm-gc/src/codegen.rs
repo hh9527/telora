@@ -60,6 +60,7 @@ pub fn demand_state_global(slot: u32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileMode {
     Export,
+    Transient,
     Check,
     Tests,
     Service,
@@ -73,6 +74,10 @@ pub struct CompiledGcModule {
 
 pub fn compile_export(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
     compile_with_mode(executable, CompileMode::Export)
+}
+
+pub fn compile_transient(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
+    compile_with_mode(executable, CompileMode::Transient)
 }
 
 pub fn compile_check(executable: &SealedExecutable<'_>) -> Result<CompiledGcModule, String> {
@@ -193,7 +198,7 @@ pub fn compile_with_mode_and_sdk(
     sdk_stage0: &[SymbolId],
 ) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
-    let mut types = TypeRegistry::build(mir)?;
+    let mut types = TypeRegistry::build_for_executable(executable)?;
     let plan = Plan::new(executable, &mut types)?;
     let root_ty = plan.root.result_type(mir)?;
     let mut manifest = types.build_manifest(mir, root_ty);
@@ -250,7 +255,7 @@ pub fn compile_with_mode_and_sdk(
 
     // Seed arg witness types when root is a 1-arg Function (for Stage 0 AutoImpl / JSON callers)
     // or for in-SDK Stage 0 entry parameter types in CompileMode::Sdk.
-    let apply_root_sig = if mode == CompileMode::Export
+    let apply_root_sig = if matches!(mode, CompileMode::Export | CompileMode::Transient)
         && mir.types[root_ty.index()].constructor == T::Function
         && mir.types[root_ty.index()].arguments.len() == 2
     {
@@ -315,7 +320,7 @@ pub fn compile_with_mode_and_sdk(
     let root_ret_ty = types.valtype(root_ty, true);
     let root_fn_ty = types.alloc_fn_type(vec![], vec![root_ret_ty]);
     let mut root_func = Function::new([]);
-    if mode == CompileMode::Export {
+    if matches!(mode, CompileMode::Export | CompileMode::Transient) {
         for &(slot, fn_idx) in &non_root_demands {
             root_func.instruction(&I::I32Const(0));
             root_func.instruction(&I::GlobalSet(GLOBAL_DECODE_BLAME));
@@ -1110,12 +1115,14 @@ pub fn compile_with_mode_and_sdk(
         module.section(&data);
     }
 
-    let manifest_json =
-        serde_json::to_vec(&manifest).map_err(|e| format!("WasmGC manifest JSON: {e}"))?;
-    module.section(&CustomSection {
-        name: "telora.gc.manifest".into(),
-        data: std::borrow::Cow::Owned(manifest_json),
-    });
+    if mode != CompileMode::Transient {
+        let manifest_json =
+            serde_json::to_vec(&manifest).map_err(|e| format!("WasmGC manifest JSON: {e}"))?;
+        module.section(&CustomSection {
+            name: "telora.gc.manifest".into(),
+            data: std::borrow::Cow::Owned(manifest_json),
+        });
+    }
 
     let wasm_bytes = module.finish();
     let features = wasmparser::WasmFeatures::WASM2

@@ -1,6 +1,6 @@
 //! Wasmtime engine, AOT serialization, and deterministic WasmGC evaluation session.
 use crate::{
-    codegen::{compile_check, compile_export, compile_service, compile_tests},
+    codegen::{compile_check, compile_export, compile_service, compile_tests, compile_transient},
     host::{GcDebugEvent, GcRuntimeConfig, StoreState, build_engine, build_linker, new_store},
     host_encode::{TypePres, encode_json_to_anyref},
     host_json::{extract_value_pres, parse_json_bytes_to_value_ref},
@@ -25,6 +25,22 @@ impl GcEngine {
         Ok(Self { engine, config })
     }
 
+    pub fn new_fast(config: GcRuntimeConfig) -> Result<Self, String> {
+        let mut cfg = wasmtime::Config::new();
+        cfg.wasm_gc(true)
+            .wasm_function_references(true)
+            .wasm_tail_call(true)
+            .consume_fuel(true)
+            .collector(wasmtime::Collector::Copying)
+            .gc_heap_initial_size(config.gc_heap_initial_bytes)
+            .gc_heap_reservation(config.gc_heap_limit_bytes)
+            .gc_heap_reservation_for_growth(0)
+            .gc_heap_may_move(false)
+            .cranelift_opt_level(wasmtime::OptLevel::None);
+        let engine = Engine::new(&cfg).map_err(|e| format!("WasmGC fast engine init: {e}"))?;
+        Ok(Self { engine, config })
+    }
+
     pub fn with_default_config() -> Result<Self, String> {
         Self::new(GcRuntimeConfig::default())
     }
@@ -39,6 +55,13 @@ pub struct GcCompiled {
 impl GcCompiled {
     pub fn compile(engine: &GcEngine, executable: &SealedExecutable<'_>) -> Result<Self, String> {
         Self::from_compiled(engine, compile_export(executable)?)
+    }
+
+    pub fn compile_transient(
+        engine: &GcEngine,
+        executable: &SealedExecutable<'_>,
+    ) -> Result<Self, String> {
+        Self::from_compiled(engine, compile_transient(executable)?)
     }
 
     pub fn compile_check(

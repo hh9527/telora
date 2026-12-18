@@ -34,7 +34,10 @@ pub mod transform;
 pub mod type_fn;
 pub mod types;
 
-pub use codegen::{CompiledGcModule, compile_check, compile_export, compile_service, compile_tests};
+pub use codegen::{
+    CompiledGcModule, compile_check, compile_export, compile_service, compile_tests,
+    compile_transient,
+};
 pub use host::{GcDebugEvent, GcRuntimeConfig};
 pub use output::{GcDiagnostic, GcInitOrigin, GcSourceLoc, GcSourcePoint, GcValue};
 pub use session::{GcCompiled, GcEngine, GcEvalOutcome, GcSession};

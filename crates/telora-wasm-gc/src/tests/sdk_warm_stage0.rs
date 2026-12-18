@@ -673,3 +673,45 @@ pub type T = meta::TypeFn;
         "expected type mismatch on bad local Stage 0 signature"
     );
 }
+
+#[test]
+fn transient_compile_prunes_unreachable_types_and_runs_under_fast_engine() {
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "app".into(),
+        r#"
+use std::meta as meta;
+
+# Unused std::meta types exist in mir.types; transient output must prune them cleanly.
+pub def answer: Int = 40 + 2;
+"#
+        .into(),
+    );
+    let mir = compile_mir_from_memory("app", sources, BTreeMap::new());
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    let sym = mir
+        .exports
+        .iter()
+        .flatten()
+        .copied()
+        .find(|id| mir.symbols[id.index()].name == "answer")
+        .unwrap();
+    let exe = mir.seal_export(sym).unwrap();
+    let compiled_mod = crate::compile_transient(&exe).expect("compile_transient");
+    assert!(
+        compiled_mod.wasm_bytes.len() < 40_000,
+        "expected compact pruned transient wasm, got {} bytes",
+        compiled_mod.wasm_bytes.len()
+    );
+    let has_manifest = wasmparser::Parser::new(0)
+        .parse_all(&compiled_mod.wasm_bytes)
+        .flatten()
+        .any(|p| matches!(p, wasmparser::Payload::CustomSection(sec) if sec.name() == "telora.gc.manifest"));
+    assert!(!has_manifest, "transient wasm should omit telora.gc.manifest");
+
+    let fast_engine = crate::GcEngine::new_fast(crate::GcRuntimeConfig::default()).unwrap();
+    let compiled = crate::GcCompiled::from_compiled(&fast_engine, compiled_mod).unwrap();
+    let out = crate::GcSession::eval(&fast_engine, &compiled).unwrap();
+    assert!(out.trap.is_none());
+    assert_eq!(out.value, Some(GcValue::Int(42)));
+}

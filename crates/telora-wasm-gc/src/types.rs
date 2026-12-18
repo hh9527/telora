@@ -1,7 +1,10 @@
 //! Closed Telora TypeId -> WasmGC TypeSection mapping and Host Manifest.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use telora_core::mir::{Mir, TypeConstructor as T, TypeId, TypeOperation};
+use std::collections::{BTreeMap, BTreeSet};
+use telora_core::mir::{
+    GenericInstanceId, HirId, Mir, SealedExecutable, TypeConstructor as T, TypeId, TypeOperation,
+    TypeSlotId, TypeState,
+};
 use wasm_encoder::{
     AbstractHeapType, ArrayType, CompositeInnerType, CompositeType, FieldType, FuncType, HeapType,
     RefType, StorageType, StructType, SubType, TypeSection, ValType,
@@ -257,9 +260,151 @@ fn find_string_type_id(mir: &Mir) -> Option<TypeId> {
     None
 }
 
+fn slot_known_type(mir: &Mir, mut slot: TypeSlotId) -> Option<TypeId> {
+    for _ in 0..mir.ty_slots.len() {
+        match mir.ty_slots.get(slot.index())? {
+            TypeState::Known(ty) => return Some(*ty),
+            TypeState::ProxyTo(next) => slot = *next,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn mark_ty(reachable: &mut [bool], work: &mut Vec<TypeId>, ty: TypeId) {
+    if let Some(slot) = reachable.get_mut(ty.index())
+        && !*slot
+    {
+        *slot = true;
+        work.push(ty);
+    }
+}
+
+fn seed_node_type(
+    mir: &Mir,
+    node: HirId,
+    instance: Option<GenericInstanceId>,
+    reachable: &mut [bool],
+    work: &mut Vec<TypeId>,
+) {
+    if let Some(inst_id) = instance {
+        let inst = &mir.generic_instances[inst_id.index()];
+        if let Some(ty) = inst.ty(node) {
+            mark_ty(reachable, work, ty);
+        }
+        if let Some(adj) = inst.adjustment(node) {
+            mark_ty(reachable, work, adj);
+        }
+    } else {
+        if let Some(ty) = slot_known_type(mir, node.ty()) {
+            mark_ty(reachable, work, ty);
+        }
+        if let Some(adj_slot) = mir.value_adjustments[node.index()]
+            && let Some(adj) = slot_known_type(mir, adj_slot)
+        {
+            mark_ty(reachable, work, adj);
+        }
+    }
+}
+
+fn collect_reachable_types(executable: &SealedExecutable<'_>) -> Vec<bool> {
+    let mir = executable.sealed_mir().mir();
+    let mut reachable = vec![false; mir.types.len()];
+    let mut work = Vec::new();
+    let mut seen_instances = BTreeSet::new();
+
+    if let Some(str_ty) = find_string_type_id(mir) {
+        mark_ty(&mut reachable, &mut work, str_ty);
+    }
+
+    seed_node_type(mir, executable.root(), None, &mut reachable, &mut work);
+
+    for &sym in executable.globals() {
+        if mir.symbol_generics[sym.index()].is_empty()
+            && let Some(ty) = slot_known_type(mir, mir.symbol_types[sym.index()])
+        {
+            mark_ty(&mut reachable, &mut work, ty);
+        }
+    }
+
+    let mut seed_instance = |inst_id: GenericInstanceId, reachable: &mut [bool], work: &mut Vec<TypeId>| {
+        if !seen_instances.insert(inst_id) {
+            return;
+        }
+        let inst = &mir.generic_instances[inst_id.index()];
+        mark_ty(reachable, work, inst.signature);
+        for &(_, ty) in &inst.types {
+            mark_ty(reachable, work, ty);
+        }
+        for &(_, ty) in &inst.adjustments {
+            mark_ty(reachable, work, ty);
+        }
+    };
+
+    for &inst_id in executable.instances() {
+        seed_instance(inst_id, &mut reachable, &mut work);
+    }
+
+    for r in executable.closure().nodes() {
+        seed_node_type(mir, r.node, r.instance, &mut reachable, &mut work);
+        if let Some(sym) = mir.hir_symbols[r.node.index()]
+            && mir.symbol_generics[sym.index()].is_empty()
+            && let Some(ty) = slot_known_type(mir, mir.symbol_types[sym.index()])
+        {
+            mark_ty(&mut reachable, &mut work, ty);
+        }
+        if let Some(record) = mir.staged_calls.get(&r.node) {
+            mark_ty(&mut reachable, &mut work, record.value_type);
+            mark_ty(&mut reachable, &mut work, record.result_type);
+            for &arg_ty in &record.arg_types {
+                mark_ty(&mut reachable, &mut work, arg_ty);
+            }
+        }
+        if let Some(inst_id) = r.instance {
+            seed_instance(inst_id, &mut reachable, &mut work);
+        }
+    }
+
+    for &index in executable.regex_parsers() {
+        let parser = &mir.regex_parsers[index];
+        seed_node_type(mir, parser.regex_expr, parser.instance, &mut reachable, &mut work);
+    }
+
+    for &index in executable.checks() {
+        let check = &mir.construction_checks[index];
+        mark_ty(&mut reachable, &mut work, check.signature);
+        seed_node_type(mir, check.checker, check.instance, &mut reachable, &mut work);
+    }
+
+    while let Some(ty) = work.pop() {
+        for &arg in &mir.types[ty.index()].arguments {
+            mark_ty(&mut reachable, &mut work, arg);
+        }
+        if let Some(nlay) = &mir.type_layouts[ty.index()] {
+            for &mt in nlay.members.iter().flatten() {
+                mark_ty(&mut reachable, &mut work, mt);
+            }
+        }
+    }
+
+    reachable
+}
+
 impl TypeRegistry {
     pub fn build(mir: &Mir) -> Result<Self, String> {
+        Self::build_with_reachable(mir, None)
+    }
+
+    pub fn build_for_executable(executable: &SealedExecutable<'_>) -> Result<Self, String> {
+        let mir = executable.sealed_mir().mir();
+        let reachable = collect_reachable_types(executable);
+        Self::build_with_reachable(mir, Some(&reachable))
+    }
+
+    fn build_with_reachable(mir: &Mir, reachable: Option<&[bool]>) -> Result<Self, String> {
         let n = mir.types.len();
+        let is_reachable = |idx: usize| reachable.is_none_or(|mask| mask.get(idx).copied().unwrap_or(false));
+        let value_type = find_value_type(mir).filter(|&v| is_reachable(v as usize));
         let mut reg = Self {
             infos: Vec::with_capacity(n),
             layouts: vec![
@@ -278,7 +423,7 @@ impl TypeRegistry {
             ],
             rec_types: Vec::new(),
             fn_types: Vec::new(),
-            value_type: find_value_type(mir),
+            value_type,
             string_type: find_string_type_id(mir),
         };
 
@@ -303,6 +448,10 @@ impl TypeRegistry {
                 fn_params: Vec::new(),
                 fn_ret: None,
             };
+            if !is_reachable(i) {
+                reg.infos.push(info);
+                continue;
+            }
             let lay = &mut reg.layouts[i];
             match &ty.constructor {
                 T::Int => {
@@ -553,6 +702,9 @@ impl TypeRegistry {
 
         // Resolve Unchecked(Owner) aliases now that all owner types are assigned.
         for (i, ty) in mir.types.iter().enumerate() {
+            if !is_reachable(i) {
+                continue;
+            }
             if ty.constructor == T::Unchecked
                 && let Some(&owner) = ty.arguments.first()
             {
@@ -563,6 +715,9 @@ impl TypeRegistry {
 
         // Pass 2: materialize concrete SubType definitions inside rec_types.
         for i in 0..n {
+            if !is_reachable(i) {
+                continue;
+            }
             let ty = &mir.types[i];
             if ty.constructor == T::Unchecked {
                 continue;
