@@ -273,6 +273,235 @@ pub fn parse_json_bytes_to_value_ref(
     Ok(Ok(built[plan.root.index()].unwrap()))
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum OriginSegment {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct LocatedOrigin {
+    pub path: Vec<OriginSegment>,
+    pub start: u32,
+    pub end: u32,
+    pub key: bool,
+}
+
+/// Convert a parsed `serde_json::Value` into a WasmGC `Value`, attaching explicit source spans.
+pub fn parse_located_json_value_to_ref(
+    mut store: impl AsContextMut<Data = StoreState>,
+    root: &serde_json::Value,
+    origins: &[LocatedOrigin],
+    src_id: u32,
+) -> wasmtime::Result<Result<Rooted<StructRef>, String>> {
+    let mut span_map: std::collections::HashMap<(bool, Vec<OriginSegment>), i64> =
+        std::collections::HashMap::with_capacity(origins.len());
+    for origin in origins {
+        if origin.start > origin.end || origin.end >= loc::OFFSET_LIMIT {
+            return Ok(Err(format!(
+                "Invalid located input span {}..{}",
+                origin.start, origin.end
+            )));
+        }
+        let packed = match loc::pack(src_id, origin.start, origin.end) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        span_map.insert((origin.key, origin.path.clone()), packed);
+    }
+
+    let pres = Arc::clone(
+        store
+            .as_context()
+            .data()
+            .value_pres
+            .as_ref()
+            .ok_or_else(|| wasmtime::format_err!("ValuePres not bound for JSON value construction"))?,
+    );
+    let tags = pres.tags;
+
+    fn build_rec(
+        store: &mut impl AsContextMut<Data = StoreState>,
+        pres: &ValuePres,
+        tags: ValueTags,
+        span_map: &std::collections::HashMap<(bool, Vec<OriginSegment>), i64>,
+        path: &mut Vec<OriginSegment>,
+        value: &serde_json::Value,
+    ) -> wasmtime::Result<Result<Rooted<StructRef>, String>> {
+        let node_loc = span_map.get(&(false, path.clone())).copied().unwrap_or(0);
+        let built = match value {
+            serde_json::Value::Null => StructRef::new(
+                &mut *store,
+                &pres.v_none,
+                &[Val::I64(node_loc), Val::I32(tags.none)],
+            )?,
+            serde_json::Value::Bool(true) => StructRef::new(
+                &mut *store,
+                &pres.v_true,
+                &[Val::I64(node_loc), Val::I32(tags.true_)],
+            )?,
+            serde_json::Value::Bool(false) => StructRef::new(
+                &mut *store,
+                &pres.v_false,
+                &[Val::I64(node_loc), Val::I32(tags.false_)],
+            )?,
+            serde_json::Value::Number(num) => {
+                if let Some(i) = num.as_i64() {
+                    let inner = alloc_int_ref(&mut *store, node_loc, i)?;
+                    StructRef::new(
+                        &mut *store,
+                        &pres.v_int,
+                        &[
+                            Val::I64(node_loc),
+                            Val::I32(tags.int),
+                            Val::AnyRef(Some(inner.to_anyref())),
+                        ],
+                    )?
+                } else if let Some(u) = num.as_u64() {
+                    if let Ok(i) = i64::try_from(u) {
+                        let inner = alloc_int_ref(&mut *store, node_loc, i)?;
+                        StructRef::new(
+                            &mut *store,
+                            &pres.v_int,
+                            &[
+                                Val::I64(node_loc),
+                                Val::I32(tags.int),
+                                Val::AnyRef(Some(inner.to_anyref())),
+                            ],
+                        )?
+                    } else {
+                        let f = u as f64;
+                        if !f.is_finite() {
+                            return Ok(Err("Located input number must be finite".into()));
+                        }
+                        let inner = alloc_float_ref(&mut *store, node_loc, f)?;
+                        StructRef::new(
+                            &mut *store,
+                            &pres.v_float,
+                            &[
+                                Val::I64(node_loc),
+                                Val::I32(tags.float),
+                                Val::AnyRef(Some(inner.to_anyref())),
+                            ],
+                        )?
+                    }
+                } else {
+                    let Some(f) = num.as_f64().filter(|f| f.is_finite()) else {
+                        return Ok(Err("Located input Float must be finite".into()));
+                    };
+                    let inner = alloc_float_ref(&mut *store, node_loc, f)?;
+                    StructRef::new(
+                        &mut *store,
+                        &pres.v_float,
+                        &[
+                            Val::I64(node_loc),
+                            Val::I32(tags.float),
+                            Val::AnyRef(Some(inner.to_anyref())),
+                        ],
+                    )?
+                }
+            }
+            serde_json::Value::String(s) => {
+                let inner = alloc_str_ref(&mut *store, node_loc, s.as_bytes())?;
+                StructRef::new(
+                    &mut *store,
+                    &pres.v_string,
+                    &[
+                        Val::I64(node_loc),
+                        Val::I32(tags.string),
+                        Val::AnyRef(Some(inner.to_anyref())),
+                    ],
+                )?
+            }
+            serde_json::Value::Array(items) => {
+                let len = i32::try_from(items.len())
+                    .map_err(|_| wasmtime::format_err!("located array too large"))?;
+                let mut vals = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    path.push(OriginSegment::Index(i));
+                    let elem = build_rec(&mut *store, pres, tags, span_map, path, item)?;
+                    path.pop();
+                    match elem {
+                        Ok(r) => vals.push(Val::AnyRef(Some(r.to_anyref()))),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+                let backing = ArrayRef::new_fixed(&mut *store, &pres.arr_val_backing, &vals)?;
+                let view = StructRef::new(
+                    &mut *store,
+                    &pres.arr_val_view,
+                    &[
+                        Val::I64(node_loc),
+                        Val::AnyRef(Some(backing.to_anyref())),
+                        Val::I32(0),
+                        Val::I32(len),
+                        Val::I32(len),
+                    ],
+                )?;
+                StructRef::new(
+                    &mut *store,
+                    &pres.v_array,
+                    &[
+                        Val::I64(node_loc),
+                        Val::I32(tags.array),
+                        Val::AnyRef(Some(view.to_anyref())),
+                    ],
+                )?
+            }
+            serde_json::Value::Object(map) => {
+                let len = i32::try_from(map.len())
+                    .map_err(|_| wasmtime::format_err!("located object too large"))?;
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                let mut k_vals = Vec::with_capacity(entries.len());
+                let mut v_vals = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    path.push(OriginSegment::Key(k.to_owned()));
+                    let key_loc = span_map
+                        .get(&(true, path.clone()))
+                        .copied()
+                        .unwrap_or(node_loc);
+                    let elem = build_rec(&mut *store, pres, tags, span_map, path, v)?;
+                    path.pop();
+                    let val_ref = match elem {
+                        Ok(r) => r,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let ks = alloc_str_ref(&mut *store, key_loc, k.as_bytes())?;
+                    k_vals.push(Val::AnyRef(Some(ks.to_anyref())));
+                    v_vals.push(Val::AnyRef(Some(val_ref.to_anyref())));
+                }
+                let k_arr = ArrayRef::new_fixed(&mut *store, &pres.dict_keys_backing, &k_vals)?;
+                let v_arr = ArrayRef::new_fixed(&mut *store, &pres.dict_vals_backing, &v_vals)?;
+                let dict = StructRef::new(
+                    &mut *store,
+                    &pres.dict_val,
+                    &[
+                        Val::I64(node_loc),
+                        Val::AnyRef(Some(k_arr.to_anyref())),
+                        Val::AnyRef(Some(v_arr.to_anyref())),
+                        Val::I32(len),
+                    ],
+                )?;
+                StructRef::new(
+                    &mut *store,
+                    &pres.v_object,
+                    &[
+                        Val::I64(node_loc),
+                        Val::I32(tags.object),
+                        Val::AnyRef(Some(dict.to_anyref())),
+                    ],
+                )?
+            }
+        };
+        Ok(Ok(built))
+    }
+
+    let mut path = Vec::new();
+    build_rec(&mut store, &pres, tags, &span_map, &mut path, root)
+}
+
 pub fn json_parse_impl(
     mut caller: Caller<'_, StoreState>,
     arr: Rooted<ArrayRef>,

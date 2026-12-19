@@ -167,6 +167,7 @@ pub struct Plan {
     pub parse_codecs: BTreeSet<TypeId>,
     pub display_codecs: BTreeSet<TypeId>,
     pub string_type: Option<TypeId>,
+    pub service_diag_array_ty: Option<TypeId>,
     pub never_coercions: BTreeMap<(TypeId, TypeId), Key>,
     pub declared_funcs: BTreeSet<u32>,
 }
@@ -201,6 +202,7 @@ impl Plan {
             parse_codecs: BTreeSet::new(),
             display_codecs: BTreeSet::new(),
             string_type: types.string_type,
+            service_diag_array_ty: None,
             never_coercions: BTreeMap::new(),
             declared_funcs: BTreeSet::new(),
         };
@@ -288,6 +290,11 @@ impl Plan {
                         },
                         0,
                     );
+                } else if matches!(native_identity(mir, r.node), Some((26, "service_reply")))
+                    && let Ok(fn_ty) = key.ty(mir, r.node)
+                    && mir.types[fn_ty.index()].arguments.len() == 4
+                {
+                    plan.service_diag_array_ty = Some(mir.types[fn_ty.index()].arguments[2]);
                 }
             }
         }

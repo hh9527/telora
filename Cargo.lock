@@ -2032,6 +2032,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "telora-host-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "telora-data",
+ "telora-sha256",
+]
+
+[[package]]
+name = "telora-host-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "telora-host-core",
+]
+
+[[package]]
 name = "telora-js"
 version = "0.1.0"
 dependencies = [
@@ -2067,6 +2086,7 @@ dependencies = [
  "serde_json",
  "telora-core",
  "telora-data",
+ "telora-host-core",
  "telora-sha256",
  "wasm-encoder 0.259.0",
  "wasmparser 0.259.0",

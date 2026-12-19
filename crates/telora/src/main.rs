@@ -7,6 +7,7 @@ mod build_cli;
 mod eval_cli;
 mod fmt_cli;
 mod js_cli;
+mod service_host_cli;
 mod source_arg;
 mod static_cli;
 mod wasm_cli;
@@ -36,6 +37,28 @@ struct ExecutionConfig {
 
 fn execution_config() -> ExecutionConfig {
     execution_config_for(telora_core::RuntimeOptions::default()).expect("validated CLI limits")
+}
+
+pub(crate) fn service_host_limits(
+    publication: Option<&telora_wasm_gc::artifact::GcPublication>,
+) -> (u64, u64, usize) {
+    let default_cfg = execution_config();
+    let (cli_init, cli_req, cli_mem, _, _, _) = *EXECUTION_OPTIONS
+        .get()
+        .unwrap_or(&(None, None, None, false, None, None));
+    let init_fuel = match (cli_init, publication) {
+        (Some(_), _) | (None, None) => default_cfg.initialization_fuel,
+        (None, Some(p)) => p.initialization_fuel,
+    };
+    let request_fuel = match (cli_req, publication) {
+        (Some(_), _) | (None, None) => default_cfg.request_fuel,
+        (None, Some(p)) => p.request_fuel,
+    };
+    let memory_limit = match (cli_mem, publication) {
+        (Some(_), _) | (None, None) => default_cfg.memory_limit,
+        (None, Some(p)) => p.memory_limit as usize,
+    };
+    (init_fuel, request_fuel, memory_limit)
 }
 
 fn execution_config_for(
@@ -149,6 +172,8 @@ enum Command {
     CompileJs(js_cli::CompileJsArgs),
     /// Host a prebuilt SDK artifact over stdio JSONL for JS/Node consumers.
     SdkHost(js_cli::SdkHostArgs),
+    /// Host a prebuilt WasmGC MainService artifact over stdio JSONL.
+    ServiceHost(service_host_cli::ServiceHostArgs),
     /// Run the Language Server Protocol service over stdio.
     Lsp,
 }
@@ -361,6 +386,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
         Command::Query(arguments) => static_cli::query(context, arguments),
         Command::CompileJs(arguments) => js_cli::compile_js(arguments),
         Command::SdkHost(arguments) => js_cli::sdk_host(arguments),
+        Command::ServiceHost(arguments) => service_host_cli::execute(arguments),
         Command::Lsp => lsp_command(context).map(|()| 0),
     }
 }

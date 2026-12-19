@@ -1,0 +1,11 @@
+[package]
+name = "telora-host-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+telora-host-core = { path = "../telora-host-core" }
+serde_json = "1"

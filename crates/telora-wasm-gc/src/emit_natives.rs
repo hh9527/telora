@@ -651,10 +651,71 @@ impl Emitter<'_> {
                 self.return_failure()?;
                 self.emit(I::End);
 
+                let s_any = self.local(ref_concrete(true, TY_ANY_ARR));
+                let f_any = self.local(ref_concrete(true, TY_ANY_ARR));
+                let ci = self.local(ValType::I32);
+                self.extend([
+                    I::LocalGet(s_len),
+                    I::ArrayNewDefault(TY_ANY_ARR),
+                    I::LocalSet(s_any),
+                    I::I32Const(0),
+                    I::LocalSet(ci),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(ci),
+                    I::LocalGet(s_len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                ]);
+                self.push_local(s_any);
+                self.emit(I::LocalGet(ci));
                 self.push_local(s_back);
-                self.extend([I::LocalGet(s_start), I::LocalGet(s_len)]);
+                self.extend([
+                    I::LocalGet(s_start),
+                    I::LocalGet(ci),
+                    I::I32Add,
+                    I::ArrayGet(s_arr_w),
+                    I::ArraySet(TY_ANY_ARR),
+                    I::LocalGet(ci),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(ci),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    I::LocalGet(f_len),
+                    I::ArrayNewDefault(TY_ANY_ARR),
+                    I::LocalSet(f_any),
+                    I::I32Const(0),
+                    I::LocalSet(ci),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(ci),
+                    I::LocalGet(f_len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                ]);
+                self.push_local(f_any);
+                self.emit(I::LocalGet(ci));
                 self.push_local(f_back);
-                self.extend([I::LocalGet(f_start), I::LocalGet(f_len)]);
+                self.extend([
+                    I::LocalGet(f_start),
+                    I::LocalGet(ci),
+                    I::I32Add,
+                    I::ArrayGet(f_arr_w),
+                    I::ArraySet(TY_ANY_ARR),
+                    I::LocalGet(ci),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(ci),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                ]);
+                self.push_local(s_any);
+                self.extend([I::I32Const(0), I::LocalGet(s_len)]);
+                self.push_local(f_any);
+                self.extend([I::I32Const(0), I::LocalGet(f_len)]);
                 let id = self.local(ValType::I32);
                 self.extend([I::Call(IMP_FMT_CONCAT), I::LocalSet(id)]);
                 self.scalar_handle_from(node, id)

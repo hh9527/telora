@@ -208,3 +208,58 @@ pub type MainService = struct {
 
     let _ = (GcEngine::with_default_config, GcSession::eval);
 }
+
+#[test]
+fn transform_located_reports_explicit_input_offsets() {
+    let src = r#"use std::dict as dict;
+use std::transform_service as service;
+use std::value::{Value};
+
+type Echo = struct {};
+impl service::TransformService for Echo {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) {
+        match input {
+            Value::Object(obj) => match dict::get(obj, "bad") {
+                Some(v) => fail!("bad field", v),
+                None => input,
+            },
+            _ => input,
+        }
+    },
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("ontology/model")
+    model: Echo,
+};
+"#;
+    let wasm = compile_transform_service(src, None);
+    let mut session = GcTransformSession::load(&wasm, 20_000_000, 200_000, 8 << 20).unwrap();
+    assert!(session.initialize(&[]).unwrap().success);
+
+    let envelope = serde_json::json!({
+        "method": "ontology/model",
+        "input": { "bad": 123 }
+    });
+    let origins = vec![crate::host_json::LocatedOrigin {
+        path: vec![
+            crate::host_json::OriginSegment::Key("input".into()),
+            crate::host_json::OriginSegment::Key("bad".into()),
+        ],
+        start: 42,
+        end: 57,
+        key: false,
+    }];
+    let reply: serde_json::Value =
+        serde_json::from_slice(&session.transform_located(&envelope, &origins).unwrap()).unwrap();
+    assert_eq!(reply["error"], true);
+    let locs = reply["diagnostics"][0]["locs"].as_array().unwrap();
+    assert!(
+        locs.iter().any(|l| {
+            l["source"] == "<input>" && l["start"]["offset"] == 42 && l["end"]["offset"] == 57
+        }),
+        "expected <input> 42..57 in {locs:?}"
+    );
+}

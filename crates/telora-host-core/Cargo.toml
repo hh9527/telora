@@ -1,0 +1,11 @@
+[package]
+name = "telora-host-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+telora-data = { path = "../telora-data" }
+telora-sha256 = { path = "../telora-sha256" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -675,6 +675,8 @@ impl Emitter<'_> {
 
                 let ka = self.local(ref_concrete(true, k_w));
                 let va = self.local(ref_concrete(true, v_w));
+                let ka_any = self.local(ref_concrete(true, TY_ANY_ARR));
+                let va_any = self.local(ref_concrete(true, TY_ANY_ARR));
                 self.extend([
                     I::LocalGet(len),
                     I::ArrayNewDefault(k_w),
@@ -682,6 +684,12 @@ impl Emitter<'_> {
                     I::LocalGet(len),
                     I::ArrayNewDefault(v_w),
                     I::LocalSet(va),
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(TY_ANY_ARR),
+                    I::LocalSet(ka_any),
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(TY_ANY_ARR),
+                    I::LocalSet(va_any),
                 ]);
                 let i = self.local(ValType::I32);
                 let pair = self.local_val(pair_ty);
@@ -705,19 +713,19 @@ impl Emitter<'_> {
                     I::RefAsNonNull,
                     I::LocalSet(pair),
                 ]);
-                self.push_local(ka);
+                self.push_local(ka_any);
                 self.emit(I::LocalGet(i));
                 self.push_local(pair);
                 self.extend([
                     I::StructGet { struct_type_index: p_w, field_index: 1 },
-                    I::ArraySet(k_w),
+                    I::ArraySet(TY_ANY_ARR),
                 ]);
-                self.push_local(va);
+                self.push_local(va_any);
                 self.emit(I::LocalGet(i));
                 self.push_local(pair);
                 self.extend([
                     I::StructGet { struct_type_index: p_w, field_index: 2 },
-                    I::ArraySet(v_w),
+                    I::ArraySet(TY_ANY_ARR),
                     I::LocalGet(i),
                     I::I32Const(1),
                     I::I32Add,
@@ -727,8 +735,8 @@ impl Emitter<'_> {
                     I::End,
                 ]);
                 let dup = self.local(ValType::I32);
-                self.push_local(ka);
-                self.push_local(va);
+                self.push_local(ka_any);
+                self.push_local(va_any);
                 self.extend([
                     I::LocalGet(len),
                     I::Call(IMP_SORT_STRING_PAIRS),
@@ -738,17 +746,60 @@ impl Emitter<'_> {
                     I::If(BlockType::Empty),
                 ]);
                 let dk = self.local(ref_concrete(true, TY_STR));
-                self.push_local(ka);
+                self.push_local(ka_any);
                 self.extend([
                     I::LocalGet(dup),
-                    I::ArrayGet(k_w),
-                    I::RefAsNonNull,
+                    I::ArrayGet(TY_ANY_ARR),
+                    I::RefCastNonNull(HeapType::Concrete(TY_STR)),
                     I::LocalSet(dk),
                 ]);
                 let str_ty = self.string_type()?;
                 self.report_blame_str("duplicate dictionary key", dk, str_ty)?;
                 self.emit(I::End);
-                let _ = val_ty;
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalSet(i),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(i),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                ]);
+                self.push_local(ka);
+                self.emit(I::LocalGet(i));
+                self.push_local(ka_any);
+                self.extend([
+                    I::LocalGet(i),
+                    I::ArrayGet(TY_ANY_ARR),
+                    I::RefCastNonNull(HeapType::Concrete(TY_STR)),
+                    I::ArraySet(k_w),
+                ]);
+                self.push_local(va);
+                self.emit(I::LocalGet(i));
+                self.push_local(va_any);
+                self.extend([I::LocalGet(i), I::ArrayGet(TY_ANY_ARR)]);
+                if let ValType::Ref(rt) = self.types.valtype(val_ty, true)
+                    && !matches!(
+                        rt.heap_type,
+                        HeapType::Abstract {
+                            ty: wasm_encoder::AbstractHeapType::Any,
+                            ..
+                        }
+                    )
+                {
+                    self.emit(I::RefCastNullable(rt.heap_type));
+                }
+                self.extend([
+                    I::ArraySet(v_w),
+                    I::LocalGet(i),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(i),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                ]);
                 let out = self.local_val(output);
                 self.push_node_loc(node)?;
                 self.push_local(ka);

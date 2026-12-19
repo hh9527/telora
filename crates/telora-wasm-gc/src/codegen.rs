@@ -12,7 +12,8 @@ use telora_core::mir::{HirKind, Mir, ModuleKind, SealedExecutable, SymbolId, Typ
 use wasm_encoder::{
     AbstractHeapType, CodeSection, ConstExpr, CustomSection, DataCountSection, DataSection,
     ElementSection, Elements, ExportKind, ExportSection, Function, FunctionSection, GlobalSection,
-    GlobalType, HeapType, ImportSection, Instruction as I, Module, ValType,
+    GlobalType, HeapType, ImportSection, Instruction as I, MemorySection, MemoryType, Module,
+    ValType,
 };
 
 #[derive(Default)]
@@ -977,6 +978,21 @@ pub fn compile_with_mode_and_sdk(
         });
     }
 
+    let emit_js_trampolines = mode != CompileMode::Transient;
+    if emit_js_trampolines {
+        for t in crate::js_trampolines::build_js_trampolines(
+            &mut types,
+            &manifest,
+            plan.service_diag_array_ty,
+        ) {
+            helpers.push(Helper {
+                name: t.name,
+                ty_idx: t.ty_idx,
+                func: t.func,
+            });
+        }
+    }
+
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
         functions.function(ty_idx);
@@ -1074,6 +1090,9 @@ pub fn compile_with_mode_and_sdk(
     for (idx, h) in helpers.iter().enumerate() {
         exports.export(h.name, ExportKind::Func, first_helper_idx + idx as u32);
     }
+    if emit_js_trampolines {
+        exports.export("__telora_gc_mem", ExportKind::Memory, 0);
+    }
 
     let mut elements = ElementSection::new();
     if !plan.declared_funcs.is_empty() {
@@ -1096,6 +1115,17 @@ pub fn compile_with_mode_and_sdk(
     module.section(&type_sec);
     module.section(&imports);
     module.section(&functions);
+    if emit_js_trampolines {
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        module.section(&memories);
+    }
     module.section(&globals);
     module.section(&exports);
     if !plan.declared_funcs.is_empty() {

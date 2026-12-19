@@ -70,16 +70,10 @@ pub const IMP_FMT_CONCAT: u32 = 64;
 pub const IMP_SDK_STAGED_CALL: u32 = 65;
 pub const HOST_IMPORT_COUNT: u32 = 66;
 
-pub const ERROR_OVERFLOW: i32 = 1;
-pub const ERROR_DIVISION: i32 = 2;
-pub const ERROR_CYCLE: i32 = 3;
-pub const ERROR_INDEX: i32 = 4;
-pub const ERROR_KEY: i32 = 5;
-pub const ERROR_MATCH: i32 = 7;
-pub const ERROR_DATA: i32 = 8;
-pub const ERROR_UNINITIALIZED_CALL: i32 = 10;
-pub const ERROR_UNINITIALIZED_FUNCTION: i32 = 11;
-pub const ERROR_CALL_DEPTH: i32 = 12;
+pub use telora_host_core::error_codes::{
+    ERROR_CALL_DEPTH, ERROR_CYCLE, ERROR_DATA, ERROR_DIVISION, ERROR_INDEX, ERROR_KEY,
+    ERROR_MATCH, ERROR_OVERFLOW, ERROR_UNINITIALIZED_CALL, ERROR_UNINITIALIZED_FUNCTION,
+};
 
 pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection) {
     // `wasmtime::Func::wrap` exports `Rooted<ArrayRef>` as `(ref array)`, `Option<Rooted<ArrayRef>>`

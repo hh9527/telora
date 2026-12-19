@@ -417,6 +417,65 @@ impl GcTransformSession {
         self.reset()?;
         self.poisoned = true;
 
+        {
+            let st = self.store.data_mut();
+            st.line_indices.retain(|(id, _)| *id != self.input_src_id);
+            if let Ok(text) = core::str::from_utf8(input_json)
+                && let Ok(lidx) = LineIndex::new(text)
+            {
+                st.line_indices
+                    .push((self.input_src_id, SourceLines::Text(lidx)));
+            }
+            if !st.manifest.sources.iter().any(|s| s.id == self.input_src_id) {
+                st.manifest.sources.push(crate::types::SourceInfo {
+                    id: self.input_src_id,
+                    name: "<input>".to_owned(),
+                    lines: vec![],
+                    module: None,
+                });
+            }
+        }
+        let input_src_id = self.input_src_id;
+        self.invoke_transform(move |scope| {
+            parse_json_bytes_to_value_ref(scope, input_json, "<input>", Some(input_src_id), 0)
+        })
+    }
+
+    pub fn transform_located(
+        &mut self,
+        input: &serde_json::Value,
+        origins: &[crate::host_json::LocatedOrigin],
+    ) -> Result<Vec<u8>, String> {
+        if !self.ready {
+            return Err("service is not initialized".into());
+        }
+        self.reset()?;
+        self.poisoned = true;
+
+        {
+            let st = self.store.data_mut();
+            st.line_indices.retain(|(id, _)| *id != self.input_src_id);
+            if !st.manifest.sources.iter().any(|s| s.id == self.input_src_id) {
+                st.manifest.sources.push(crate::types::SourceInfo {
+                    id: self.input_src_id,
+                    name: "<input>".to_owned(),
+                    lines: vec![],
+                    module: None,
+                });
+            }
+        }
+        let input_src_id = self.input_src_id;
+        self.invoke_transform(move |scope| {
+            crate::host_json::parse_located_json_value_to_ref(scope, input, origins, input_src_id)
+        })
+    }
+
+    fn invoke_transform(
+        &mut self,
+        build_input: impl FnOnce(
+            &mut RootScope<&mut Store<StoreState>>,
+        ) -> wasmtime::Result<Result<wasmtime::Rooted<StructRef>, String>>,
+    ) -> Result<Vec<u8>, String> {
         let xform_fn = self
             .instance
             .get_func(&mut self.store, "__telora_service_transform")
@@ -429,21 +488,6 @@ impl GcTransformSession {
             .ok_or("WasmGC service manifest missing String type")? as u32;
 
         let start_fuel = self.store.get_fuel().unwrap_or(0);
-        if let Ok(text) = core::str::from_utf8(input_json)
-            && let Ok(lidx) = LineIndex::new(text)
-        {
-            let st = self.store.data_mut();
-            st.line_indices.retain(|(id, _)| *id != self.input_src_id);
-            st.line_indices.push((self.input_src_id, SourceLines::Text(lidx)));
-            if !st.manifest.sources.iter().any(|s| s.id == self.input_src_id) {
-                st.manifest.sources.push(crate::types::SourceInfo {
-                    id: self.input_src_id,
-                    name: "<input>".to_owned(),
-                    lines: vec![],
-                    module: None,
-                });
-            }
-        }
         let mut results = [Val::I32(0)];
         enum XformCall {
             Reply(String),
@@ -453,13 +497,7 @@ impl GcTransformSession {
         }
         let call_out = {
             let mut scope = RootScope::new(&mut self.store);
-            match parse_json_bytes_to_value_ref(
-                &mut scope,
-                input_json,
-                "<input>",
-                Some(self.input_src_id),
-                0,
-            ) {
+            match build_input(&mut scope) {
                 Ok(Ok(input_ref)) => match xform_fn.call(
                     &mut scope,
                     &[Val::AnyRef(Some(input_ref.to_anyref()))],
