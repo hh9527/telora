@@ -212,7 +212,7 @@ impl<'a> AliasEnv<'a> {
         target: &'a MetaTypeDecl,
         trait_sym: &MetaSym,
         output: &MetaAutoImplOutput,
-        unique_id: usize,
+        unique_tag: &str,
     ) -> Self {
         let mut modules = BTreeSet::new();
         if !trait_sym.module.is_empty() {
@@ -230,7 +230,7 @@ impl<'a> AliasEnv<'a> {
         modules.remove("");
         let mut aliases = BTreeMap::new();
         for (idx, module) in modules.into_iter().enumerate() {
-            aliases.insert(module, format!("__ai_{unique_id}_m{idx}"));
+            aliases.insert(module, format!("__ai_{unique_tag}_m{idx}"));
         }
         let target_enum_prefix = if matches!(target.kind, super::input::MetaTypeKind::Enum) {
             Some((
@@ -474,9 +474,9 @@ pub fn render_auto_impl_snippet(
     target: &MetaTypeDecl,
     trait_sym: &MetaSym,
     output: &MetaAutoImplOutput,
-    unique_id: usize,
+    unique_tag: &str,
 ) -> Result<String, String> {
-    let env = AliasEnv::build(target_module, target, trait_sym, output, unique_id);
+    let env = AliasEnv::build(target_module, target, trait_sym, output, unique_tag);
     let mut out = String::new();
     out.push('\n');
     for (module, alias) in &env.aliases {

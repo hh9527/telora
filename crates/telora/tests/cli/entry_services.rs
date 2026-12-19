@@ -1094,3 +1094,165 @@ pub use onto::o::{ DateTimeUtc, Query };
         .unwrap();
     assert!(out.trap.is_none(), "trap={:?} diags={:?}", out.trap, out.diagnostics);
 }
+
+#[test]
+fn auto_impl_partial_disk_cache_hit_and_miss_do_not_collide_aliases() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let meta_src = dir.path().join("onto_meta/src");
+    let onto_src = dir.path().join("onto/src");
+    let model_src = dir.path().join("model_foo/src");
+    fs::create_dir_all(&meta_src).unwrap();
+    fs::create_dir_all(&onto_src).unwrap();
+    fs::create_dir_all(&model_src).unwrap();
+
+    fs::write(
+        dir.path().join("telora-config.json"),
+        r#"{"version":1,"members":["onto_meta","onto","model_foo"],"runtime":{"initializationFuel":200000,"requestFuel":200000,"memoryLimit":256}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("onto_meta/telora-crate.json"),
+        r#"{"name":"onto_meta","dependencies":[],"metaDependencies":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("onto/telora-crate.json"),
+        r#"{"name":"onto","dependencies":[],"metaDependencies":["onto_meta"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("model_foo/telora-crate.json"),
+        r#"{"name":"model_foo","dependencies":["onto"],"metaDependencies":[]}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        meta_src.join("lib.telora"),
+        r#"
+use std::array as array;
+use std::meta as meta;
+
+def expand_dim: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Diagnostic) = fn(input) {
+    let empty_sym: meta::Sym = { module: "", name: "" };
+    let wires = array::map(input.target.variants, fn(v) { quote!($(v.name)) });
+    let expr = meta::Expr::RecordLit((empty_sym, [("name", quote!($(input.target.sym.name))), ("wires", meta::Expr::ArrayLit(wires))]));
+    let bounds: Array(meta::ImplBound) = [];
+    Ok({ bounds, methods: [{ name: "spec", body: meta::Expr::Lambda(([], expr)) }] })
+};
+pub use self::{ expand_dim };
+"#,
+    )
+    .unwrap();
+
+    fs::write(onto_src.join("lib.telora"), "pub mod o;\n").unwrap();
+    fs::write(
+        onto_src.join("o.telora"),
+        r#"
+use std::array as array;
+use std::dict as dict;
+use std::meta as meta;
+use std::value::{ Value };
+
+@meta::indexed
+pub type Query = struct(Value);
+
+type DimSpec = struct { name: String, wires: Array(String) };
+
+@meta::auto_impl("onto_meta/lib:expand_dim")
+@meta::auto_impl_params(meta::ParamMode::None)
+trait DimMeta {
+    spec: Fn() -> DimSpec,
+};
+
+def build_dim_index: Fn(Array(DimSpec)) -> Dict(Array(String)) = fn(specs) {
+    dict::from_pairs(array::map(specs, fn(s) { (s.name, s.wires) }))
+};
+
+def stage_check_dim: Fn(Dict(Array(String)), meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) = fn(idx, input) {
+    match (array::get(input.args, 0), array::get(input.args, 1)) {
+        (Some(d_arg), Some(v_arg)) => match (d_arg.const_val, v_arg.const_val) {
+            (Some(Value::String(d)), Some(Value::String(v))) => match dict::get(idx, d) {
+                Some(wires) => if array::any(wires, fn(w) { w == v }) {
+                    Ok({ result_type: meta::TypeData::Named({ name: "Query", type_args: [], index: meta::TypeIndex::Unindexed }), plan: Value::String(v) })
+                } else {
+                    Err({ message: `invalid value '\{v}' for '\{d}'`, loc: array::get(input.arg_locs, 1) })
+                },
+                None => Err({ message: `unknown dim '\{d}'`, loc: array::get(input.arg_locs, 0) }),
+            },
+            _ => Err({ message: "dim_query expects constant Strings", loc: Some(input.call_loc) }),
+        },
+        _ => Err({ message: "dim_query expects 2 arguments", loc: Some(input.call_loc) }),
+    }
+};
+
+def dim_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) { plan };
+
+pub use self::{ DimSpec, DimMeta, build_dim_index, stage_check_dim, dim_rt };
+"#,
+    )
+    .unwrap();
+
+    let model_lib = |size_variants: &str| {
+        format!(
+            r#"
+use std::meta as meta;
+use std::value::{{ Value }};
+use onto::o as o;
+
+@o::DimMeta
+type Color = enum {{ Red, Blue }};
+
+@o::DimMeta
+type Size = enum {{ {size_variants} }};
+
+def dims: Dict(Array(String)) = o::build_dim_index([o::DimMeta(Color).spec(), o::DimMeta(Size).spec()]);
+
+def stage_dim: Fn(meta::StagedCallInput) -> Result(meta::StagedCallOutput, meta::Diagnostic) =
+    fn(input) {{ o::stage_check_dim(dims, input) }};
+def dim_rt: Fn(Value, Array(Value)) -> Value = o::dim_rt;
+
+@meta::staged_fn(stage_dim, dim_rt, {{ Query: o::Query }})
+pub type dim_query = meta::StagedFn;
+
+pub use onto::o::{{ Query }};
+"#
+        )
+    };
+
+    fs::write(model_src.join("lib.telora"), model_lib("Small, Large")).unwrap();
+
+    let lock = telora(&dir.path().join("model_foo")).arg("lock").output().unwrap();
+    assert!(lock.status.success(), "lock: {}", String::from_utf8_lossy(&lock.stderr));
+
+    let out_wasm = dir.path().join("model_foo.wasm");
+    let build1 = telora(&dir.path().join("model_foo"))
+        .args(["build", "--sdk", "model_foo", "-o", out_wasm.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(build1.status.success(), "build1: {}", String::from_utf8_lossy(&build1.stderr));
+
+    // Modify only Size so Color hits the on-disk auto_impl cache while Size misses.
+    fs::write(model_src.join("lib.telora"), model_lib("Small, Medium, Large")).unwrap();
+
+    let build2 = telora(&dir.path().join("model_foo"))
+        .args(["build", "--sdk", "model_foo", "-o", out_wasm.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build2.status.success(),
+        "build2 after partial cache hit/miss failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build2.stdout),
+        String::from_utf8_lossy(&build2.stderr)
+    );
+
+    let bytes = fs::read(&out_wasm).unwrap();
+    let mut host = telora_wasm_gc::sdk_host::SdkHost::load(&bytes).unwrap();
+    let out = host
+        .eval_export(
+            "agent_ok",
+            "use model_foo::{ Query, dim_query };\npub def q: (Query, Query) = (dim_query(\"Color\", \"Red\"), dim_query(\"Size\", \"Medium\"));\n",
+            "q",
+        )
+        .unwrap();
+    assert!(out.trap.is_none(), "trap={:?} diags={:?}", out.trap, out.diagnostics);
+}

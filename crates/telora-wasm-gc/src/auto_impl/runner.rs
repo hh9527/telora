@@ -404,7 +404,6 @@ pub fn expand_auto_impls(
     host: &mut impl AutoImplHost,
 ) -> Result<Mir, (Option<Mir>, String)> {
     let mut expanded = BTreeSet::<(String, String)>::new();
-    let mut unique_counter = 0usize;
 
     for round in 0..MAX_EXPANSION_ROUNDS {
         let mut mir = host.solve(&expanded);
@@ -522,7 +521,7 @@ pub fn expand_auto_impls(
             };
 
             let cache_key = sha256_hex(&[
-                b"telora.auto_impl.output.gc.v1",
+                b"telora.auto_impl.output.gc.v2",
                 plugin.sha256.as_bytes(),
                 target_mod.as_bytes(),
                 &canonical_input,
@@ -543,13 +542,12 @@ pub fn expand_auto_impls(
                     .map_err(|e| (None, e))?;
                 match result {
                     PluginResult::Ok(output) => {
-                        unique_counter += 1;
                         let snippet = render_auto_impl_snippet(
                             &target_mod,
                             &input.target,
                             &input.trait_sym,
                             &output,
-                            unique_counter,
+                            &cache_key[..16],
                         )
                         .map_err(|e| (None, e))?;
                         if let Some(dir) = &cache.disk_dir {
