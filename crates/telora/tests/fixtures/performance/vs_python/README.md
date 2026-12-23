@@ -20,40 +20,40 @@ python3 crates/telora/tests/fixtures/performance/vs_python/bench.py \
 
 Useful flags: `--case <name>` (repeatable), `--no-cold`, `--cold-samples <N>`.
 
-## Latest Baseline (Milestone 2: direct static calls + inline array HOFs)
+## Latest Baseline (Milestone 3: scalar unboxing + unboxed specialization)
 
 Environment: `Intel(R) Xeon(R) Gold 6266C CPU @ 3.00GHz`, `Linux 6.8.0-136-generic x86_64`, `Python 3.12.3`, `Node v24.21.0`.
 
 | Case | Checksum | Python 3.12 (ms) | WasmGC Speed (ms) | vs Python | Node 24 JS (ms) | vs Python | Wasm KB | Fuel |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scalar_loop` | `5386456` | 6.747 | 3.796 | **1.78x faster** | 1.605 | **4.20x faster** | 5.0 | 9,482,000 |
-| `adt_records` | `3849104` | 13.545 | 4.831 | **2.80x faster** | 7.185 | **1.89x faster** | 7.1 | 8,676,178 |
-| `checked_ctor` | `5755121` | 11.767 | 5.013 | **2.35x faster** | 11.256 | **1.05x faster** | 6.4 | 8,436,131 |
-| `collections_pipeline` | `17673216` | 3.748 | 4.363 | 1.16x slower | 3.900 | 1.04x slower | 13.9 | 7,930,682 |
-| `json_codec` | `280000` | 7.262 | 3.589 | **2.02x faster** | 35.367 | 4.87x slower | 16.5 | 9,907,081 |
-| `text_regex` | `2000` | 0.980 | 1.097 | 1.12x slower | 0.454 | **2.16x faster** | 7.2 | 1,496,141 |
+| `scalar_loop` | `5386456` | 6.653 | 0.552 | **12.04x faster** | 1.613 | **4.12x faster** | 5.3 | 4,469,581 |
+| `adt_records` | `3849104` | 13.550 | 2.747 | **4.93x faster** | 7.114 | **1.90x faster** | 8.1 | 5,509,959 |
+| `checked_ctor` | `5755121` | 11.658 | 3.163 | **3.69x faster** | 11.257 | **1.04x faster** | 6.8 | 5,389,912 |
+| `collections_pipeline` | `17673216` | 3.784 | 2.797 | **1.35x faster** | 4.401 | 1.16x slower | 13.5 | 5,972,388 |
+| `json_codec` | `280000` | 7.272 | 3.585 | **2.03x faster** | 34.188 | 4.70x slower | 17.1 | 9,754,105 |
+| `text_regex` | `2000` | 0.983 | 0.821 | **1.20x faster** | 0.456 | **2.16x faster** | 7.9 | 1,378,882 |
 
 Cold CLI (median of 3 runs):
 
 | Case | Python CLI cold (ms) | `telora eval` cold (ms) | Frontend (ms) | Wasm Speed compile (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `scalar_loop` | 81.9 | 37.4 | 2.0 | 7.8 |
-| `adt_records` | 89.5 | 41.1 | 2.1 | 8.0 |
-| `checked_ctor` | 88.9 | 39.8 | 1.9 | 8.4 |
-| `collections_pipeline` | 80.9 | 47.4 | 8.9 | 13.1 |
-| `json_codec` | 85.2 | 61.6 | 10.5 | 26.8 |
-| `text_regex` | 79.1 | 35.7 | 6.7 | 7.2 |
+| `scalar_loop` | 84.3 | 33.3 | 2.0 | 6.7 |
+| `adt_records` | 90.5 | 37.6 | 2.0 | 6.3 |
+| `checked_ctor` | 89.3 | 36.8 | 1.9 | 5.8 |
+| `collections_pipeline` | 82.2 | 42.0 | 10.0 | 10.0 |
+| `json_codec` | 84.5 | 61.7 | 10.5 | 27.1 |
+| `text_regex` | 78.1 | 37.1 | 6.7 | 7.0 |
 
 ## Progress History (WasmGC Speed ms)
 
-| Case | Initial (`3169d682`) | Helpers + interp + hoist (`56e01e1b`) | `json_codec` R1 (`7cc0cde8`) | Pure-WasmGC JSON + DFA (`5a471017`) | M1: zero-alloc + const globals (`77f4c4a9`) | M2: direct calls + inline HOFs | Total speedup |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `collections_pipeline` | 33.385 | 5.564 | 5.476 | 5.500 | 5.471 | **4.363** | **7.65x** |
-| `json_codec` | 153.690 | 116.286 | 56.581 | 4.068 | 4.081 | **3.589** | **42.82x** |
-| `text_regex` | 11.012 | 4.994 | 4.983 | 1.266 | 1.142 | **1.097** | **10.04x** |
-| `scalar_loop` | 5.090 | 5.014 | 5.026 | 5.047 | 5.076 | **3.796** | **1.34x** |
-| `adt_records` | 6.338 | 6.338 | 6.359 | 6.341 | 6.390 | **4.831** | **1.31x** |
-| `checked_ctor` | 5.453 | 5.468 | 5.481 | 5.444 | 5.498 | **5.013** | **1.09x** |
+| Case | Initial (`3169d682`) | Helpers + hoist (`56e01e1b`) | `json_codec` R1 (`7cc0cde8`) | Pure-WasmGC JSON + DFA (`5a471017`) | M1 (`77f4c4a9`) | M2 (`e1af6de5`) | M3: scalar unboxing | Total speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `collections_pipeline` | 33.385 | 5.564 | 5.476 | 5.500 | 5.471 | 4.363 | **2.797** | **11.94x** |
+| `json_codec` | 153.690 | 116.286 | 56.581 | 4.068 | 4.081 | 3.589 | **3.585** | **42.87x** |
+| `text_regex` | 11.012 | 4.994 | 4.983 | 1.266 | 1.142 | 1.097 | **0.821** | **13.41x** |
+| `scalar_loop` | 5.090 | 5.014 | 5.026 | 5.047 | 5.076 | 3.796 | **0.552** | **9.22x** |
+| `adt_records` | 6.338 | 6.338 | 6.359 | 6.341 | 6.390 | 4.831 | **2.747** | **2.31x** |
+| `checked_ctor` | 5.453 | 5.468 | 5.481 | 5.444 | 5.498 | 5.013 | **3.163** | **1.72x** |
 
 ## Remaining Optimization Targets
 

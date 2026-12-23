@@ -3,7 +3,7 @@
 use crate::{
     emit::Emitter,
     plan::{Key, child, native_identity, symbol},
-    types::{TY_BOOL, ref_concrete},
+    types::ref_concrete,
 };
 use telora_core::mir::{HirId, HirKind, Role, SymbolId, TypeConstructor as T, TypeId};
 use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
@@ -15,6 +15,9 @@ impl Emitter<'_> {
             return self.emit_staged_call(call_node).map(Some);
         }
         if let Some(v) = self.try_emit_inline_array_hof(call_node)? {
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.try_emit_unboxed_call_boxed(call_node)? {
             return Ok(Some(v));
         }
         self.try_emit_direct_call(call_node)
@@ -45,7 +48,7 @@ impl Emitter<'_> {
         None
     }
 
-    fn resolve_native_call(&self, call_node: HirId) -> Option<(u32, &str)> {
+    pub(crate) fn resolve_native_call(&self, call_node: HirId) -> Option<(u32, &str)> {
         if !matches!(self.mir.hir[call_node.index()].kind, HirKind::Call) {
             return None;
         }
@@ -260,7 +263,6 @@ impl Emitter<'_> {
                     ]);
                     let i64_l = self.local(ValType::I64);
                     self.extend([I::LocalGet(i), I::I64ExtendI32U, I::LocalSet(i64_l)]);
-                    let idx_s = self.scalar_int_from(src_expr, i64_l)?;
                     self.push_local(sback);
                     self.extend([
                         I::LocalGet(start),
@@ -269,9 +271,27 @@ impl Emitter<'_> {
                         I::ArrayGet(arr_w),
                         I::LocalSet(elem_v),
                     ]);
-                    let pair = self.build_struct_from_locals(src_expr, pair_ty, &[idx_s, elem_v])?;
-                    let pair_arg = self.adapt(clo_expr, pair_ty, p_ty, pair)?;
-                    let mapped = self.emit_inlined_body(&[(p_sym, pair_arg)], body, out_elem_ty)?;
+                    let mapped = if self.pair_only_projected(body, p_sym) {
+                        let prev = self.fused_pair_bindings.insert(p_sym, (i64_l, elem_v));
+                        let saved_tc = std::mem::take(&mut self.tail_calls);
+                        let res = self.expression(body);
+                        self.tail_calls = saved_tc;
+                        match prev {
+                            Some(old) => {
+                                self.fused_pair_bindings.insert(p_sym, old);
+                            }
+                            None => {
+                                self.fused_pair_bindings.remove(&p_sym);
+                            }
+                        }
+                        let v = res?;
+                        self.adapt(body, self.effective_ty(body)?, out_elem_ty, v)?
+                    } else {
+                        let idx_s = self.scalar_int_from(src_expr, i64_l)?;
+                        let pair = self.build_struct_from_locals(src_expr, pair_ty, &[idx_s, elem_v])?;
+                        let pair_arg = self.adapt(clo_expr, pair_ty, p_ty, pair)?;
+                        self.emit_inlined_body(&[(p_sym, pair_arg)], body, out_elem_ty)?
+                    };
                     self.push_local(dback);
                     self.emit(I::LocalGet(i));
                     self.push_local(mapped);
@@ -351,8 +371,6 @@ impl Emitter<'_> {
                 let (p_sym, p_ty) = params[0];
                 let src_ty = self.effective_ty(src_expr)?;
                 let src_elem = self.mir.types[src_ty.index()].arguments[0];
-                let clo_ty = self.ty(clo_expr)?;
-                let bool_ty = *self.mir.types[clo_ty.index()].arguments.last().unwrap();
                 let src = self.expression(src_expr)?;
                 let (view_w, arr_w, start, len) = self.array_len_parts(src, src_ty);
                 let out_arr_w = self.types.layouts[output_ty.index()].backing_arr.unwrap();
@@ -388,10 +406,21 @@ impl Emitter<'_> {
                     I::LocalSet(elem_v),
                 ]);
                 let p_arg = self.adapt(clo_expr, src_elem, p_ty, elem_v)?;
-                let keep = self.emit_inlined_body(&[(p_sym, p_arg)], body, bool_ty)?;
-                self.push_local(keep);
+                let prev = self.bindings.insert(p_sym, p_arg);
+                let saved_tc = std::mem::take(&mut self.tail_calls);
+                let keep_res = self.eval_bool_i32(body);
+                self.tail_calls = saved_tc;
+                match prev {
+                    Some(old) => {
+                        self.bindings.insert(p_sym, old);
+                    }
+                    None => {
+                        self.bindings.remove(&p_sym);
+                    }
+                }
+                let keep = keep_res?;
                 self.extend([
-                    I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
+                    I::LocalGet(keep),
                     I::If(BlockType::Empty),
                 ]);
                 self.push_local(dback);
@@ -429,13 +458,79 @@ impl Emitter<'_> {
                 let src_elem = self.mir.types[src_ty.index()].arguments[0];
                 // Evaluate in source order: src, then init
                 let src = self.expression(src_expr)?;
-                let init_raw = self.expression(init_expr)?;
-                let init = self.adapt(init_expr, self.effective_ty(init_expr)?, output_ty, init_raw)?;
                 let (view_w, arr_w, start, len) = self.array_len_parts(src, src_ty);
                 let sback = self.local(ref_concrete(true, arr_w));
-                let acc = self.local_val(output_ty);
                 let i = self.local(ValType::I32);
                 let elem_v = self.local_val(src_elem);
+                let is_unboxed_int_fold =
+                    self.mir.types[output_ty.index()].constructor == T::Int
+                        && acc_ty == output_ty
+                        && self.mir.value_adjustments[body.index()].is_none();
+                if is_unboxed_int_fold {
+                    let init_i64 = self.eval_i64(init_expr)?;
+                    let acc_i64 = self.local(ValType::I64);
+                    self.push_local(src);
+                    self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
+                    self.emit(I::LocalSet(sback));
+                    self.extend([
+                        I::LocalGet(init_i64),
+                        I::LocalSet(acc_i64),
+                        I::I32Const(0),
+                        I::LocalSet(i),
+                        I::Block(BlockType::Empty),
+                        I::Loop(BlockType::Empty),
+                        I::LocalGet(i),
+                        I::LocalGet(len),
+                        I::I32GeU,
+                        I::BrIf(1),
+                    ]);
+                    self.push_local(sback);
+                    self.extend([
+                        I::LocalGet(start),
+                        I::LocalGet(i),
+                        I::I32Add,
+                        I::ArrayGet(arr_w),
+                        I::LocalSet(elem_v),
+                    ]);
+                    let elem_arg = self.adapt(clo_expr, src_elem, elem_ty, elem_v)?;
+                    let prev_acc = self.unboxed_i64_bindings.insert(acc_sym, acc_i64);
+                    let prev_elem = self.bindings.insert(elem_sym, elem_arg);
+                    let saved_tc = std::mem::take(&mut self.tail_calls);
+                    let next_res = self.eval_i64(body);
+                    self.tail_calls = saved_tc;
+                    match prev_acc {
+                        Some(old) => {
+                            self.unboxed_i64_bindings.insert(acc_sym, old);
+                        }
+                        None => {
+                            self.unboxed_i64_bindings.remove(&acc_sym);
+                        }
+                    }
+                    match prev_elem {
+                        Some(old) => {
+                            self.bindings.insert(elem_sym, old);
+                        }
+                        None => {
+                            self.bindings.remove(&elem_sym);
+                        }
+                    }
+                    let next_i64 = next_res?;
+                    self.extend([
+                        I::LocalGet(next_i64),
+                        I::LocalSet(acc_i64),
+                        I::LocalGet(i),
+                        I::I32Const(1),
+                        I::I32Add,
+                        I::LocalSet(i),
+                        I::Br(0),
+                        I::End,
+                        I::End,
+                    ]);
+                    return self.scalar_int_from(call_node, acc_i64).map(Some);
+                }
+                let init_raw = self.expression(init_expr)?;
+                let init = self.adapt(init_expr, self.effective_ty(init_expr)?, output_ty, init_raw)?;
+                let acc = self.local_val(output_ty);
                 self.push_local(src);
                 self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
                 self.emit(I::LocalSet(sback));

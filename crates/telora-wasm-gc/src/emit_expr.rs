@@ -13,7 +13,7 @@ use telora_core::{
     mir::{GenericInstanceId, HirId, HirKind, MemberSelection, ModuleKind, PropertySite, Role, SymbolId, TypeConstructor as T, TypeId},
     syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
 };
-use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
+use wasm_encoder::{AbstractHeapType, HeapType, Instruction as I, ValType};
 
 impl Emitter<'_> {
     pub fn scalar_int(&mut self, node: HirId, v: i64) -> Result<u32, String> {
@@ -475,6 +475,7 @@ impl Emitter<'_> {
                         current = child(self.mir, current, Role::Receiver)?;
                     }
                     HirKind::TupleProjection(idx) => {
+                        if let Some(v) = self.try_emit_fused_pair_proj(current, idx)? { prepared = Some(v); break; }
                         pending.push(Pending::Projection(current, idx));
                         current = child(self.mir, current, Role::Receiver)?;
                     }
@@ -509,6 +510,7 @@ impl Emitter<'_> {
                         current = child(self.mir, current, Role::Else)?;
                     }
                     HirKind::Binary(op) if op != B::StructUpdate => {
+                        if let Some(v) = self.try_emit_unboxed_binary(current, op)? { prepared = Some(v); break; }
                         pending.push(Pending::Binary(current, op));
                         current = child(self.mir, current, Role::Left)?;
                     }
@@ -523,18 +525,7 @@ impl Emitter<'_> {
                         current = child(self.mir, current, Role::Operand)?;
                     }
                     HirKind::If => {
-                        let cond_node = child(self.mir, current, Role::Condition)?;
-                        if self.mir.types[self.ty(cond_node)?.index()].constructor != T::Bool {
-                            return Err("WasmGC: condition is not sealed Bool".into());
-                        }
-                        let cond = self.expression(cond_node)?;
-                        let res = self.local_val(self.effective_ty(current)?);
-                        self.push_local(cond);
-                        self.extend([
-                            I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
-                            I::I32Eqz,
-                            I::If(BlockType::Empty),
-                        ]);
+                        let res = self.emit_if_start(current)?;
                         pending.push(Pending::If(current, res));
                         current = child(self.mir, current, Role::Else)?;
                     }
@@ -762,7 +753,7 @@ impl Emitter<'_> {
             .collect()
     }
 
-    fn block_bindings(&mut self, node: HirId) -> Result<(), String> {
+    pub(crate) fn block_bindings(&mut self, node: HirId) -> Result<(), String> {
         for edge in &self.mir.hir[node.index()].children {
             if edge.role != Role::Binding {
                 continue;
@@ -940,6 +931,7 @@ impl Emitter<'_> {
                 Ok(result)
             }
             HirKind::Variable(_) | HirKind::TypeApply => {
+                if let Some(v) = self.try_read_unboxed_var(node)? { return Ok(v); }
                 let (actual_ty, raw) = if let Some(instance) = self.key.reference(self.mir, node) {
                     if let Some(&v) = self.local_instances.get(&instance) {
                         (self.mir.generic_instances[instance.index()].signature, v)

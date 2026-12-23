@@ -1320,6 +1320,28 @@ fn function_type_index(
     key: Key,
 ) -> Result<u32, String> {
     match key.special {
+        Special::Unboxed => {
+            let fn_ty = key.effective_ty(mir, key.node)?;
+            let (&ret_ty, arg_tys) = mir.types[fn_ty.index()]
+                .arguments
+                .split_last()
+                .ok_or("WasmGC: Special::Unboxed lacks return type")?;
+            let mut params = Vec::with_capacity(arg_tys.len() + 1);
+            for &arg in arg_tys {
+                match mir.types[arg.index()].constructor {
+                    T::Int => params.push(ValType::I64),
+                    T::Bool => params.push(ValType::I32),
+                    _ => params.push(types.valtype(arg, false)),
+                }
+            }
+            params.push(ValType::I64);
+            let res = match mir.types[ret_ty.index()].constructor {
+                T::Int => vec![ValType::I64, ValType::I32],
+                T::Bool => vec![ValType::I32, ValType::I32],
+                _ => return Err("WasmGC: Special::Unboxed requires Int or Bool return".into()),
+            };
+            Ok(types.alloc_fn_type(params, res))
+        }
         Special::Equal(ty) => {
             let vt = types.valtype(ty, false);
             Ok(types.alloc_fn_type(vec![vt, vt], vec![ValType::I32]))

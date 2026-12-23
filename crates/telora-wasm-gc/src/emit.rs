@@ -32,6 +32,11 @@ pub struct Emitter<'a> {
     pub param_types: Vec<ValType>,
     pub locals: Vec<ValType>,
     pub bindings: BTreeMap<SymbolId, u32>,
+    pub unboxed_i64_bindings: BTreeMap<SymbolId, u32>,
+    pub unboxed_bool_bindings: BTreeMap<SymbolId, u32>,
+    pub fused_pair_bindings: BTreeMap<SymbolId, (u32, u32)>,
+    pub unbox_depth: usize,
+    pub skip_unbox_node: Option<HirId>,
     pub local_instances: BTreeMap<telora_core::mir::GenericInstanceId, u32>,
     pub tail_calls: BTreeSet<HirId>,
     pub call_loc_param: Option<u32>,
@@ -56,6 +61,24 @@ impl<'a> Emitter<'a> {
         key: Key,
     ) -> Result<Self, String> {
         let (param_types, call_loc_param) = match key.special {
+            Special::Unboxed => {
+                let fn_ty = key.effective_ty(mir, key.node)?;
+                let (&_, args) = mir.types[fn_ty.index()]
+                    .arguments
+                    .split_last()
+                    .ok_or("WasmGC: unboxed callable lacks return type")?;
+                let mut params = Vec::with_capacity(args.len() + 1);
+                for &arg in args {
+                    match mir.types[arg.index()].constructor {
+                        T::Int => params.push(ValType::I64),
+                        T::Bool => params.push(ValType::I32),
+                        _ => params.push(types.valtype(arg, false)),
+                    }
+                }
+                params.push(ValType::I64);
+                let loc_idx = params.len() as u32 - 1;
+                (params, Some(loc_idx))
+            }
             Special::Equal(ty) => {
                 let vt = types.valtype(ty, false);
                 (vec![vt, vt], None)
@@ -117,6 +140,11 @@ impl<'a> Emitter<'a> {
             param_types,
             locals: Vec::new(),
             bindings: BTreeMap::new(),
+            unboxed_i64_bindings: BTreeMap::new(),
+            unboxed_bool_bindings: BTreeMap::new(),
+            fused_pair_bindings: BTreeMap::new(),
+            unbox_depth: 0,
+            skip_unbox_node: None,
             local_instances: BTreeMap::new(),
             tail_calls: BTreeSet::new(),
             call_loc_param,
@@ -202,7 +230,7 @@ impl<'a> Emitter<'a> {
 
     pub fn is_user_closure(&self) -> bool {
         self.key.callable
-            && self.key.special == Special::Normal
+            && matches!(self.key.special, Special::Normal | Special::Unboxed)
             && matches!(self.mir.hir[self.key.node.index()].kind, HirKind::Closure)
     }
 
@@ -220,6 +248,16 @@ impl<'a> Emitter<'a> {
     /// Return failure from the current function, caching state = 3 if inside a demand.
     pub fn return_failure(&mut self) -> Result<(), String> {
         self.dec_call_depth();
+        if self.key.special == Special::Unboxed {
+            let rty = self.key.result_type(self.mir)?;
+            if self.mir.types[rty.index()].constructor == T::Int {
+                self.emit(I::I64Const(0));
+            } else {
+                self.emit(I::I32Const(0));
+            }
+            self.extend([I::I32Const(0), I::Return]);
+            return Ok(());
+        }
         if !self.key.callable {
             let slot = self.plan.demands[&self.key];
             if self.plan.globals.values().any(|&k| k == self.key) {
@@ -660,6 +698,7 @@ pub fn compile_function(
 ) -> Result<Function, String> {
     let mut emit = Emitter::new(mir, plan, types, data, key)?;
     match key.special {
+        Special::Unboxed => emit.emit_unboxed_closure()?,
         Special::Equal(ty) => emit.emit_compare_type(ty)?,
         Special::Parse(ty) => {
             let v = emit.emit_parse_type(ty)?;

@@ -17,9 +17,23 @@ pub struct Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnboxedRet {
+    I64,
+    BoolI32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnboxedSig {
+    pub param_is_i64: Vec<bool>,
+    pub param_is_bool: Vec<bool>,
+    pub ret_kind: UnboxedRet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Special {
     Normal,
     Configured,
+    Unboxed,
     RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
@@ -83,14 +97,16 @@ impl Key {
                 .arguments
                 .last()
                 .ok_or("WasmGC: missing NeverCoerce return type")?,
-            Special::Normal | Special::Configured if self.callable => {
+            Special::Normal | Special::Configured | Special::Unboxed if self.callable => {
                 let signature = self.effective_ty(mir, self.node)?;
                 *mir.types[signature.index()]
                     .arguments
                     .last()
                     .ok_or("WasmGC: missing sealed function result")?
             }
-            Special::Normal | Special::Configured => self.effective_ty(mir, self.node)?,
+            Special::Normal | Special::Configured | Special::Unboxed => {
+                self.effective_ty(mir, self.node)?
+            }
         })
     }
 
@@ -181,6 +197,7 @@ pub struct Plan {
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
     pub fn_regex_dfa_match: Option<u32>,
     pub direct_def_fns: BTreeMap<Key, u32>,
+    pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
 }
 
 impl Plan {
@@ -227,6 +244,7 @@ impl Plan {
             regex_dfas: Vec::new(),
             fn_regex_dfa_match: None,
             direct_def_fns: BTreeMap::new(),
+            unboxed_def_fns: BTreeMap::new(),
         };
 
         for &sym in executable.globals() {
@@ -479,8 +497,61 @@ impl Plan {
         }
 
         // Collect all functions potentially referenced by ref.func (all callable keys in functions).
+        // First plan unboxed specializations for eligible zero-capture `def` closures and re-index.
+        let unboxed_candidates: Vec<(Key, Key, UnboxedSig)> = plan
+            .globals
+            .values()
+            .chain(plan.instances.values())
+            .copied()
+            .filter_map(|k| {
+                let HirKind::Binding {
+                    kind: BindingKind::Def,
+                    ..
+                } = mir.hir[k.node.index()].kind
+                else {
+                    return None;
+                };
+                let rhs = child(mir, k.node, Role::Value).ok()?;
+                if !matches!(mir.hir[rhs.index()].kind, HirKind::Closure)
+                    || k.ty(mir, k.node).ok() != k.effective_ty(mir, k.node).ok()
+                    || k.ty(mir, rhs).ok() != k.effective_ty(mir, rhs).ok()
+                {
+                    return None;
+                }
+                let clo_key = Key {
+                    node: rhs,
+                    instance: k.instance,
+                    callable: true,
+                    special: Special::Normal,
+                };
+                let actual = plan.constructor_aliases.get(&clo_key).copied().unwrap_or(clo_key);
+                if plan.env_types.contains_key(&actual) || !plan.functions.contains_key(&actual) {
+                    return None;
+                }
+                let sig = crate::emit_unboxed::is_unboxed_def_eligible(mir, rhs, k.instance)?;
+                let unboxed_key = Key {
+                    node: rhs,
+                    instance: k.instance,
+                    callable: true,
+                    special: Special::Unboxed,
+                };
+                Some((k, unboxed_key, sig))
+            })
+            .collect();
+        if !unboxed_candidates.is_empty() {
+            for &(_, uk, _) in &unboxed_candidates {
+                plan.functions.insert(uk, 0);
+            }
+            for (index, function) in plan.functions.values_mut().enumerate() {
+                *function = HOST_IMPORT_COUNT + index as u32;
+            }
+            for (def_k, uk, sig) in unboxed_candidates {
+                let fn_idx = plan.functions[&uk];
+                plan.unboxed_def_fns.insert(def_k, (fn_idx, sig));
+            }
+        }
         for (&key, &fidx) in &plan.functions {
-            if key.callable {
+            if key.callable && key.special != Special::Unboxed {
                 plan.declared_funcs.insert(fidx);
             }
         }

@@ -18,6 +18,7 @@ pub mod emit_quote;
 mod emit_regex_dfa;
 pub mod emit_seq;
 pub mod emit_staged;
+mod emit_unboxed;
 pub mod host;
 pub mod host_abi;
 pub mod host_encode;

@@ -2,7 +2,7 @@
 //! Emitted before exported helpers and never exported.
 use crate::{
     emit::Emitter,
-    types::{TY_BOOL, TY_BYTES, TY_INT, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
+    types::{TY_BOOL, TY_BYTES, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
 };
 use telora_core::mir::{HirId, HirKind, Role, TypeConstructor as T};
 use wasm_encoder::{AbstractHeapType, BlockType, Function, Instruction as I, ValType};
@@ -590,13 +590,10 @@ impl Emitter<'_> {
                     });
                 }
                 InterpPart::DisplayInt(expr) => {
-                    let val_l = self.local(ValType::I64);
                     let len_l = self.local(ValType::I32);
-                    let v = self.expression(expr)?;
-                    self.push_local(v);
+                    let val_l = self.eval_i64(expr)?;
                     self.extend([
-                        I::StructGet { struct_type_index: TY_INT, field_index: 1 },
-                        I::LocalTee(val_l),
+                        I::LocalGet(val_l),
                         I::Call(self.plan.fn_int_dec_len),
                         I::LocalTee(len_l),
                         I::LocalGet(total_len),
