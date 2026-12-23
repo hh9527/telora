@@ -1,1 +1,1 @@
-computed metadata cannot become a type
+unknown binding "Tagged"
