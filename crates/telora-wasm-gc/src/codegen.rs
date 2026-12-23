@@ -978,7 +978,10 @@ pub fn compile_with_mode_and_sdk(
         });
     }
 
-    let emit_js_trampolines = mode != CompileMode::Transient;
+    let emit_js_trampolines = matches!(
+        mode,
+        CompileMode::Export | CompileMode::Service | CompileMode::Sdk
+    );
     if emit_js_trampolines {
         for t in crate::js_trampolines::build_js_trampolines(
             &mut types,
@@ -1145,7 +1148,10 @@ pub fn compile_with_mode_and_sdk(
         module.section(&data);
     }
 
-    if mode != CompileMode::Transient {
+    if matches!(
+        mode,
+        CompileMode::Export | CompileMode::Service | CompileMode::Sdk
+    ) {
         let manifest_json =
             serde_json::to_vec(&manifest).map_err(|e| format!("WasmGC manifest JSON: {e}"))?;
         module.section(&CustomSection {
@@ -1155,30 +1161,44 @@ pub fn compile_with_mode_and_sdk(
     }
 
     let wasm_bytes = module.finish();
-    let features = wasmparser::WasmFeatures::WASM2
-        | wasmparser::WasmFeatures::GC
-        | wasmparser::WasmFeatures::FUNCTION_REFERENCES
-        | wasmparser::WasmFeatures::TAIL_CALL;
-    if let Err(err) = wasmparser::Validator::new_with_features(features).validate_all(&wasm_bytes) {
-        let mut culprit = String::new();
-        let off = err.offset();
-        let mut code_idx = 0usize;
-        for payload in wasmparser::Parser::new(0).parse_all(&wasm_bytes).flatten() {
-            if let wasmparser::Payload::CodeSectionEntry(body) = payload {
-                let r = body.range();
-                if off >= r.start && off <= r.end {
-                    if let Some((key, _)) = key_type_indices.get(code_idx) {
-                        let node = &mir.hir[key.node.index()];
-                        culprit = format!(" in key={key:?} kind={:?} loc={:?}", node.kind, node.location);
-                    } else if let Some(h) = helpers.get(code_idx.saturating_sub(key_type_indices.len())) {
-                        culprit = format!(" in helper={}", h.name);
+    let run_validator = cfg!(debug_assertions)
+        || matches!(
+            mode,
+            CompileMode::Export | CompileMode::Service | CompileMode::Sdk
+        );
+    if run_validator {
+        let features = wasmparser::WasmFeatures::WASM2
+            | wasmparser::WasmFeatures::GC
+            | wasmparser::WasmFeatures::FUNCTION_REFERENCES
+            | wasmparser::WasmFeatures::TAIL_CALL;
+        if let Err(err) =
+            wasmparser::Validator::new_with_features(features).validate_all(&wasm_bytes)
+        {
+            let mut culprit = String::new();
+            let off = err.offset();
+            let mut code_idx = 0usize;
+            for payload in wasmparser::Parser::new(0).parse_all(&wasm_bytes).flatten() {
+                if let wasmparser::Payload::CodeSectionEntry(body) = payload {
+                    let r = body.range();
+                    if off >= r.start && off <= r.end {
+                        if let Some((key, _)) = key_type_indices.get(code_idx) {
+                            let node = &mir.hir[key.node.index()];
+                            culprit = format!(
+                                " in key={key:?} kind={:?} loc={:?}",
+                                node.kind, node.location
+                            );
+                        } else if let Some(h) =
+                            helpers.get(code_idx.saturating_sub(key_type_indices.len()))
+                        {
+                            culprit = format!(" in helper={}", h.name);
+                        }
+                        break;
                     }
-                    break;
+                    code_idx += 1;
                 }
-                code_idx += 1;
             }
+            return Err(format!("WasmGC validation error: {err}{culprit}"));
         }
-        return Err(format!("WasmGC validation error: {err}{culprit}"));
     }
     Ok(CompiledGcModule {
         wasm_bytes,

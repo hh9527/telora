@@ -21,7 +21,7 @@ static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<String, CompiledPlugin>>> = Onc
 pub(crate) fn plugin_engine() -> Result<&'static GcEngine, String> {
     PLUGIN_ENGINE
         .get_or_init(|| {
-            GcEngine::new(GcRuntimeConfig {
+            GcEngine::new_fast(GcRuntimeConfig {
                 fuel_budget: PLUGIN_FUEL,
                 gc_heap_initial_bytes: 256 << 10,
                 gc_heap_limit_bytes: PLUGIN_MEMORY_LIMIT as u64,

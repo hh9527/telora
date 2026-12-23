@@ -110,7 +110,7 @@ pub(crate) fn emit_usage(fuel_limit: u64, fuel_consumed: u64, memory_limit: usiz
 }
 
 fn engine_with_fuel(fuel_budget: u64, memory_limit: usize) -> Result<GcEngine, String> {
-    GcEngine::new(GcRuntimeConfig {
+    GcEngine::new_fast(GcRuntimeConfig {
         fuel_budget,
         gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
         gc_heap_limit_bytes: memory_limit as u64,
@@ -390,7 +390,7 @@ pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, 
     let engine = engine_with_fuel(config.request_fuel, config.memory_limit)?;
     let compiled = {
         let _timer = PhaseTimer::new("codegen_link");
-        GcCompiled::compile(&engine, &executable)?
+        GcCompiled::compile_transient(&engine, &executable)?
     };
     timing::artifact_size(compiled.wasm_bytes.len());
     if compiled.manifest.value_type != Some(compiled.manifest.root_type) {
