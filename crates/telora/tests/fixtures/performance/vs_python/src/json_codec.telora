@@ -1,0 +1,29 @@
+use std::value::{Value};
+use std::array as array;
+use std::json as json;
+
+type Record = struct {id: Int, name: String, tags: Array(String), score: Int};
+
+def payload: String = "{\"id\":42,\"name\":\"alice\",\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"score\":95}";
+
+def inner: Fn(Int, Int) -> Int = fn(left, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let rec = match json::decode@[Record](payload) {
+            Ok(value) => value,
+            Err(_) => fail!("decode failed"),
+        };
+        inner(left - 1, acc + rec.id + rec.score + array::length(rec.tags))
+    }
+};
+
+def outer: Fn(Int, Int) -> Int = fn(chunks, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, inner(100, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(20, 0));

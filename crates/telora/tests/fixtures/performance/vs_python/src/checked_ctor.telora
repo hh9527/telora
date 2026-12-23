@@ -1,0 +1,29 @@
+use std::value::{Value};
+
+@check(fn(value) {
+    if value.qty > 0 && value.price >= 0 {
+        Ok(())
+    } else {
+        Err(blame!("invalid order", value.qty))
+    }
+})
+type Order = struct {qty: Int, price: Int};
+
+def inner: Fn(Int, Int, Int) -> Int = fn(left, idx, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let o: Order = {qty: idx % 11 + 1, price: idx % 97};
+        inner(left - 1, idx - 1, (acc + o.qty * o.price) % 1000000007)
+    }
+};
+
+def outer: Fn(Int, Int, Int) -> Int = fn(chunks, idx, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, idx - 200, inner(200, idx, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(100, 20000, 0));

@@ -1,0 +1,25 @@
+use std::value::{Value};
+use std::regex as regex;
+
+def inner: Fn(regex::Regex, Int, Int, Int) -> Int = fn(pat, left, idx, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let text = `item-\{idx}-ok`;
+        let hit = if regex::is_match(pat, text) { 1 } else { 0 };
+        inner(pat, left - 1, idx + 1, acc + hit)
+    }
+};
+
+def outer: Fn(regex::Regex, Int, Int, Int) -> Int = fn(pat, chunks, idx, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(pat, chunks - 1, idx + 100, inner(pat, 100, idx, acc))
+    }
+};
+
+pub def result: Value = {
+    let pat = regex::compile(r"^item-\d+-ok$");
+    Value::Int(outer(pat, 20, 1, 0))
+};

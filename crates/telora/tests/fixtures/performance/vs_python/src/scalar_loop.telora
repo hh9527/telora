@@ -1,0 +1,19 @@
+use std::value::{Value};
+
+def inner: Fn(Int, Int, Int) -> Int = fn(left, idx, acc) {
+    if left == 0 {
+        acc
+    } else {
+        inner(left - 1, idx - 1, (acc * 31 + idx) % 1000000007)
+    }
+};
+
+def outer: Fn(Int, Int, Int) -> Int = fn(chunks, idx, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, idx - 250, inner(250, idx, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(200, 50000, 1));

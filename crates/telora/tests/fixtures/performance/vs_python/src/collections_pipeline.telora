@@ -1,0 +1,60 @@
+use std::value::{Value};
+use std::array as array;
+use std::dict as dict;
+
+def double_arr: Fn(Array(Int), Int) -> Array(Int) = fn(arr, steps) {
+    if steps == 0 {
+        arr
+    } else {
+        double_arr(array::concat([arr, arr]), steps - 1)
+    }
+};
+
+def run_array_rounds: Fn(Array(Int), Int, Int) -> Int = fn(base, rounds, acc) {
+    if rounds == 0 {
+        acc
+    } else {
+        let mapped = array::map(array::enumerate(base), fn(pair) { pair.0 * 3 + pair.1 + rounds });
+        let kept = array::filter(mapped, fn(x) { x % 2 == 0 });
+        let total = array::fold(kept, 0, fn(s, x) { s + x });
+        run_array_rounds(base, rounds - 1, (acc + total) % 1000000007)
+    }
+};
+
+def make_pairs: Fn(Int, Array((String, Int))) -> Array((String, Int)) = fn(n, out) {
+    if n == 0 {
+        out
+    } else {
+        let key = `k-\{n}`;
+        make_pairs(n - 1, array::push(out, (key, n * 7)))
+    }
+};
+
+def lookup_inner: Fn(Dict(Int), Int, Int, Int) -> Int = fn(table, left, idx, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let key = `k-\{idx % 256 + 1}`;
+        let v = match dict::get(table, key) {
+            Some(x) => x,
+            None => 0,
+        };
+        lookup_inner(table, left - 1, idx + 1, (acc + v) % 1000000007)
+    }
+};
+
+def lookup_outer: Fn(Dict(Int), Int, Int, Int) -> Int = fn(table, chunks, idx, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        lookup_outer(table, chunks - 1, idx + 128, lookup_inner(table, 128, idx, acc))
+    }
+};
+
+pub def result: Value = {
+    let base = double_arr([1], 10);
+    let arr_sum = run_array_rounds(base, 20, 0);
+    let table = dict::from_pairs(make_pairs(256, []));
+    let dict_sum = lookup_outer(table, 16, 0, 0);
+    Value::Int((arr_sum + dict_sum) % 1000000007)
+};

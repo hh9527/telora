@@ -1,0 +1,39 @@
+use std::value::{Value};
+
+type Point = struct {x: Int, y: Int};
+type Shape = enum {Circle(Int), Rect(Point)};
+
+def area: Fn(Shape) -> Int = fn(shape) {
+    match shape {
+        Shape::Circle(r) => r * r * 3,
+        Shape::Rect(p) => p.x * p.y,
+    }
+};
+
+def step: Fn(Int, Int) -> Int = fn(idx, acc) {
+    let shape: Shape = if idx % 2 == 0 {
+        Shape::Circle(idx % 17 + 1)
+    } else {
+        let p: Point = {x: idx % 13 + 1, y: idx % 19 + 1};
+        Shape::Rect(p)
+    };
+    (acc + area(shape)) % 1000000007
+};
+
+def inner: Fn(Int, Int, Int) -> Int = fn(left, idx, acc) {
+    if left == 0 {
+        acc
+    } else {
+        inner(left - 1, idx - 1, step(idx, acc))
+    }
+};
+
+def outer: Fn(Int, Int, Int) -> Int = fn(chunks, idx, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, idx - 200, inner(200, idx, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(100, 20000, 0));
