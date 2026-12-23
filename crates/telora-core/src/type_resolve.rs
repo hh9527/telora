@@ -178,8 +178,12 @@ struct Solver<'a> {
     pending_blocks: Vec<bool>,
     /// Instance slots still waiting for their source constructor evidence.
     pending_instances: BTreeSet<TypeSlotId>,
-    /// Results of type-position calls have a producer, not a free value hole.
-    type_results: Vec<TypeSlotId>,
+    /// Union-find root flag for slots determined by a type-position call.
+    type_result_slots: Vec<bool>,
+    /// Union-find root count of slots present in `pending_instances`.
+    pending_instance_counts: Vec<u32>,
+    /// Per-HIR-node flag for nodes with an active `Task::Reference`.
+    pending_references: Vec<bool>,
     evidence_indices: std::collections::BTreeMap<(TypeId, TypeId), usize>,
     evidence_cursor: usize,
     type_depths: Vec<usize>,
@@ -449,7 +453,9 @@ impl Solver<'_> {
             return_slots: vec![None; mir.hir.len()],
             pending_blocks: vec![false; mir.hir.len()],
             pending_instances: BTreeSet::new(),
-            type_results: vec![],
+            type_result_slots: vec![false; mir.hir.len()],
+            pending_instance_counts: vec![0; mir.hir.len()],
+            pending_references: vec![false; mir.hir.len()],
             evidence_indices: std::collections::BTreeMap::new(),
             evidence_cursor: 0,
             type_depths: vec![],
@@ -1021,7 +1027,7 @@ impl Solver<'_> {
                 if self.type_uses[node.index()] {
                     let result = self.fresh();
                     self.assign(node, TypeConstructor::Meta, vec![result]);
-                    self.type_results.push(result);
+                    self.mark_type_result(result);
                 }
                 let callee = self.child(node, Role::Callee).unwrap();
                 let args = self

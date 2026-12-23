@@ -13,6 +13,8 @@ impl Solver<'_> {
         self.mir.ty_slots.push(TypeState::Unknown);
         self.value_slots.push(false);
         self.contract_slots.push(false);
+        self.type_result_slots.push(false);
+        self.pending_instance_counts.push(0);
         id
     }
     pub(super) fn structure(
@@ -58,13 +60,47 @@ impl Solver<'_> {
         }
         slot
     }
-    fn find(&mut self, mut slot: TypeSlotId) -> TypeSlotId {
+    pub(super) fn find(&mut self, mut slot: TypeSlotId) -> TypeSlotId {
         let root = self.root(slot);
         while let TypeState::ProxyTo(next) = self.mir.ty_slots[slot.index()] {
             self.mir.ty_slots[slot.index()] = TypeState::ProxyTo(root);
             slot = next;
         }
         root
+    }
+    pub(super) fn mark_type_result(&mut self, slot: TypeSlotId) {
+        let root = self.find(slot);
+        self.type_result_slots[root.index()] = true;
+    }
+    pub(super) fn add_pending_instance(&mut self, target: TypeSlotId) {
+        if self.pending_instances.insert(target) {
+            let root = self.find(target);
+            self.pending_instance_counts[root.index()] += 1;
+        }
+    }
+    pub(super) fn remove_pending_instance(&mut self, target: TypeSlotId) -> bool {
+        if self.pending_instances.remove(&target) {
+            let root = self.find(target);
+            debug_assert!(self.pending_instance_counts[root.index()] > 0);
+            self.pending_instance_counts[root.index()] -= 1;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn has_pending_instance(&self, slot: TypeSlotId) -> bool {
+        self.pending_instance_counts[self.root(slot).index()] > 0
+    }
+    pub(super) fn link_proxy(&mut self, child: TypeSlotId, parent: TypeSlotId) {
+        let child = self.find(child);
+        let parent = self.find(parent);
+        if child == parent {
+            return;
+        }
+        self.type_result_slots[parent.index()] |= self.type_result_slots[child.index()];
+        self.pending_instance_counts[parent.index()] += self.pending_instance_counts[child.index()];
+        self.pending_instance_counts[child.index()] = 0;
+        self.mir.ty_slots[child.index()] = TypeState::ProxyTo(parent);
     }
     pub(super) fn term(&self, slot: TypeSlotId) -> Option<&TypeTerm> {
         let TypeState::Structure(id) = self.mir.ty_slots[self.root(slot).index()] else {
@@ -229,14 +265,14 @@ impl Solver<'_> {
                     if self.occurs(left, right) {
                         self.conflict(left, right, location, "infinite structural type".into());
                     } else {
-                        self.mir.ty_slots[left.index()] = TypeState::ProxyTo(right);
+                        self.link_proxy(left, right);
                     }
                 }
                 (_, TypeState::Unknown) => {
                     if self.occurs(right, left) {
                         self.conflict(left, right, location, "infinite structural type".into());
                     } else {
-                        self.mir.ty_slots[right.index()] = TypeState::ProxyTo(left);
+                        self.link_proxy(right, left);
                     }
                 }
                 (TypeState::Structure(a), TypeState::Structure(b)) => {
@@ -277,7 +313,7 @@ impl Solver<'_> {
                 let right = self.find(right);
                 if left != right {
                     self.contract_slots[left.index()] |= self.contract_slots[right.index()];
-                    self.mir.ty_slots[right.index()] = TypeState::ProxyTo(left);
+                    self.link_proxy(right, left);
                 }
             }
         }

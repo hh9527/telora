@@ -17,6 +17,7 @@ const PLUGIN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 static PLUGIN_ENGINE: OnceLock<Result<GcEngine, String>> = OnceLock::new();
 static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<String, CompiledPlugin>>> = OnceLock::new();
+static BUILTINS_FINGERPRINT: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn plugin_engine() -> Result<&'static GcEngine, String> {
     PLUGIN_ENGINE
@@ -57,6 +58,7 @@ impl std::fmt::Debug for CompiledPlugin {
 #[derive(Clone, Debug, Default)]
 pub struct AutoImplCache {
     plugins: BTreeMap<String, CompiledPlugin>,
+    plugin_fingerprints: BTreeMap<String, String>,
     outputs: BTreeMap<String, String>,
     disk_dir: Option<PathBuf>,
     pub stats: AutoImplStats,
@@ -222,6 +224,62 @@ pub(crate) fn sha256_hex(parts: &[&[u8]]) -> String {
         ctx.update(part);
     }
     ctx.finish().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn builtins_fingerprint() -> &'static str {
+    BUILTINS_FINGERPRINT.get_or_init(|| {
+        let mut ctx = telora_sha256::Context::default();
+        ctx.update(b"telora.auto_impl.builtins.v1");
+        for &(name, text) in BUILTINS {
+            ctx.update(&(name.len() as u64).to_be_bytes());
+            ctx.update(name.as_bytes());
+            ctx.update(&(text.len() as u64).to_be_bytes());
+            ctx.update(text.as_bytes());
+        }
+        ctx.finish().iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+fn plugin_source_fingerprint(
+    declaring_crate: &str,
+    entry: &str,
+    resolver: &PluginResolver<'_>,
+    cache: &mut AutoImplCache,
+) -> Result<String, String> {
+    if let Some(fp) = cache.plugin_fingerprints.get(entry) {
+        return Ok(fp.clone());
+    }
+    let fp = if let PluginResolver::Prebuilt(map) = resolver {
+        map.get(entry)
+            .ok_or_else(|| {
+                format!("Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK")
+            })?
+            .sha256
+            .clone()
+    } else {
+        let (plugin_module, export_name, file_sources) =
+            resolver.resolve_plugin_module(declaring_crate, entry)?;
+        let mut ctx = telora_sha256::Context::default();
+        ctx.update(b"telora.auto_impl.plugin.src.v1");
+        ctx.update(&(plugin_module.len() as u64).to_be_bytes());
+        ctx.update(plugin_module.as_bytes());
+        ctx.update(&(export_name.len() as u64).to_be_bytes());
+        ctx.update(export_name.as_bytes());
+        let builtins_fp = builtins_fingerprint();
+        ctx.update(&(builtins_fp.len() as u64).to_be_bytes());
+        ctx.update(builtins_fp.as_bytes());
+        for (name, text) in &file_sources {
+            ctx.update(&(name.len() as u64).to_be_bytes());
+            ctx.update(name.as_bytes());
+            ctx.update(&(text.len() as u64).to_be_bytes());
+            ctx.update(text.as_bytes());
+        }
+        ctx.finish().iter().map(|b| format!("{b:02x}")).collect()
+    };
+    cache
+        .plugin_fingerprints
+        .insert(entry.to_owned(), fp.clone());
+    Ok(fp)
 }
 
 pub(crate) fn compile_stage0_plugin(
@@ -491,38 +549,16 @@ pub fn expand_auto_impls(
             let canonical_input = serde_json::to_vec(&input_json)
                 .map_err(|e| (None, format!("cannot encode canonical AutoImpl input: {e}")))?;
 
-            let plugin = if let Some(compiled) = cache.plugins.get(&record.plugin_entry) {
-                compiled.clone()
-            } else if record.plugin_entry.starts_with("std/") {
-                let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-                let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
-                let compiled = if let Some(hit) = existing {
-                    hit
-                } else {
-                    let compiled =
-                        compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                            .map_err(|e| (None, e))?;
-                    global
-                        .lock()
-                        .unwrap()
-                        .insert(record.plugin_entry.clone(), compiled.clone());
-                    compiled
-                };
-                cache.stats.compiled_plugins += 1;
-                cache.plugins.insert(record.plugin_entry.clone(), compiled.clone());
-                compiled
-            } else {
-                let compiled =
-                    compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                        .map_err(|e| (None, e))?;
-                cache.stats.compiled_plugins += 1;
-                cache.plugins.insert(record.plugin_entry.clone(), compiled.clone());
-                compiled
-            };
-
+            let plugin_fp = plugin_source_fingerprint(
+                &trait_spec_crate,
+                &record.plugin_entry,
+                resolver,
+                cache,
+            )
+            .map_err(|e| (None, e))?;
             let cache_key = sha256_hex(&[
-                b"telora.auto_impl.output.gc.v2",
-                plugin.sha256.as_bytes(),
+                b"telora.auto_impl.output.gc.v3",
+                plugin_fp.as_bytes(),
                 target_mod.as_bytes(),
                 &canonical_input,
             ]);
@@ -537,6 +573,38 @@ pub fn expand_auto_impls(
                 cache.outputs.insert(cache_key.clone(), disk_text.clone());
                 disk_text
             } else {
+                let plugin = if let Some(compiled) = cache.plugins.get(&record.plugin_entry) {
+                    compiled.clone()
+                } else if record.plugin_entry.starts_with("std/") {
+                    let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+                    let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
+                    let compiled = if let Some(hit) = existing {
+                        hit
+                    } else {
+                        let compiled =
+                            compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
+                                .map_err(|e| (None, e))?;
+                        global
+                            .lock()
+                            .unwrap()
+                            .insert(record.plugin_entry.clone(), compiled.clone());
+                        compiled
+                    };
+                    cache.stats.compiled_plugins += 1;
+                    cache
+                        .plugins
+                        .insert(record.plugin_entry.clone(), compiled.clone());
+                    compiled
+                } else {
+                    let compiled =
+                        compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
+                            .map_err(|e| (None, e))?;
+                    cache.stats.compiled_plugins += 1;
+                    cache
+                        .plugins
+                        .insert(record.plugin_entry.clone(), compiled.clone());
+                    compiled
+                };
                 cache.stats.executions += 1;
                 let result = invoke_stage0_plugin(&plugin, &input_json, &record.plugin_entry)
                     .map_err(|e| (None, e))?;

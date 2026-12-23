@@ -183,6 +183,7 @@ impl Solver<'_> {
             .get(symbol.index())
             .is_some_and(Option::is_some)
         {
+            self.pending_references[node.index()] = true;
             self.tasks.push(Task::Reference { node, symbol });
             return;
         }
@@ -244,7 +245,7 @@ impl Solver<'_> {
                 }
             }
         }
-        self.pending_instances.insert(target);
+        self.add_pending_instance(target);
         self.tasks.push(Task::Instantiate {
             origin: self.constraint_origin,
             source: self.mir.symbol_types[symbol.index()],
@@ -261,7 +262,7 @@ impl Solver<'_> {
         location: Option<Location>,
     ) -> TypeSlotId {
         let target = self.fresh();
-        self.pending_instances.insert(target);
+        self.add_pending_instance(target);
         self.tasks.push(Task::Instantiate {
             origin: self.constraint_origin,
             source,
@@ -342,7 +343,7 @@ impl Solver<'_> {
         location: Option<Location>,
     ) -> Option<Task> {
         if let TypeState::Conflicted(id) = self.mir.ty_slots[self.root(source).index()] {
-            self.pending_instances.remove(&target);
+            self.remove_pending_instance(target);
             let root = self.root(target);
             self.mir.ty_slots[root.index()] = TypeState::Conflicted(id);
             self.revision += 1;
@@ -357,7 +358,7 @@ impl Solver<'_> {
                 location,
             });
         };
-        if self.pending_instances.remove(&target) {
+        if self.remove_pending_instance(target) {
             // Retiring the producer can unblock a directional constraint even
             // when its parameter already aliases the same unknown slot.
             self.revision += 1;

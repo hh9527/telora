@@ -34,10 +34,7 @@ impl Solver<'_> {
                 && self
                     .term(actual)
                     .is_some_and(|term| term.constructor == TypeConstructor::Unchecked)
-                && !self
-                    .pending_instances
-                    .iter()
-                    .any(|&target| self.root(target) == self.root(expected))
+                && !self.has_pending_instance(expected)
             {
                 // No independent contract chose a checked owner. A genuinely
                 // unconstrained parameter (e.g. identity) keeps Unchecked.
@@ -164,36 +161,53 @@ impl Solver<'_> {
         // a generic constructor can carry the annotated record field context.
         // Diverging return defaults, conversely, must precede generalization.
         let candidates = if literals {
-            &mut self.literal_bottom_candidates
+            std::mem::take(&mut self.literal_bottom_candidates)
         } else {
-            &mut self.bottom_candidates
+            std::mem::take(&mut self.bottom_candidates)
         };
+        if candidates.is_empty() {
+            return false;
+        }
+        let has_unknown = candidates
+            .iter()
+            .any(|&slot| self.mir.ty_slots[self.root(slot).index()] == TypeState::Unknown);
+        if !has_unknown {
+            return false;
+        }
+        let mut blocked = BTreeSet::new();
+        for task in &self.tasks {
+            match task {
+                Task::Fit {
+                    expected, actual, ..
+                } => {
+                    if !self
+                        .term(*actual)
+                        .is_some_and(|term| term.constructor == TypeConstructor::Never)
+                    {
+                        blocked.extend(self.unknown_leaves(*expected));
+                    }
+                }
+                Task::Call { node, .. }
+                | Task::Member { node, .. }
+                | Task::Projection { node, .. }
+                | Task::FieldProjection { node, .. }
+                | Task::Join { node, .. } => {
+                    blocked.extend(self.unknown_leaves(node.ty()));
+                }
+                Task::Instantiate { target, .. } | Task::RefineInstance { target, .. } => {
+                    blocked.extend(self.unknown_leaves(*target));
+                }
+                _ => {}
+            }
+        }
         let mut deferred = Vec::new();
-        for slot in std::mem::take(candidates) {
+        for slot in candidates {
             let root = self.root(slot);
             if self.mir.ty_slots[root.index()] == TypeState::Unknown {
                 // Explicit returns may still await a generalized reference.
                 // Their evidence must arrive before a bottom-only tail can
                 // default the shared result slot to Never.
-                if self.tasks.iter().any(|task| match task {
-                    Task::Fit {
-                        expected, actual, ..
-                    } => {
-                        self.unknown_leaves(*expected).contains(&root)
-                            && !self
-                                .term(*actual)
-                                .is_some_and(|term| term.constructor == TypeConstructor::Never)
-                    }
-                    Task::Call { node, .. }
-                    | Task::Member { node, .. }
-                    | Task::Projection { node, .. }
-                    | Task::FieldProjection { node, .. }
-                    | Task::Join { node, .. } => self.unknown_leaves(node.ty()).contains(&root),
-                    Task::Instantiate { target, .. } | Task::RefineInstance { target, .. } => {
-                        self.unknown_leaves(*target).contains(&root)
-                    }
-                    _ => false,
-                }) {
+                if blocked.contains(&root) {
                     deferred.push(slot);
                     continue;
                 }
@@ -227,6 +241,7 @@ impl Solver<'_> {
                 if self.generalizations[symbol.index()].is_some() {
                     return Ok(Some(Task::Reference { node, symbol }));
                 }
+                self.pending_references[node.index()] = false;
                 self.reference_type(node, symbol);
                 self.revision += 1;
                 None
@@ -240,11 +255,7 @@ impl Solver<'_> {
                     self.same(node, callee.ty());
                     return Ok(None);
                 }
-                if self
-                    .tasks
-                    .iter()
-                    .any(|task| matches!(task, Task::Reference { node, .. } if *node == callee))
-                {
+                if self.pending_references[callee.index()] {
                     return Ok(Some(Task::TypeApply { node }));
                 }
                 if self.mir.hir[callee.index()].resolution.is_some_and(|slot| matches!(self.mir.resolve_slots[slot.index()], ResolveState::Bound(symbol) if self.generalizations[symbol.index()].is_some())) {
@@ -517,13 +528,12 @@ impl Solver<'_> {
                         contract,
                     }));
                 }
+                let expected_root = self.find(expected);
+                let actual_root = self.find(actual);
                 // A type constructor determines this slot. An argument must
                 // wait for that shape rather than become the shared contract.
-                if self.mir.ty_slots[self.root(expected).index()] == TypeState::Unknown
-                    && self
-                        .type_results
-                        .iter()
-                        .any(|&result| self.root(result) == self.root(expected))
+                if self.mir.ty_slots[expected_root.index()] == TypeState::Unknown
+                    && self.type_result_slots[expected_root.index()]
                 {
                     return Ok(Some(Task::Fit {
                         node,
@@ -535,13 +545,11 @@ impl Solver<'_> {
                 // An unresolved instance is not a free inference variable.
                 // Its source may still supply an Unchecked/nominal boundary;
                 // equality now would erase the directional conversion.
-                if [expected, actual].into_iter().any(|slot| {
-                    self.term(slot).is_none()
-                        && self
-                            .pending_instances
-                            .iter()
-                            .any(|&target| self.root(target) == self.root(slot))
-                }) {
+                if (self.term(expected_root).is_none()
+                    && self.pending_instance_counts[expected_root.index()] > 0)
+                    || (self.term(actual_root).is_none()
+                        && self.pending_instance_counts[actual_root.index()] > 0)
+                {
                     return Ok(Some(Task::Fit {
                         node,
                         expected,
@@ -962,8 +970,7 @@ impl Solver<'_> {
                         raw.push(ty);
                     }
                     let list = self.structure(TypeConstructor::TypeList, raw.clone());
-                    let root = self.root(arguments[0]);
-                    self.mir.ty_slots[root.index()] = TypeState::ProxyTo(list);
+                    self.link_proxy(arguments[0], list);
                     if function == TypeFunction::Func && arguments.len() == 2 {
                         let result = self.fresh();
                         let meta = self.structure(TypeConstructor::Meta, vec![result]);
@@ -1174,7 +1181,7 @@ impl Solver<'_> {
                     pending.push_back((expected, actual));
                 }
             }
-            self.mir.ty_slots[actual.index()] = TypeState::ProxyTo(expected);
+            self.link_proxy(actual, expected);
             self.revision += 1;
             return true;
         }
@@ -1199,8 +1206,8 @@ impl Solver<'_> {
             pending.push_back((elements[0], elements[1]));
             let left_array = self.structure(TypeConstructor::Array, vec![elements[0]]);
             let right_array = self.structure(TypeConstructor::Array, vec![elements[1]]);
-            self.mir.ty_slots[left.index()] = TypeState::ProxyTo(left_array);
-            self.mir.ty_slots[right.index()] = TypeState::ProxyTo(right_array);
+            self.link_proxy(left, left_array);
+            self.link_proxy(right, right_array);
             self.revision += 1;
             return true;
         }
@@ -1260,7 +1267,7 @@ impl Solver<'_> {
             }
             pending.push_back((own_element, element));
             let array = self.structure(TypeConstructor::Array, vec![own_element]);
-            self.mir.ty_slots[actual.index()] = TypeState::ProxyTo(array);
+            self.link_proxy(actual, array);
             self.revision += 1;
             return true;
         }
@@ -1347,7 +1354,7 @@ impl Solver<'_> {
                 pending.push_back((ty, value));
             }
         }
-        self.mir.ty_slots[actual.index()] = TypeState::ProxyTo(expected);
+        self.link_proxy(actual, expected);
         self.revision += 1;
         true
     }
@@ -1355,22 +1362,24 @@ impl Solver<'_> {
     pub(super) fn finish_literals(&mut self) -> bool {
         let mut changed = false;
         let count = self.mir.ty_slots.len();
+        let mut slot_locations: Option<Vec<Option<Location>>> = None;
         for index in 0..count {
             let slot = TypeSlotId(index as u32);
-            if self.root(slot) != slot {
-                continue;
-            }
-            let Some(term) = self.term(slot).cloned() else {
+            let TypeState::Structure(term_id) = self.mir.ty_slots[index] else {
                 continue;
             };
-            if term.constructor == TypeConstructor::TupleLiteral {
-                let tuple = self.structure(TypeConstructor::Tuple, term.arguments);
-                self.mir.ty_slots[index] = TypeState::ProxyTo(tuple);
-                self.revision += 1;
-                changed = true;
+            let constructor = &self.mir.type_terms[term_id.index()].constructor;
+            if *constructor != TypeConstructor::TupleLiteral
+                && *constructor != TypeConstructor::ArrayLiteral
+            {
                 continue;
             }
-            if term.constructor != TypeConstructor::ArrayLiteral {
+            let term = self.mir.type_terms[term_id.index()].clone();
+            if term.constructor == TypeConstructor::TupleLiteral {
+                let tuple = self.structure(TypeConstructor::Tuple, term.arguments);
+                self.link_proxy(slot, tuple);
+                self.revision += 1;
+                changed = true;
                 continue;
             }
             let element = if term.arguments.is_empty() {
@@ -1382,13 +1391,21 @@ impl Solver<'_> {
             } else {
                 self.fresh()
             };
-            let location = self
-                .mir
-                .hir
-                .iter()
-                .enumerate()
-                .find(|(i, _)| self.root(TypeSlotId(*i as u32)) == slot)
-                .map(|(_, n)| n.location);
+            let location = if term.arguments.is_empty() {
+                None
+            } else {
+                let locs = slot_locations.get_or_insert_with(|| {
+                    let mut locs = vec![None; self.mir.ty_slots.len()];
+                    for i in 0..self.mir.hir.len() {
+                        let root = self.find(TypeSlotId(i as u32));
+                        if locs[root.index()].is_none() {
+                            locs[root.index()] = Some(self.mir.hir[i].location);
+                        }
+                    }
+                    locs
+                });
+                locs.get(slot.index()).copied().flatten()
+            };
             for item in term.arguments {
                 if self
                     .term(item)
@@ -1400,7 +1417,7 @@ impl Solver<'_> {
                 }
             }
             let array = self.structure(TypeConstructor::Array, vec![element]);
-            self.mir.ty_slots[index] = TypeState::ProxyTo(array);
+            self.link_proxy(slot, array);
             self.revision += 1;
             changed = true;
         }
