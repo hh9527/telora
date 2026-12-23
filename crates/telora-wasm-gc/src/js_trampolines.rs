@@ -217,36 +217,42 @@ pub fn build_js_trampolines(
         });
     }
 
-    // 6. __telora_gc_str_len(s: (ref struct)) -> i32
-    {
+    // 6. __telora_gc_str_len / __telora_gc_bytes_val_len (s: (ref struct)) -> i32
+    for (name, struct_idx) in [
+        ("__telora_gc_str_len", TY_STR),
+        ("__telora_gc_bytes_val_len", TY_BYTES_VAL),
+    ] {
         let ty_idx = types.alloc_fn_type(vec![str_r], vec![ValType::I32]);
-        let mut f = Function::new([(1, ref_concrete(true, TY_STR))]);
+        let mut f = Function::new([(1, ref_concrete(true, struct_idx))]);
         f.instruction(&I::LocalGet(0));
-        f.instruction(&I::RefCastNonNull(HeapType::Concrete(TY_STR)));
+        f.instruction(&I::RefCastNonNull(HeapType::Concrete(struct_idx)));
         f.instruction(&I::LocalTee(1));
         f.instruction(&I::StructGet {
-            struct_type_index: TY_STR,
+            struct_type_index: struct_idx,
             field_index: 3,
         });
         f.instruction(&I::LocalGet(1));
         f.instruction(&I::StructGet {
-            struct_type_index: TY_STR,
+            struct_type_index: struct_idx,
             field_index: 2,
         });
         f.instruction(&I::I32Sub);
         f.instruction(&I::End);
         out.push(TrampolineFunc {
-            name: "__telora_gc_str_len",
+            name,
             ty_idx,
             func: f,
         });
     }
 
-    // 7. __telora_gc_str_to_mem(s: (ref struct), ptr: i32) -> i32
-    {
+    // 7. __telora_gc_str_to_mem / __telora_gc_bytes_val_to_mem (s: (ref struct), ptr: i32) -> i32
+    for (name, struct_idx) in [
+        ("__telora_gc_str_to_mem", TY_STR),
+        ("__telora_gc_bytes_val_to_mem", TY_BYTES_VAL),
+    ] {
         let ty_idx = types.alloc_fn_type(vec![str_r, ValType::I32], vec![ValType::I32]);
         let mut f = Function::new([
-            (1, ref_concrete(true, TY_STR)),
+            (1, ref_concrete(true, struct_idx)),
             (1, ref_concrete(true, TY_BYTES)),
             (1, ValType::I32),
             (1, ValType::I32),
@@ -254,22 +260,22 @@ pub fn build_js_trampolines(
         ]);
         // 2: sr, 3: bytes, 4: start, 5: len, 6: i
         f.instruction(&I::LocalGet(0));
-        f.instruction(&I::RefCastNonNull(HeapType::Concrete(TY_STR)));
+        f.instruction(&I::RefCastNonNull(HeapType::Concrete(struct_idx)));
         f.instruction(&I::LocalTee(2));
         f.instruction(&I::StructGet {
-            struct_type_index: TY_STR,
+            struct_type_index: struct_idx,
             field_index: 1,
         });
         f.instruction(&I::LocalSet(3));
         f.instruction(&I::LocalGet(2));
         f.instruction(&I::StructGet {
-            struct_type_index: TY_STR,
+            struct_type_index: struct_idx,
             field_index: 2,
         });
         f.instruction(&I::LocalTee(4));
         f.instruction(&I::LocalGet(2));
         f.instruction(&I::StructGet {
-            struct_type_index: TY_STR,
+            struct_type_index: struct_idx,
             field_index: 3,
         });
         f.instruction(&I::LocalGet(4));
@@ -310,7 +316,7 @@ pub fn build_js_trampolines(
         f.instruction(&I::LocalGet(5));
         f.instruction(&I::End);
         out.push(TrampolineFunc {
-            name: "__telora_gc_str_to_mem",
+            name,
             ty_idx,
             func: f,
         });
@@ -756,6 +762,23 @@ pub fn build_js_trampolines(
                 f.instruction(&I::StructGet { struct_type_index: w_str, field_index: 2 });
                 f.instruction(&I::End);
                 out.push(TrampolineFunc { name: "__telora_gc_val_as_str", ty_idx, func: f });
+            }
+            for (vname, fname) in [
+                ("Bytes", "__telora_gc_val_as_bytes"),
+                ("LocalDate", "__telora_gc_val_as_local_date"),
+                ("LocalTime", "__telora_gc_val_as_local_time"),
+                ("LocalDateTime", "__telora_gc_val_as_local_date_time"),
+                ("OffsetDateTime", "__telora_gc_val_as_offset_date_time"),
+            ] {
+                if let Some((_, w_v, _)) = variant(vname) {
+                    let ty_idx = types.alloc_fn_type(vec![str_r], vec![str_r]);
+                    let mut f = Function::new([]);
+                    f.instruction(&I::LocalGet(0));
+                    f.instruction(&I::RefCastNonNull(HeapType::Concrete(w_v)));
+                    f.instruction(&I::StructGet { struct_type_index: w_v, field_index: 2 });
+                    f.instruction(&I::End);
+                    out.push(TrampolineFunc { name: fname, ty_idx, func: f });
+                }
             }
             {
                 let ty_idx = types.alloc_fn_type(vec![str_r], vec![ValType::I32]);

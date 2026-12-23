@@ -633,6 +633,46 @@ pub extern "C" fn data_parse_plan(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn parse_source_data_plan(
+    format: u32,
+    name_ptr: u32,
+    name_len: u32,
+    data_ptr: u32,
+    data_len: u32,
+) -> i32 {
+    let fmt = match format {
+        1 => telora_host_core::data_format::Format::Json,
+        2 => telora_host_core::data_format::Format::Yaml,
+        3 => telora_host_core::data_format::Format::Toml,
+        _ => {
+            HOST.with(|h| {
+                let mut inst = h.borrow_mut();
+                inst.out_loc = 0;
+                inst.set_out(b"unknown data format");
+            });
+            return 0;
+        }
+    };
+    let name = str_from_raw(name_ptr, name_len);
+    let data = unsafe { slice_from_raw(data_ptr, data_len) };
+    HOST.with(|h| {
+        let mut inst = h.borrow_mut();
+        match inst.state.parse_source_data_plan(fmt, &name, data) {
+            Ok((sid, plan)) => {
+                inst.out_loc = sid as i64;
+                inst.set_out(&plan);
+                1
+            }
+            Err((sid, msg)) => {
+                inst.out_loc = sid as i64;
+                inst.set_out(msg.as_bytes());
+                0
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn json_parse_plan(
     ptr: u32,
     len: u32,
@@ -737,12 +777,13 @@ mod tests {
 
     #[test]
     fn yaml_and_toml_parse_plans() {
-        fn read_tags(plan: &[u8]) -> Vec<u8> {
+        fn read_plan(plan: &[u8]) -> (Vec<u8>, Vec<i64>) {
             let count = u32::from_le_bytes(plan[0..4].try_into().unwrap()) as usize;
             let mut cur = 8usize;
             let mut tags = Vec::with_capacity(count);
+            let mut key_locs = Vec::new();
             for _ in 0..count {
-                cur += 8; // loc
+                cur += 8; // node_loc
                 let tag = plan[cur];
                 cur += 1;
                 tags.push(tag);
@@ -761,6 +802,9 @@ mod tests {
                         let len = u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
                         cur += 4;
                         for _ in 0..len {
+                            let kloc = i64::from_le_bytes(plan[cur..cur + 8].try_into().unwrap());
+                            key_locs.push(kloc);
+                            cur += 8;
                             let klen =
                                 u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
                             cur += 4 + klen + 4;
@@ -770,46 +814,63 @@ mod tests {
                 }
             }
             assert_eq!(cur, plan.len());
-            tags
+            (tags, key_locs)
         }
 
         let mut st = HostState::new();
-        let yaml_plan = st
-            .data_parse_plan(
+        let (yaml_sid, yaml_plan) = st
+            .parse_source_data_plan(
                 telora_host_core::data_format::Format::Yaml,
+                "cfg.yaml",
                 b"bytes: !!binary SGk=\n",
-                "<yaml>",
-                None,
-                0,
-                None,
             )
             .unwrap();
-        assert_eq!(read_tags(&yaml_plan), vec![8, 7]);
+        let (yaml_tags, yaml_key_locs) = read_plan(&yaml_plan);
+        assert_eq!(yaml_tags, vec![8, 7]);
+        assert_eq!(yaml_key_locs.len(), 1);
+        let (k_sid, k_start, k_end) = loc::unpack(yaml_key_locs[0]);
+        assert_eq!((k_sid, k_start, k_end), (yaml_sid, 0, 5));
 
-        let toml_plan = st
-            .data_parse_plan(
+        let (toml_sid, toml_plan) = st
+            .parse_source_data_plan(
                 telora_host_core::data_format::Format::Toml,
+                "cfg.toml",
                 b"d = 2024-02-29\nt = 12:34:56\nl = 2024-02-29T12:34:56\no = 2024-02-29T12:34:56+00:00\n",
-                "<toml>",
-                None,
-                0,
-                None,
             )
             .unwrap();
-        assert_eq!(read_tags(&toml_plan), vec![9, 11, 12, 10, 7]);
+        let (toml_tags, toml_key_locs) = read_plan(&toml_plan);
+        assert_eq!(toml_tags, vec![9, 11, 12, 10, 7]);
+        assert_eq!(toml_key_locs.len(), 4);
+        assert!(toml_key_locs.iter().all(|&kl| loc::unpack(kl).0 == toml_sid));
 
-        let err = st
-            .data_parse_plan(
+        // Multi-loc diagnostics for duplicate TOML key
+        let mut diag_st = HostState::new();
+        let (_err_sid, err_msg) = diag_st
+            .parse_source_data_plan(
                 telora_host_core::data_format::Format::Toml,
+                "dup.toml",
                 b"a = 9223372036854775808\n\"\\u0061\" = 1e999\n",
-                "<toml>",
-                None,
-                10,
-                Some(20),
             )
             .unwrap_err();
-        assert!(err.contains('\n'), "expected newline-joined diagnostics: {err:?}");
-        assert!(err.contains("first defined here (locs[1])"), "unexpected err: {err:?}");
+        assert!(err_msg.contains('\n'), "expected newline-joined diagnostics: {err_msg:?}");
+        let diags_json = diag_st.diagnostics_to_json();
+        let diags_arr = diags_json.as_array().unwrap();
+        let dup = diags_arr
+            .iter()
+            .find(|d| d["message"].as_str().unwrap().contains("duplicate TOML key"))
+            .expect("duplicate key diagnostic");
+        let dup_locs = dup["locs"].as_array().unwrap();
+        assert_eq!(dup_locs.len(), 2, "expected primary + secondary loc: {dup_locs:?}");
+        assert_eq!(dup_locs[0]["source"], "dup.toml");
+        assert_eq!(dup_locs[0]["start"]["line"], 1);
+        assert_eq!(dup_locs[1]["source"], "dup.toml");
+        assert_eq!(dup_locs[1]["start"]["line"], 0);
+
+        // json_stringify_stream rejects Bytes (8) and Temporal (9..=12)
+        let bytes_err = HostState::json_stringify_stream(&[8, 0, 0, 0, 0], -1).unwrap_err();
+        assert_eq!(bytes_err, "Value.Bytes cannot be emitted as semantic JSON");
+        let date_err = HostState::json_stringify_stream(&[9, 0, 0, 0, 0], -1).unwrap_err();
+        assert_eq!(date_err, "JSON cannot encode temporal values; use a codec first");
     }
 
     #[test]

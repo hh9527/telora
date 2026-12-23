@@ -663,6 +663,20 @@ impl HostState {
     }
 
     /// Parse JSON, YAML, or TOML using `telora-data` and serialize post-order construction plan into a compact binary stream.
+    ///
+    /// Binary stream format:
+    /// - Header: `node_count: u32 LE`, `root_idx: u32 LE`
+    /// - Per node: `node_loc: i64 LE`, `tag: u8`, payload:
+    ///   - `0`: Null
+    ///   - `1`: Bool(true)
+    ///   - `2`: Bool(false)
+    ///   - `3`: Int (`i64 LE`)
+    ///   - `4`: Float (`f64 bits LE`)
+    ///   - `5`: String (`len: u32 LE`, UTF-8 bytes)
+    ///   - `6`: Array (`len: u32 LE`, child indices `u32 LE`)
+    ///   - `7`: Object (`len: u32 LE`, sorted `(key_loc: i64 LE, klen: u32 LE, kbytes, val_idx: u32 LE)`)
+    ///   - `8`: Bytes (`len: u32 LE`, raw bytes)
+    ///   - `9..=12`: LocalDate / LocalTime / LocalDateTime / OffsetDateTime (`len: u32 LE`, UTF-8 bytes)
     pub fn data_parse_plan(
         &mut self,
         format: Format,
@@ -687,212 +701,81 @@ impl HostState {
                 return Err(msg);
             }
         };
-        let mut db = SourceDatabase::default();
-        let sid = db.add(source_name, input);
-        let mut fail_diags = |diags: Vec<telora_data::source::Diagnostic>| -> String {
-            let msg = diags
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(call_loc) = record_blame_call_loc {
-                self.record_json_blame(format!("{prefix}: {msg}"), call_loc, fallback_loc);
-            }
-            msg
-        };
-        let pack_loc = |start: u32, end: u32, fallback: i64| -> i64 {
-            src_id.map_or(fallback, |id| loc::pack(id, start, end).unwrap_or(fallback))
-        };
-
-        let mut out = Vec::new();
-        match format {
-            Format::Json => {
-                let parsed = json::parse_structure(sid, input, DataLimits::default())
-                    .and_then(|s| s.validate());
-                let (plan, ctx) = match parsed {
-                    Ok(ok) => ok,
-                    Err(diags) => return Err(fail_diags(diags)),
-                };
-                out.reserve(plan.nodes.len() * 16 + 8);
-                out.extend_from_slice(&(plan.nodes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(plan.root.index() as u32).to_le_bytes());
-                for node in &plan.nodes {
-                    let node_loc = pack_loc(node.location.start, node.location.end, fallback_loc);
-                    out.extend_from_slice(&node_loc.to_le_bytes());
-                    match &node.kind {
-                        JsonKind::Null => out.push(0),
-                        JsonKind::Bool(true) => out.push(1),
-                        JsonKind::Bool(false) => out.push(2),
-                        JsonKind::Int(n) => {
-                            out.push(3);
-                            out.extend_from_slice(&n.to_le_bytes());
+        match encode_data_plan(format, source_name, input, src_id, fallback_loc) {
+            Ok(plan) => Ok(plan),
+            Err(diags) => {
+                let msg = diags
+                    .iter()
+                    .map(|d| d.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(call_loc) = record_blame_call_loc {
+                    if let Some(id) = src_id {
+                        let mut locs = Vec::new();
+                        if call_loc != 0 {
+                            locs.push(call_loc);
                         }
-                        JsonKind::Float(f) => {
-                            out.push(4);
-                            out.extend_from_slice(&f.to_bits().to_le_bytes());
-                        }
-                        JsonKind::String(span) => {
-                            let s = ctx.text(span).as_bytes();
-                            out.push(5);
-                            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                            out.extend_from_slice(s);
-                        }
-                        JsonKind::Array(items) => {
-                            out.push(6);
-                            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                            for id in items {
-                                out.extend_from_slice(&(id.index() as u32).to_le_bytes());
+                        for d in &diags {
+                            for l in &d.locs {
+                                if let Ok(packed) = loc::pack(id, l.start, l.end)
+                                    && packed != 0
+                                    && !locs.contains(&packed)
+                                {
+                                    locs.push(packed);
+                                }
                             }
                         }
-                        JsonKind::Object(fields) => {
-                            out.push(7);
-                            let mut sorted: Vec<(&str, u32)> = fields
-                                .iter()
-                                .map(|(kspan, field)| (ctx.text(kspan), field.value.index() as u32))
-                                .collect();
-                            sorted.sort_by(|a, b| a.0.cmp(b.0));
-                            out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
-                            for (ktext, val_idx) in sorted {
-                                let kb = ktext.as_bytes();
-                                out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-                                out.extend_from_slice(kb);
-                                out.extend_from_slice(&val_idx.to_le_bytes());
-                            }
+                        if locs.is_empty() && fallback_loc != 0 {
+                            locs.push(fallback_loc);
                         }
+                        self.blames.push(BlameRecord {
+                            message: format!("{prefix}: {msg}"),
+                            locs,
+                        });
+                        self.last_json_blame = Some(self.blames.len() as i32);
+                    } else {
+                        self.record_json_blame(format!("{prefix}: {msg}"), call_loc, fallback_loc);
                     }
                 }
-            }
-            Format::Yaml => {
-                let parsed = yaml::parse_structure(sid, input, DataLimits::default())
-                    .and_then(|s| s.validate());
-                let (plan, ctx) = match parsed {
-                    Ok(ok) => ok,
-                    Err(diags) => return Err(fail_diags(diags)),
-                };
-                out.reserve(plan.nodes.len() * 16 + 8);
-                out.extend_from_slice(&(plan.nodes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(plan.root.index() as u32).to_le_bytes());
-                for node in &plan.nodes {
-                    let node_loc = pack_loc(node.location.start, node.location.end, fallback_loc);
-                    out.extend_from_slice(&node_loc.to_le_bytes());
-                    match &node.kind {
-                        YamlKind::Null => out.push(0),
-                        YamlKind::Bool(true) => out.push(1),
-                        YamlKind::Bool(false) => out.push(2),
-                        YamlKind::Int(n) => {
-                            out.push(3);
-                            out.extend_from_slice(&n.to_le_bytes());
-                        }
-                        YamlKind::Float(f) => {
-                            out.push(4);
-                            out.extend_from_slice(&f.to_bits().to_le_bytes());
-                        }
-                        YamlKind::String(span) => {
-                            let s = ctx.text(span).as_bytes();
-                            out.push(5);
-                            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                            out.extend_from_slice(s);
-                        }
-                        YamlKind::Bytes(range) => {
-                            let b = ctx.bytes(range);
-                            out.push(8);
-                            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                            out.extend_from_slice(b);
-                        }
-                        YamlKind::Array(items) => {
-                            out.push(6);
-                            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                            for id in items {
-                                out.extend_from_slice(&(id.index() as u32).to_le_bytes());
-                            }
-                        }
-                        YamlKind::Object(fields) => {
-                            out.push(7);
-                            let mut sorted: Vec<(&str, u32)> = fields
-                                .iter()
-                                .map(|(kspan, field)| (ctx.text(kspan), field.value.index() as u32))
-                                .collect();
-                            sorted.sort_by(|a, b| a.0.cmp(b.0));
-                            out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
-                            for (ktext, val_idx) in sorted {
-                                let kb = ktext.as_bytes();
-                                out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-                                out.extend_from_slice(kb);
-                                out.extend_from_slice(&val_idx.to_le_bytes());
-                            }
-                        }
-                    }
-                }
-            }
-            Format::Toml => {
-                let parsed = toml::parse_structure(sid, input, DataLimits::default())
-                    .and_then(|s| s.validate());
-                let (plan, ctx) = match parsed {
-                    Ok(ok) => ok,
-                    Err(diags) => return Err(fail_diags(diags)),
-                };
-                out.reserve(plan.nodes.len() * 16 + 8);
-                out.extend_from_slice(&(plan.nodes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(plan.root.index() as u32).to_le_bytes());
-                for node in &plan.nodes {
-                    let node_loc = pack_loc(node.location.start, node.location.end, fallback_loc);
-                    out.extend_from_slice(&node_loc.to_le_bytes());
-                    match &node.kind {
-                        TomlKind::Bool(true) => out.push(1),
-                        TomlKind::Bool(false) => out.push(2),
-                        TomlKind::Int(n) => {
-                            out.push(3);
-                            out.extend_from_slice(&n.to_le_bytes());
-                        }
-                        TomlKind::Float(f) => {
-                            out.push(4);
-                            out.extend_from_slice(&f.to_bits().to_le_bytes());
-                        }
-                        TomlKind::String(span) => {
-                            let s = ctx.text(span).as_bytes();
-                            out.push(5);
-                            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                            out.extend_from_slice(s);
-                        }
-                        TomlKind::Temporal { kind, value } => {
-                            let tag = match kind {
-                                TemporalKind::LocalDate => 9,
-                                TemporalKind::LocalTime => 10,
-                                TemporalKind::LocalDateTime => 11,
-                                TemporalKind::OffsetDateTime => 12,
-                            };
-                            let s = ctx.text(value).as_bytes();
-                            out.push(tag);
-                            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                            out.extend_from_slice(s);
-                        }
-                        TomlKind::Array(items) => {
-                            out.push(6);
-                            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-                            for id in items {
-                                out.extend_from_slice(&(id.index() as u32).to_le_bytes());
-                            }
-                        }
-                        TomlKind::Object(fields) => {
-                            out.push(7);
-                            let mut sorted: Vec<(&str, u32)> = fields
-                                .iter()
-                                .map(|(kspan, field)| (ctx.text(kspan), field.value.index() as u32))
-                                .collect();
-                            sorted.sort_by(|a, b| a.0.cmp(b.0));
-                            out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
-                            for (ktext, val_idx) in sorted {
-                                let kb = ktext.as_bytes();
-                                out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-                                out.extend_from_slice(kb);
-                                out.extend_from_slice(&val_idx.to_le_bytes());
-                            }
-                        }
-                    }
-                }
+                Err(msg)
             }
         }
-        Ok(out)
+    }
+
+    /// Register a virtual source with line index, parse JSON/YAML/TOML, and record full multi-loc
+    /// diagnostics on failure. Returns `Ok((src_id, plan_bytes))` or `Err((src_id, summary_msg))`.
+    pub fn parse_source_data_plan(
+        &mut self,
+        format: Format,
+        source_name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, Vec<u8>), (u32, String)> {
+        let sid = self.register_virtual_source(source_name, bytes);
+        let input = match core::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                let loc0 = loc::pack(sid, 0, 0).unwrap_or(0);
+                self.push_diag(0, msg.clone(), if loc0 != 0 { vec![loc0] } else { vec![] });
+                return Err((sid, msg));
+            }
+        };
+        match encode_data_plan(format, source_name, input, Some(sid), 0) {
+            Ok(plan) => Ok((sid, plan)),
+            Err(diags) => {
+                let mut messages = Vec::with_capacity(diags.len());
+                for d in diags {
+                    let packed_locs: Vec<i64> = d
+                        .locs
+                        .iter()
+                        .filter_map(|l| loc::pack(sid, l.start, l.end).ok())
+                        .collect();
+                    messages.push(d.message.clone());
+                    self.push_diag(0, d.message, packed_locs);
+                }
+                Err((sid, messages.join("\n")))
+            }
+        }
     }
 
     pub fn json_stringify_stream(stream: &[u8], indent: i32) -> Result<Vec<u8>, String> {
@@ -1060,7 +943,188 @@ fn write_stream_node(buf: &[u8], cur: &mut usize, writer: &mut Writer) -> Result
             }
             writer.close(true, len > 0);
         }
+        8 => return Err("Value.Bytes cannot be emitted as semantic JSON".into()),
+        9..=12 => return Err("JSON cannot encode temporal values; use a codec first".into()),
         _ => return Err(format!("invalid Value tag {tag} in JSON stringify stream")),
     }
     Ok(())
+}
+
+fn write_plan_header(out: &mut Vec<u8>, node_count: usize, root_idx: usize) {
+    out.reserve(node_count * 16 + 8);
+    out.extend_from_slice(&(node_count as u32).to_le_bytes());
+    out.extend_from_slice(&(root_idx as u32).to_le_bytes());
+}
+
+fn write_plan_array(out: &mut Vec<u8>, items: &[telora_data::json::DataNodeId]) {
+    out.push(6);
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for id in items {
+        out.extend_from_slice(&(id.index() as u32).to_le_bytes());
+    }
+}
+
+fn write_plan_object(out: &mut Vec<u8>, mut sorted: Vec<(&str, i64, u32)>) {
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    out.push(7);
+    out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    for (ktext, key_loc, val_idx) in sorted {
+        let kb = ktext.as_bytes();
+        out.extend_from_slice(&key_loc.to_le_bytes());
+        out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+        out.extend_from_slice(kb);
+        out.extend_from_slice(&val_idx.to_le_bytes());
+    }
+}
+
+fn encode_data_plan(
+    format: Format,
+    source_name: &str,
+    input: &str,
+    src_id: Option<u32>,
+    fallback_loc: i64,
+) -> Result<Vec<u8>, Vec<telora_data::source::Diagnostic>> {
+    let mut db = SourceDatabase::default();
+    let sid = db.add(source_name, input);
+    let pack = |start: u32, end: u32, fallback: i64| -> i64 {
+        src_id.map_or(fallback, |id| loc::pack(id, start, end).unwrap_or(fallback))
+    };
+    let mut out = Vec::new();
+    match format {
+        Format::Json => {
+            let (plan, ctx) = json::parse_structure(sid, input, DataLimits::default())
+                .and_then(|s| s.validate())?;
+            write_plan_header(&mut out, plan.nodes.len(), plan.root.index());
+            for node in &plan.nodes {
+                let node_loc = pack(node.location.start, node.location.end, fallback_loc);
+                out.extend_from_slice(&node_loc.to_le_bytes());
+                match &node.kind {
+                    JsonKind::Null => out.push(0),
+                    JsonKind::Bool(true) => out.push(1),
+                    JsonKind::Bool(false) => out.push(2),
+                    JsonKind::Int(n) => {
+                        out.push(3);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    JsonKind::Float(f) => {
+                        out.push(4);
+                        out.extend_from_slice(&f.to_bits().to_le_bytes());
+                    }
+                    JsonKind::String(span) => {
+                        let s = ctx.text(span).as_bytes();
+                        out.push(5);
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    JsonKind::Array(items) => write_plan_array(&mut out, items),
+                    JsonKind::Object(fields) => {
+                        let sorted = fields
+                            .iter()
+                            .map(|(kspan, f)| {
+                                let kloc = pack(f.key_location.start, f.key_location.end, node_loc);
+                                (ctx.text(kspan), kloc, f.value.index() as u32)
+                            })
+                            .collect();
+                        write_plan_object(&mut out, sorted);
+                    }
+                }
+            }
+        }
+        Format::Yaml => {
+            let (plan, ctx) = yaml::parse_structure(sid, input, DataLimits::default())
+                .and_then(|s| s.validate())?;
+            write_plan_header(&mut out, plan.nodes.len(), plan.root.index());
+            for node in &plan.nodes {
+                let node_loc = pack(node.location.start, node.location.end, fallback_loc);
+                out.extend_from_slice(&node_loc.to_le_bytes());
+                match &node.kind {
+                    YamlKind::Null => out.push(0),
+                    YamlKind::Bool(true) => out.push(1),
+                    YamlKind::Bool(false) => out.push(2),
+                    YamlKind::Int(n) => {
+                        out.push(3);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    YamlKind::Float(f) => {
+                        out.push(4);
+                        out.extend_from_slice(&f.to_bits().to_le_bytes());
+                    }
+                    YamlKind::String(span) => {
+                        let s = ctx.text(span).as_bytes();
+                        out.push(5);
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    YamlKind::Bytes(range) => {
+                        let b = ctx.bytes(range);
+                        out.push(8);
+                        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                        out.extend_from_slice(b);
+                    }
+                    YamlKind::Array(items) => write_plan_array(&mut out, items),
+                    YamlKind::Object(fields) => {
+                        let sorted = fields
+                            .iter()
+                            .map(|(kspan, f)| {
+                                let kloc = pack(f.key_location.start, f.key_location.end, node_loc);
+                                (ctx.text(kspan), kloc, f.value.index() as u32)
+                            })
+                            .collect();
+                        write_plan_object(&mut out, sorted);
+                    }
+                }
+            }
+        }
+        Format::Toml => {
+            let (plan, ctx) = toml::parse_structure(sid, input, DataLimits::default())
+                .and_then(|s| s.validate())?;
+            write_plan_header(&mut out, plan.nodes.len(), plan.root.index());
+            for node in &plan.nodes {
+                let node_loc = pack(node.location.start, node.location.end, fallback_loc);
+                out.extend_from_slice(&node_loc.to_le_bytes());
+                match &node.kind {
+                    TomlKind::Bool(true) => out.push(1),
+                    TomlKind::Bool(false) => out.push(2),
+                    TomlKind::Int(n) => {
+                        out.push(3);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    TomlKind::Float(f) => {
+                        out.push(4);
+                        out.extend_from_slice(&f.to_bits().to_le_bytes());
+                    }
+                    TomlKind::String(span) => {
+                        let s = ctx.text(span).as_bytes();
+                        out.push(5);
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    TomlKind::Temporal { kind, value } => {
+                        let tag = match kind {
+                            TemporalKind::LocalDate => 9,
+                            TemporalKind::LocalTime => 10,
+                            TemporalKind::LocalDateTime => 11,
+                            TemporalKind::OffsetDateTime => 12,
+                        };
+                        let s = ctx.text(value).as_bytes();
+                        out.push(tag);
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    TomlKind::Array(items) => write_plan_array(&mut out, items),
+                    TomlKind::Object(fields) => {
+                        let sorted = fields
+                            .iter()
+                            .map(|(kspan, f)| {
+                                let kloc = pack(f.key_location.start, f.key_location.end, node_loc);
+                                (ctx.text(kspan), kloc, f.value.index() as u32)
+                            })
+                            .collect();
+                        write_plan_object(&mut out, sorted);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }

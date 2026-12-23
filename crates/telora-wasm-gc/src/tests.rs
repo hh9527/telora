@@ -15,6 +15,7 @@ use wasmtime::{Module, Trap};
 mod auto_impl;
 mod bench_type_structure;
 mod core_lang;
+mod host_wasm;
 mod sdk_host;
 mod sdk_warm_stage0;
 mod staged_fn;
