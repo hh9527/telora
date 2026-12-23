@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 use telora_core::mir::{CodecAttrs, TypeConstructor as T, TypeId};
-use wasm_encoder::{BlockType, HeapType, Instruction as I, ValType};
+use wasm_encoder::{BlockType, Instruction as I, ValType};
 
 pub(crate) fn external_names(
     names: impl IntoIterator<Item = String>,
@@ -89,36 +89,6 @@ impl Emitter<'_> {
         self.enum_value(self.key.node, target, idx as u32, payload)
     }
 
-    fn str_concat_host(&mut self, a: u32, b: u32) -> Result<u32, String> {
-        let arr = self.local(ref_concrete(true, TY_BYTES));
-        let str_out = self.local(ref_concrete(true, TY_STR));
-        self.push_str_slice(a);
-        self.push_str_slice(b);
-        self.extend([
-            I::Call(IMP_BYTES_CONCAT),
-            I::RefCastNonNull(HeapType::Concrete(TY_BYTES)),
-            I::LocalSet(arr),
-        ]);
-        self.push_node_loc(self.key.node)?;
-        self.push_local(arr);
-        self.push_local(arr);
-        self.extend([
-            I::I32Const(0),
-            I::ArrayLen,
-            I::StructNew(TY_STR),
-            I::LocalSet(str_out),
-        ]);
-        // Re-order Stack: loc, arr, 0, len — wait above pushed arr twice before ArrayLen! Fix below:
-        let _ = str_out;
-        let out = self.local(ref_concrete(true, TY_STR));
-        self.push_node_loc(self.key.node)?;
-        self.push_local(arr);
-        self.emit(I::I32Const(0));
-        self.push_local(arr);
-        self.extend([I::ArrayLen, I::StructNew(TY_STR), I::LocalSet(out)]);
-        Ok(out)
-    }
-
     pub(crate) fn format_path_member(&mut self, path: u32, member_str: u32) -> Result<u32, String> {
         let dot = self.emit_string_lit(self.key.node, b".")?;
         let p1 = self.str_concat_clean(path, dot)?;
@@ -128,10 +98,24 @@ impl Emitter<'_> {
     pub(crate) fn format_path_index(&mut self, path: u32, idx_i32: u32) -> Result<u32, String> {
         let lb = self.emit_string_lit(self.key.node, b"[")?;
         let rb = self.emit_string_lit(self.key.node, b"]")?;
-        self.extend([I::LocalGet(idx_i32), I::I64ExtendI32U]);
+        let idx_arr = self.local(ref_concrete(true, TY_BYTES));
+        let idx_s = self.local(ref_concrete(true, TY_STR));
+        self.extend([
+            I::LocalGet(idx_i32),
+            I::I64ExtendI32U,
+            I::Call(self.plan.fn_int_to_bytes),
+            I::LocalSet(idx_arr),
+        ]);
         self.push_node_loc(self.key.node)?;
-        self.emit(I::Call(IMP_INT_TO_STR));
-        let idx_s = self.make_str_from_cast();
+        self.extend([
+            I::LocalGet(idx_arr),
+            I::RefAsNonNull,
+            I::I32Const(0),
+            I::LocalGet(idx_arr),
+            I::ArrayLen,
+            I::StructNew(TY_STR),
+            I::LocalSet(idx_s),
+        ]);
         let p1 = self.str_concat_clean(path, lb)?;
         let p2 = self.str_concat_clean(p1, idx_s)?;
         self.str_concat_clean(p2, rb)
@@ -143,16 +127,19 @@ impl Emitter<'_> {
         self.push_str_slice(a);
         self.push_str_slice(b);
         self.extend([
-            I::Call(IMP_BYTES_CONCAT),
-            I::RefCastNonNull(HeapType::Concrete(TY_BYTES)),
+            I::Call(self.plan.fn_bytes_concat),
             I::LocalSet(arr),
         ]);
         self.push_node_loc(self.key.node)?;
-        self.push_local(arr);
-        self.emit(I::I32Const(0));
-        self.push_local(arr);
-        self.extend([I::ArrayLen, I::StructNew(TY_STR), I::LocalSet(out)]);
-        let _ = Self::str_concat_host;
+        self.extend([
+            I::LocalGet(arr),
+            I::RefAsNonNull,
+            I::I32Const(0),
+            I::LocalGet(arr),
+            I::ArrayLen,
+            I::StructNew(TY_STR),
+            I::LocalSet(out),
+        ]);
         Ok(out)
     }
 

@@ -173,6 +173,7 @@ pub struct Plan {
     pub fn_bytes_eq: u32,
     pub fn_bytes_cmp: u32,
     pub fn_int_to_bytes: u32,
+    pub fn_bytes_concat: u32,
 }
 
 impl Plan {
@@ -211,6 +212,7 @@ impl Plan {
             fn_bytes_eq: 0,
             fn_bytes_cmp: 0,
             fn_int_to_bytes: 0,
+            fn_bytes_concat: 0,
         };
 
         for &sym in executable.globals() {
@@ -473,6 +475,7 @@ impl Plan {
         plan.fn_bytes_eq = helper_base;
         plan.fn_bytes_cmp = helper_base + 1;
         plan.fn_int_to_bytes = helper_base + 2;
+        plan.fn_bytes_concat = helper_base + 3;
 
         Ok(plan)
     }

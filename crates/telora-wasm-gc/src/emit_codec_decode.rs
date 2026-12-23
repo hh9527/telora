@@ -71,6 +71,84 @@ impl Emitter<'_> {
         Ok(tmp)
     }
 
+    /// Inline tag check + payload unwrap for primitive targets (`Int`/`Float`/`String`/`Bytes`/`Bool`).
+    /// Defers error-path string formatting entirely into the cold mismatch branch.
+    fn try_inline_decode_primitive<F>(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+        input: u32,
+        make_err_path: F,
+    ) -> Result<Option<u32>, String>
+    where
+        F: FnOnce(&mut Self) -> Result<u32, String>,
+    {
+        if target == source {
+            return Ok(Some(input));
+        }
+        let kind = &self.mir.types[target.index()].constructor;
+        let expected = match kind {
+            T::Int => "Int",
+            T::Float => "Float",
+            T::String => "String",
+            T::Bytes => "Bytes",
+            T::Bool => "Bool",
+            _ => return Ok(None),
+        };
+        let src_base = self.types.wasm_type(source).unwrap();
+        let variant_names = &self.types.layouts[source.index()].variant_names;
+        if expected == "Bool" {
+            let Some(true_tag) = variant_names.iter().position(|n| n == "True") else {
+                return Ok(None);
+            };
+            let Some(false_tag) = variant_names.iter().position(|n| n == "False") else {
+                return Ok(None);
+            };
+            let tag = self.local(ValType::I32);
+            let out = self.local_val(target);
+            self.push_local(input);
+            self.extend([
+                I::StructGet { struct_type_index: src_base, field_index: 1 },
+                I::LocalTee(tag),
+                I::I32Const(true_tag as i32),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            let t_v = self.scalar_bool(self.key.node, true)?;
+            self.push_local(t_v);
+            self.extend([
+                I::LocalSet(out),
+                I::Else,
+                I::LocalGet(tag),
+                I::I32Const(false_tag as i32),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            let f_v = self.scalar_bool(self.key.node, false)?;
+            self.push_local(f_v);
+            self.extend([I::LocalSet(out), I::Else]);
+            let cpath = make_err_path(self)?;
+            self.codec_decode_reject(cpath, input, source, "expected Bool")?;
+            self.extend([I::End, I::End]);
+            return Ok(Some(out));
+        }
+        let Some(tag_idx) = variant_names.iter().position(|n| n == expected) else {
+            return Ok(None);
+        };
+        self.push_local(input);
+        self.extend([
+            I::StructGet { struct_type_index: src_base, field_index: 1 },
+            I::I32Const(tag_idx as i32),
+            I::I32Ne,
+            I::If(BlockType::Empty),
+        ]);
+        let cpath = make_err_path(self)?;
+        self.codec_decode_reject(cpath, input, source, &format!("expected {expected}"))?;
+        self.emit(I::End);
+        let payload = self.enum_payload(source, tag_idx as u32, input)?;
+        Ok(Some(payload))
+    }
+
     pub(crate) fn propagate_decode_null(&mut self, val: u32) -> Result<(), String> {
         let ret = self.current_return_valtype()?;
         self.push_local_raw(val);
@@ -232,12 +310,15 @@ impl Emitter<'_> {
         )?;
         self.emit(I::End);
 
+        let a_back_arr = self.local(ref_concrete(true, a_back));
+        self.push_local(arr_val);
+        self.emit(I::StructGet { struct_type_index: a_view, field_index: 1 });
+        self.emit(I::LocalSet(a_back_arr));
         let mut decoded = Vec::with_capacity(ftypes.len());
         for (i, fty) in ftypes.into_iter().enumerate() {
             let elem = self.local_val(source);
-            self.push_local(arr_val);
+            self.push_local(a_back_arr);
             self.extend([
-                I::StructGet { struct_type_index: a_view, field_index: 1 },
                 I::LocalGet(start),
                 I::I32Const(i as i32),
                 I::I32Add,
@@ -245,11 +326,21 @@ impl Emitter<'_> {
                 I::RefAsNonNull,
                 I::LocalSet(elem),
             ]);
-            let i_loc = self.local(ValType::I32);
-            self.extend([I::I32Const(i as i32), I::LocalSet(i_loc)]);
-            let cpath = self.format_path_index(path, i_loc)?;
-            let dv = self.codec_decode_call(source, fty, cpath, elem)?;
-            self.propagate_decode_null(dv)?;
+            let dv = match self.try_inline_decode_primitive(source, fty, elem, |this| {
+                let i_loc = this.local(ValType::I32);
+                this.extend([I::I32Const(i as i32), I::LocalSet(i_loc)]);
+                this.format_path_index(path, i_loc)
+            })? {
+                Some(v) => v,
+                None => {
+                    let i_loc = self.local(ValType::I32);
+                    self.extend([I::I32Const(i as i32), I::LocalSet(i_loc)]);
+                    let cpath = self.format_path_index(path, i_loc)?;
+                    let v = self.codec_decode_call(source, fty, cpath, elem)?;
+                    self.propagate_decode_null(v)?;
+                    v
+                }
+            };
             decoded.push(dv);
         }
         self.build_struct_from_locals(self.key.node, target, &decoded)
@@ -297,6 +388,10 @@ impl Emitter<'_> {
         self.extend([I::LocalGet(start), I::I32Sub, I::LocalSet(len)]);
 
         let out_back = self.local(ref_concrete(true, d_back));
+        let a_back_arr = self.local(ref_concrete(true, a_back));
+        self.push_local(arr_val);
+        self.emit(I::StructGet { struct_type_index: a_view, field_index: 1 });
+        self.emit(I::LocalSet(a_back_arr));
         self.extend([I::LocalGet(len), I::ArrayNewDefault(d_back), I::LocalSet(out_back)]);
         let i = self.local(ValType::I32);
         let item = self.local_val(source);
@@ -310,9 +405,8 @@ impl Emitter<'_> {
             I::I32GeU,
             I::BrIf(1),
         ]);
-        self.push_local(arr_val);
+        self.push_local(a_back_arr);
         self.extend([
-            I::StructGet { struct_type_index: a_view, field_index: 1 },
             I::LocalGet(start),
             I::LocalGet(i),
             I::I32Add,
@@ -320,9 +414,17 @@ impl Emitter<'_> {
             I::RefAsNonNull,
             I::LocalSet(item),
         ]);
-        let cpath = self.format_path_index(path, i)?;
-        let dv = self.codec_decode_call(source, elem_ty, cpath, item)?;
-        self.propagate_decode_null(dv)?;
+        let dv = match self.try_inline_decode_primitive(source, elem_ty, item, |this| {
+            this.format_path_index(path, i)
+        })? {
+            Some(v) => v,
+            None => {
+                let cpath = self.format_path_index(path, i)?;
+                let v = self.codec_decode_call(source, elem_ty, cpath, item)?;
+                self.propagate_decode_null(v)?;
+                v
+            }
+        };
         self.push_local(out_back);
         self.emit(I::LocalGet(i));
         self.push_local(dv);
@@ -411,6 +513,10 @@ impl Emitter<'_> {
         let i = self.local(ValType::I32);
         let k_s = self.local(ref_concrete(true, TY_STR));
         let v_s = self.local_val(source);
+        let s_varr_l = self.local(ref_concrete(true, s_varr));
+        self.push_local(obj_val);
+        self.emit(I::StructGet { struct_type_index: s_dict, field_index: 2 });
+        self.emit(I::LocalSet(s_varr_l));
         self.extend([
             I::I32Const(0),
             I::LocalSet(i),
@@ -423,17 +529,24 @@ impl Emitter<'_> {
         ]);
         self.push_local(dk);
         self.extend([I::LocalGet(i), I::ArrayGet(d_karr), I::RefAsNonNull, I::LocalSet(k_s)]);
-        self.push_local(obj_val);
+        self.push_local(s_varr_l);
         self.extend([
-            I::StructGet { struct_type_index: s_dict, field_index: 2 },
             I::LocalGet(i),
             I::ArrayGet(s_varr),
             I::RefAsNonNull,
             I::LocalSet(v_s),
         ]);
-        let cpath = self.format_path_member(path, k_s)?;
-        let dec = self.codec_decode_call(source, elem_ty, cpath, v_s)?;
-        self.propagate_decode_null(dec)?;
+        let dec = match self.try_inline_decode_primitive(source, elem_ty, v_s, |this| {
+            this.format_path_member(path, k_s)
+        })? {
+            Some(v) => v,
+            None => {
+                let cpath = self.format_path_member(path, k_s)?;
+                let v = self.codec_decode_call(source, elem_ty, cpath, v_s)?;
+                self.propagate_decode_null(v)?;
+                v
+            }
+        };
         self.push_local(dv);
         self.emit(I::LocalGet(i));
         self.push_local(dec);
@@ -570,15 +683,36 @@ impl Emitter<'_> {
             lookups.push((fty, k, found));
         }
 
-        // 1. Reject unknown input fields
+        // 1. Reject unknown input fields (skipped when matched == dict len since keys are unique).
         let len = self.local(ValType::I32);
+        let matched = self.local(ValType::I32);
         let cursor = self.local(ValType::I32);
         let key = self.local(ref_concrete(true, TY_STR));
         let known = self.local(ValType::I32);
+        let dict_karr = self.local(ref_concrete(true, s_karr));
+        self.extend([I::I32Const(0), I::LocalSet(matched)]);
+        for &(_, _, found) in &lookups {
+            self.push_local_raw(found);
+            self.extend([
+                I::RefIsNull,
+                I::I32Eqz,
+                I::LocalGet(matched),
+                I::I32Add,
+                I::LocalSet(matched),
+            ]);
+        }
         self.push_local(dict);
         self.extend([
             I::StructGet { struct_type_index: s_dict, field_index: 3 },
-            I::LocalSet(len),
+            I::LocalTee(len),
+            I::LocalGet(matched),
+            I::I32Ne,
+            I::If(BlockType::Empty),
+        ]);
+        self.push_local(dict);
+        self.extend([
+            I::StructGet { struct_type_index: s_dict, field_index: 1 },
+            I::LocalSet(dict_karr),
             I::I32Const(0),
             I::LocalSet(cursor),
             I::Block(BlockType::Empty),
@@ -588,9 +722,8 @@ impl Emitter<'_> {
             I::I32GeU,
             I::BrIf(1),
         ]);
-        self.push_local(dict);
+        self.push_local(dict_karr);
         self.extend([
-            I::StructGet { struct_type_index: s_dict, field_index: 1 },
             I::LocalGet(cursor),
             I::ArrayGet(s_karr),
             I::RefAsNonNull,
@@ -629,6 +762,7 @@ impl Emitter<'_> {
             I::Br(0),
             I::End,
             I::End,
+            I::End,
         ]);
 
         // 2. Reject missing required fields (Option fields default to Value.None)
@@ -653,9 +787,17 @@ impl Emitter<'_> {
                 self.push_local_raw(absent);
                 self.extend([I::LocalSet(found), I::End]);
             }
-            let cpath = self.format_path_member(path, key)?;
-            let dv = self.codec_decode_call(source, fty, cpath, found)?;
-            self.propagate_decode_null(dv)?;
+            let dv = match self.try_inline_decode_primitive(source, fty, found, |this| {
+                this.format_path_member(path, key)
+            })? {
+                Some(v) => v,
+                None => {
+                    let cpath = self.format_path_member(path, key)?;
+                    let v = self.codec_decode_call(source, fty, cpath, found)?;
+                    self.propagate_decode_null(v)?;
+                    v
+                }
+            };
             decoded.push(dv);
         }
         let rec = self.build_struct_from_locals(self.key.node, target, &decoded)?;

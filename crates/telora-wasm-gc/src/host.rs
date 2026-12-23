@@ -295,6 +295,13 @@ pub fn alloc_byte_array_ref(
     bytes: &[u8],
 ) -> wasmtime::Result<Rooted<ArrayRef>> {
     let pre = Arc::clone(&store.as_context().data().host_pres.as_ref().unwrap().bytes_arr);
+    if bytes.len() <= 64 {
+        let mut buf: [Val; 64] = [const { Val::I32(0) }; 64];
+        for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = Val::I32(i32::from(b));
+        }
+        return ArrayRef::new_fixed(store.as_context_mut(), &pre, &buf[..bytes.len()]);
+    }
     let elems: Vec<Val> = bytes.iter().map(|&b| Val::I32(i32::from(b))).collect();
     ArrayRef::new_fixed(store.as_context_mut(), &pre, &elems)
 }
@@ -1060,16 +1067,11 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         "telora_host",
         "regex_is_match",
         |mut caller: Caller<'_, StoreState>, id: i32, arr: Rooted<ArrayRef>, s: i32, e: i32| -> wasmtime::Result<i32> {
-            let bytes = read_bytes_slice(&mut caller, &arr, s, e)?;
-            charge_fuel(&mut caller, bytes.len() as u64 / 2)?;
-            let text = core::str::from_utf8(&bytes)?;
-            Ok(i32::from(
-                caller
-                    .data()
-                    .regexes
-                    .get(id as usize)
-                    .is_some_and(|re| re.is_match(text)),
-            ))
+            crate::host_json_fast::with_bytes_slice(&mut caller, &arr, s, e, |caller, bytes| {
+                charge_fuel(caller, bytes.len() as u64 / 2)?;
+                let text = core::str::from_utf8(bytes)?;
+                Ok(i32::from(caller.data().regexes.get(id as usize).is_some_and(|re| re.is_match(text))))
+            })
         },
     )?;
 

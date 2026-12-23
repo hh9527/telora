@@ -19,6 +19,7 @@ pub mod host;
 pub mod host_abi;
 pub mod host_encode;
 pub mod host_json;
+mod host_json_fast;
 pub mod host_util;
 pub mod js_trampolines;
 pub mod json_text;

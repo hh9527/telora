@@ -2,7 +2,7 @@
 use crate::{
     host::{
         StoreState, alloc_bytes_val_ref, alloc_float_ref, alloc_int_ref, alloc_str_ref,
-        charge_fuel, read_bytes_slice, read_str_ref,
+        charge_fuel, read_str_ref,
     },
     json_text::Writer,
     loc,
@@ -816,17 +816,23 @@ pub fn data_parse_impl(
             return Ok(None);
         }
     };
-    let bytes = read_bytes_slice(&mut caller, &arr, start, end)?;
-    charge_fuel(&mut caller, (bytes.len() as u64).max(16))?;
-    match parse_data_bytes_to_value_ref(&mut caller, format, &bytes, source_name, None, fallback)? {
-        Ok(root) => Ok(Some(root)),
-        Err(msg) => {
-            caller
-                .data_mut()
-                .record_json_blame(format!("{prefix}: {msg}"), call_loc, fallback);
-            Ok(None)
+    crate::host_json_fast::with_bytes_slice(&mut caller, &arr, start, end, |caller, bytes| {
+        charge_fuel(caller, (bytes.len() as u64).max(16))?;
+        if matches!(format, Format::Json)
+            && let Some(root) = crate::host_json_fast::try_fast_parse_json_to_value_ref(&mut *caller, bytes, fallback)?
+        {
+            return Ok(Some(root));
         }
-    }
+        match parse_data_bytes_to_value_ref(&mut *caller, format, bytes, source_name, None, fallback)? {
+            Ok(root) => Ok(Some(root)),
+            Err(msg) => {
+                caller
+                    .data_mut()
+                    .record_json_blame(format!("{prefix}: {msg}"), call_loc, fallback);
+                Ok(None)
+            }
+        }
+    })
 }
 
 pub fn stringify_value_ref(

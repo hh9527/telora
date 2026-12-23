@@ -12,12 +12,13 @@ pub(crate) struct InternalHelper {
     pub func: Function,
 }
 
-/// Returns `[bytes_eq, bytes_cmp, int_to_bytes]` in fixed order matching `Plan`.
-pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelper; 3] {
+/// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat]` in fixed order matching `Plan`.
+pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelper; 4] {
     [
         build_bytes_eq(types),
         build_bytes_cmp(types),
         build_int_to_bytes(types),
+        build_bytes_concat(types),
     ]
 }
 
@@ -283,6 +284,60 @@ fn build_int_to_bytes(types: &mut TypeRegistry) -> InternalHelper {
     f.instruction(&I::End);
 
     f.instruction(&I::LocalGet(7));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
+}
+
+// (a: (ref null $TY_BYTES), as: i32, ae: i32, b: (ref null $TY_BYTES), bs: i32, be: i32) -> (ref $TY_BYTES)
+fn build_bytes_concat(types: &mut TypeRegistry) -> InternalHelper {
+    let b_ref = ref_concrete(true, TY_BYTES);
+    let out_ty = ref_concrete(false, TY_BYTES);
+    let ty_idx = types.alloc_fn_type(
+        vec![
+            b_ref,
+            ValType::I32,
+            ValType::I32,
+            b_ref,
+            ValType::I32,
+            ValType::I32,
+        ],
+        vec![out_ty],
+    );
+    // locals: 6 = len_a, 7 = len_b, 8 = out
+    let mut f = Function::new([(2, ValType::I32), (1, b_ref)]);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(6));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(7));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::ArrayNewDefault(TY_BYTES));
+    f.instruction(&I::LocalSet(8));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::ArrayCopy {
+        array_type_index_dst: TY_BYTES,
+        array_type_index_src: TY_BYTES,
+    });
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::ArrayCopy {
+        array_type_index_dst: TY_BYTES,
+        array_type_index_src: TY_BYTES,
+    });
+    f.instruction(&I::LocalGet(8));
     f.instruction(&I::RefAsNonNull);
     f.instruction(&I::End);
     InternalHelper { ty_idx, func: f }
