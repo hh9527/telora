@@ -222,3 +222,46 @@ fn recovery_fixtures_are_lossless_and_preserve_following_bindings() {
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     assert_eq!(reconstruct(&parsed.syntax, &text), text);
 }
+
+#[test]
+fn contextual_keywords_work_as_identifiers_without_breaking_syntax() {
+    let cases = [
+        "type Foo = struct { name: String, type: Int };",
+        "def a = { name: \"x\", type: 1 };",
+        "def b = { type };",
+        "def f = fn(trait) { trait.relation };",
+        "def g = fn(x) { type == 1 };",
+        "def h = fn(x: Int) -> Int { let r = x.type; r };",
+        "def sig: Fn(Int) -> Int = fn(x) { x };",
+        "def p = match v { { type: t } => t };",
+    ];
+    for src in cases {
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty(), "errors for {src:?}: {:?}", parsed.errors);
+        assert_eq!(reconstruct(&parsed.syntax, src), src);
+    }
+
+    // Verify `T.type` still parses as MetadataSuffix.
+    let meta = parse("def m = T.type;");
+    assert!(meta.errors.is_empty(), "{:?}", meta.errors);
+    let mut found_meta = false;
+    for i in 0..meta.syntax.node_count() {
+        if meta.syntax.match_rule(NodeRef(i), Rule::MetadataSuffix) {
+            found_meta = true;
+            break;
+        }
+    }
+    assert!(found_meta, "expected MetadataSuffix for T.type");
+
+    // Verify `Fn(Int) -> Int` still parses as FunctionContract.
+    let fnc = parse("def sig: Fn(Int) -> Int = fn(x) { x };");
+    assert!(fnc.errors.is_empty(), "{:?}", fnc.errors);
+    let mut found_fn_contract = false;
+    for i in 0..fnc.syntax.node_count() {
+        if fnc.syntax.match_rule(NodeRef(i), Rule::FunctionContract) {
+            found_fn_contract = true;
+            break;
+        }
+    }
+    assert!(found_fn_contract, "expected FunctionContract for Fn(Int) -> Int");
+}

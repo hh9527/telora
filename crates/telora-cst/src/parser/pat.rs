@@ -1,5 +1,5 @@
 //! Pattern parsing (identifier, literal, constructor, tuple, struct).
-use super::{Frame, Parser};
+use super::{Frame, Parser, is_ident_token};
 use crate::{Rule, Token};
 
 impl Parser<'_> {
@@ -11,13 +11,13 @@ impl Parser<'_> {
                     self.bump();
                     self.builder.finish();
                 }
-                Token::Identifier => {
+                tok if is_ident_token(tok) => {
                     if self.nth(1) == Token::DoubleColon {
                         self.builder.start(Rule::ConstructorPattern);
                         self.builder.start(Rule::StaticPath);
-                        self.bump();
+                        self.bump_ident();
                         while self.eat(Token::DoubleColon) {
-                            if !self.eat(Token::Identifier) {
+                            if !self.eat_ident() {
                                 self.err_here("invalid syntax, expected identifier");
                                 break;
                             }
@@ -31,9 +31,9 @@ impl Parser<'_> {
                         }
                     } else if self.nth(1) == Token::Dot {
                         self.builder.start(Rule::ConstructorPattern);
-                        self.bump();
+                        self.bump_ident();
                         while self.eat(Token::Dot) {
-                            if !self.eat(Token::Identifier) {
+                            if !self.eat_ident() {
                                 self.err_here("invalid syntax, expected identifier");
                                 break;
                             }
@@ -46,13 +46,13 @@ impl Parser<'_> {
                         }
                     } else if self.nth(1) == Token::LParen {
                         self.builder.start(Rule::ConstructorPattern);
-                        self.bump();
+                        self.bump_ident();
                         self.bump(); // (
                         self.stack.push(Frame::EnumVariantAfterLParen);
                         self.stack.push(Frame::Pattern);
                     } else {
                         self.builder.start(Rule::IdentifierPattern);
-                        self.bump();
+                        self.bump_ident();
                         self.builder.finish();
                     }
                 }
@@ -129,7 +129,7 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::StructPatternField);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 self.stack.push(Frame::StructPatFields { first: false });
                 if self.eat(Token::Colon) {
                     self.stack.push(Frame::Finish); // StructPatternField

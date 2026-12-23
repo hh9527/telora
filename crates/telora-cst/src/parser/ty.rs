@@ -1,5 +1,5 @@
 //! Type schemes, type parameters, trait bounds, and contracts.
-use super::{Frame, Parser};
+use super::{Frame, Parser, is_ident_token};
 use crate::{Rule, Token};
 
 impl Parser<'_> {
@@ -41,7 +41,7 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::TypeParameter);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 self.stack.push(Frame::TypeParams { first: false });
                 if self.eat(Token::Colon) {
                     self.stack.push(Frame::TraitBounds { first: true });
@@ -61,23 +61,32 @@ impl Parser<'_> {
                 self.stack.push(Frame::Contract);
             }
             Frame::Contract => match self.current() {
-                Token::Identifier => {
+                Token::FunctionType => {
+                    self.builder.start(Rule::FunctionContract);
+                    self.bump(); // Fn
+                    self.expect(Token::LParen);
+                    self.stack.push(Frame::FnContractAfterParams {
+                        allow_missing_arrow: false,
+                    });
+                    self.stack.push(Frame::FnContractParams { first: true });
+                }
+                tok if is_ident_token(tok) => {
                     self.builder.start(Rule::ContractExpr);
                     self.builder.start(Rule::ContractPath);
                     if self.nth(1) == Token::DoubleColon {
                         self.builder.start(Rule::StaticPath);
-                        self.bump();
+                        self.bump_ident();
                         while self.eat(Token::DoubleColon) {
-                            if !self.eat(Token::Identifier) {
+                            if !self.eat_ident() {
                                 self.err_here("invalid syntax, expected identifier");
                                 break;
                             }
                         }
                         self.builder.finish(); // StaticPath
                     } else {
-                        self.bump();
+                        self.bump_ident();
                         while self.eat(Token::Dot) {
-                            if !self.eat(Token::Identifier) {
+                            if !self.eat_ident() {
                                 self.err_here("invalid syntax, expected identifier");
                                 break;
                             }
@@ -89,15 +98,6 @@ impl Parser<'_> {
                     } else {
                         self.builder.finish(); // ContractExpr
                     }
-                }
-                Token::FunctionType => {
-                    self.builder.start(Rule::FunctionContract);
-                    self.bump(); // Fn
-                    self.expect(Token::LParen);
-                    self.stack.push(Frame::FnContractAfterParams {
-                        allow_missing_arrow: false,
-                    });
-                    self.stack.push(Frame::FnContractParams { first: true });
                 }
                 Token::LParen => {
                     self.builder.start(Rule::UnitContract);

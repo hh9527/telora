@@ -1,5 +1,5 @@
 //! Iterative Pratt expression parser + postfix chains + primaries (O(1) stack on long chains).
-use super::{Frame, Parser};
+use super::{Frame, Parser, is_ident_token, is_non_primary_keyword};
 use crate::{Rule, Token};
 
 /// Left/right binding powers matching `tree-sitter-telora/grammar.js`.
@@ -64,7 +64,7 @@ impl Parser<'_> {
                     if prev_was_splice && tok == Token::DoubleColon && min_bp <= 21 {
                         cp = self.builder.start_at(cp, Rule::SplicePathExpr);
                         self.bump(); // ::
-                        self.expect(Token::Identifier);
+                        self.expect_ident();
                         self.builder.finish();
                         prev_was_splice = false;
                         continue;
@@ -198,27 +198,6 @@ impl Parser<'_> {
                 self.builder.finish(); // SectionExpr
             }
             Frame::DotSuffix => match self.current() {
-                Token::Identifier => {
-                    if self.nth(1) == Token::Bang && self.nth(2) == Token::LParen {
-                        self.builder.start(Rule::PostfixIntrinsicSuffix);
-                        self.bump(); // ident
-                        self.bump(); // !
-                        self.builder.start(Rule::Arguments);
-                        self.bump(); // (
-                        self.stack.push(Frame::Finish); // DotPostfixExpr
-                        self.stack.push(Frame::Finish); // PostfixIntrinsicSuffix
-                        self.stack.push(Frame::ArgsList {
-                            first: true,
-                            allow_splice_spread: true,
-                            close: Token::RParen,
-                        });
-                    } else {
-                        self.builder.start(Rule::ProjectionSuffix);
-                        self.bump();
-                        self.builder.finish(); // ProjectionSuffix
-                        self.builder.finish(); // DotPostfixExpr
-                    }
-                }
                 Token::Int => {
                     // Tree-sitter omits Rule::IntExpr wrapper inside ProjectionSuffix.
                     self.builder.start(Rule::ProjectionSuffix);
@@ -231,6 +210,27 @@ impl Parser<'_> {
                     self.bump();
                     self.builder.finish(); // MetadataSuffix
                     self.builder.finish(); // DotPostfixExpr
+                }
+                tok if is_ident_token(tok) => {
+                    if self.nth(1) == Token::Bang && self.nth(2) == Token::LParen {
+                        self.builder.start(Rule::PostfixIntrinsicSuffix);
+                        self.bump_ident(); // ident
+                        self.bump(); // !
+                        self.builder.start(Rule::Arguments);
+                        self.bump(); // (
+                        self.stack.push(Frame::Finish); // DotPostfixExpr
+                        self.stack.push(Frame::Finish); // PostfixIntrinsicSuffix
+                        self.stack.push(Frame::ArgsList {
+                            first: true,
+                            allow_splice_spread: true,
+                            close: Token::RParen,
+                        });
+                    } else {
+                        self.builder.start(Rule::ProjectionSuffix);
+                        self.bump_ident();
+                        self.builder.finish(); // ProjectionSuffix
+                        self.builder.finish(); // DotPostfixExpr
+                    }
                 }
                 Token::LBrace => {
                     self.builder.start(Rule::FieldProjectionSuffix);
@@ -269,9 +269,9 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::FieldProjectionEntry);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 if self.eat(Token::As) {
-                    self.expect(Token::Identifier);
+                    self.expect_ident();
                 }
                 self.builder.finish();
                 self.stack.push(Frame::FieldProjEntries { first: false });
@@ -469,8 +469,8 @@ impl Parser<'_> {
                     self.stack.push(Frame::DecoratorAfterAt);
                     return;
                 }
-                if self.at(Token::Identifier) {
-                    self.bump();
+                if self.at_ident() {
+                    self.bump_ident();
                     if self.eat(Token::Colon) {
                         self.stack.push(Frame::DictFieldAfterColon);
                         self.stack.push(Frame::Expr { min_bp: 0 });
@@ -547,7 +547,7 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::Parameter);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 self.stack.push(Frame::ParamsList { first: false });
                 if self.eat(Token::Colon) {
                     self.stack.push(Frame::ParamAfterName);
@@ -757,10 +757,10 @@ impl Parser<'_> {
                 self.stack.push(Frame::Finish); // StringExpr
                 self.stack.push(Frame::ConcatParts);
             }
-            Token::Identifier => {
+            tok if tok == Token::Identifier || is_non_primary_keyword(tok) => {
                 if self.nth(1) == Token::Bang && self.nth(2) == Token::LParen {
                     self.builder.start(Rule::NamedIntrinsic);
-                    self.bump(); // ident
+                    self.bump_ident(); // ident
                     self.bump(); // !
                     self.bump(); // (
                     self.stack.push(Frame::ArgsList {
@@ -771,9 +771,9 @@ impl Parser<'_> {
                 } else if self.nth(1) == Token::DoubleColon {
                     self.builder.start(Rule::StaticPathExpr);
                     self.builder.start(Rule::StaticPath);
-                    self.bump(); // ident
+                    self.bump_ident(); // ident
                     while self.eat(Token::DoubleColon) {
-                        if !self.eat(Token::Identifier) {
+                        if !self.eat_ident() {
                             self.err_here("invalid syntax, expected identifier");
                             break;
                         }
@@ -782,7 +782,7 @@ impl Parser<'_> {
                     self.builder.finish(); // StaticPathExpr
                 } else {
                     self.builder.start(Rule::VariableExpr);
-                    self.bump();
+                    self.bump_ident();
                     self.builder.finish();
                 }
             }

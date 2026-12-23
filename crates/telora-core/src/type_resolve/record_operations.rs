@@ -10,7 +10,9 @@ impl Solver<'_> {
         let mut named = false;
         let mut items = vec![];
         for field in self.children(node, Role::Field) {
-            let value = self.child(field, Role::Value).unwrap();
+            let Some(value) = self.child(field, Role::Value) else {
+                return None;
+            };
             if let Some(name) = self.child(field, Role::Name) {
                 let HirKind::Name(name) = &self.mir.hir[name.index()].kind else {
                     unreachable!()
@@ -253,7 +255,9 @@ impl Solver<'_> {
                 {
                     for field in self.children(node, Role::Field) {
                         if self.child(field, Role::Name).is_none() {
-                            let value = self.child(field, Role::Value).unwrap();
+                            let Some(value) = self.child(field, Role::Value) else {
+                                continue;
+                            };
                             if self.term(value.ty()).is_some_and(|term| {
                                 matches!(term.constructor, TypeConstructor::Record(_))
                             }) {

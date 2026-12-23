@@ -1,5 +1,5 @@
 //! Binding, declaration, module/block body, and decorator parsing.
-use super::{Frame, Parser};
+use super::{Frame, Parser, is_ident_token};
 use crate::{Rule, Token};
 
 impl Parser<'_> {
@@ -111,8 +111,8 @@ impl Parser<'_> {
                         self.bump();
                         let simple = is_pub || self.let_lhs_is_simple();
                         if simple {
-                            if self.at(Token::Identifier) {
-                                self.bump();
+                            if self.at_ident() {
+                                self.bump_ident();
                             }
                             self.stack.push(Frame::LetAfterName {
                                 cp,
@@ -129,12 +129,12 @@ impl Parser<'_> {
                     Token::Identifier
                         if self.nth_text(0) == "decl"
                             && (is_pub
-                                || (self.nth(1) == Token::Identifier
+                                || (is_ident_token(self.nth(1))
                                     && self.nth(2) == Token::Colon)) =>
                     {
                         self.builder.complete_at(cp, Rule::DeclBinding);
                         self.bump_as(Token::Decl);
-                        self.expect(Token::Identifier);
+                        self.expect_ident();
                         self.expect(Token::Colon);
                         self.stack.push(Frame::DeclAfterColon);
                         self.stack.push(Frame::TypeScheme);
@@ -142,7 +142,7 @@ impl Parser<'_> {
                     Token::Def => {
                         self.builder.complete_at(cp, Rule::DefBinding);
                         self.bump();
-                        self.expect(Token::Identifier);
+                        self.expect_ident();
                         self.stack.push(Frame::DefAfterName);
                     }
                     Token::Native => {
@@ -150,14 +150,14 @@ impl Parser<'_> {
                         if self.at(Token::Type) {
                             self.builder.complete_at(cp, Rule::NativeTypeBinding);
                             self.bump();
-                            self.expect(Token::Identifier);
+                            self.expect_ident();
                             self.expect(Token::At);
                             self.expect(Token::Int);
                             self.expect(Token::Semicolon);
                             self.builder.finish();
                         } else {
                             self.builder.complete_at(cp, Rule::NativeBinding);
-                            self.expect(Token::Identifier);
+                            self.expect_ident();
                             self.expect(Token::Colon);
                             self.stack.push(Frame::DeclAfterColon);
                             self.stack.push(Frame::TypeScheme);
@@ -170,7 +170,7 @@ impl Parser<'_> {
                     Token::Trait => {
                         self.builder.complete_at(cp, Rule::TraitBinding);
                         self.bump();
-                        self.expect(Token::Identifier);
+                        self.expect_ident();
                         self.expect(Token::LBrace);
                         self.stack.push(Frame::TraitMembers { first: true });
                     }
@@ -191,15 +191,15 @@ impl Parser<'_> {
                     Token::Mod if is_module => {
                         self.builder.complete_at(cp, Rule::ModuleDeclaration);
                         self.bump();
-                        if self.at(Token::Identifier) {
-                            self.bump();
+                        if self.at_ident() {
+                            self.bump_ident();
                         }
                         self.expect(Token::Semicolon);
                         self.builder.finish();
                     }
                     Token::Identifier
                         if self.nth_text(0) == "use"
-                            && (is_pub || self.nth(1) == Token::Identifier) =>
+                            && (is_pub || is_ident_token(self.nth(1))) =>
                     {
                         self.builder.complete_at(cp, Rule::UseBinding);
                         self.bump_as(Token::Use);
@@ -210,15 +210,13 @@ impl Parser<'_> {
                         if is_module
                             && self.nth_text(0) == "data"
                             && (is_pub
-                                || matches!(
-                                    self.nth(1),
-                                    Token::Identifier | Token::Colon | Token::Equal
-                                )) =>
+                                || is_ident_token(self.nth(1))
+                                || matches!(self.nth(1), Token::Colon | Token::Equal)) =>
                     {
                         self.builder.complete_at(cp, Rule::DataBinding);
                         self.bump_as(Token::Data);
-                        if self.at(Token::Identifier) {
-                            self.bump();
+                        if self.at_ident() {
+                            self.bump_ident();
                         }
                         if self.eat(Token::Colon) {
                             self.stack.push(Frame::DataAfterEq);
@@ -410,7 +408,7 @@ impl Parser<'_> {
                     self.start_decorator();
                     return;
                 }
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 self.expect(Token::Colon);
                 self.stack.push(Frame::Finish); // StructInitializerField
                 self.stack.push(Frame::Expr { min_bp: 0 });
@@ -528,7 +526,7 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::ImplMember);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 self.expect(Token::Colon);
                 self.stack.push(Frame::ImplMembers { first: false });
                 self.stack.push(Frame::ImplMemberAfterColon);
@@ -539,9 +537,9 @@ impl Parser<'_> {
             }
             Frame::DecoratorAfterAt => {
                 self.builder.start(Rule::DecoratorPath);
-                if self.eat(Token::Identifier) {
+                if self.eat_ident() {
                     while self.eat(Token::DoubleColon) {
-                        if !self.eat(Token::Identifier) {
+                        if !self.eat_ident() {
                             self.err_here("invalid syntax, expected identifier");
                             break;
                         }
@@ -574,7 +572,7 @@ impl Parser<'_> {
                     self.stack.push(Frame::UseItems { first: true });
                 } else {
                     if self.eat(Token::As) {
-                        self.expect(Token::Identifier);
+                        self.expect_ident();
                     }
                     self.expect(Token::Semicolon);
                     self.builder.finish(); // UseBinding
@@ -600,9 +598,9 @@ impl Parser<'_> {
                     return;
                 }
                 self.builder.start(Rule::UseItem);
-                self.expect(Token::Identifier);
+                self.expect_ident();
                 if self.eat(Token::As) {
-                    self.expect(Token::Identifier);
+                    self.expect_ident();
                 }
                 self.builder.finish(); // UseItem
                 self.stack.push(Frame::UseItems { first: false });
@@ -656,9 +654,9 @@ impl Parser<'_> {
         let mut k = 0usize;
         while self.nth(k) == Token::At {
             k += 1;
-            if self.nth(k) == Token::Identifier {
+            if is_ident_token(self.nth(k)) {
                 k += 1;
-                while self.nth(k) == Token::DoubleColon && self.nth(k + 1) == Token::Identifier {
+                while self.nth(k) == Token::DoubleColon && is_ident_token(self.nth(k + 1)) {
                     k += 2;
                 }
             }
@@ -693,21 +691,19 @@ impl Parser<'_> {
 
     fn finish_type_binding_start(&mut self) {
         self.bump(); // type
-        self.expect(Token::Identifier);
+        self.expect_ident();
         self.stack.push(Frame::TypeAfterName);
     }
 
     fn finish_trait_binding_start(&mut self) {
         self.bump(); // trait
-        self.expect(Token::Identifier);
+        self.expect_ident();
         self.expect(Token::LBrace);
         self.stack.push(Frame::TraitMembers { first: true });
     }
 
     fn finish_enum_variant_after_decorators(&mut self) {
-        if self.at(Token::FunctionType) {
-            self.bump_as(Token::Identifier);
-        } else if !self.eat(Token::Identifier) {
+        if !self.eat_ident() {
             self.err_here("invalid syntax, expected identifier");
         }
         if self.eat(Token::LParen) {
@@ -719,7 +715,7 @@ impl Parser<'_> {
     }
 
     fn finish_trait_member_body(&mut self, has_decorator: bool) {
-        self.expect(Token::Identifier);
+        self.expect_ident();
         if self.eat(Token::Colon) {
             self.stack.push(Frame::Finish); // TraitMember
             if has_decorator && self.at(Token::FunctionType) {
@@ -746,10 +742,10 @@ impl Parser<'_> {
 
     fn parse_use_path(&mut self) {
         self.builder.start(Rule::UsePath);
-        if self.eat(Token::Identifier) {
+        if self.eat_ident() {
             while self.at(Token::DoubleColon) && self.nth(1) != Token::LBrace {
                 self.bump(); // ::
-                if !self.eat(Token::Identifier) {
+                if !self.eat_ident() {
                     self.err_here("invalid syntax, expected identifier");
                     break;
                 }

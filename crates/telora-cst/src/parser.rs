@@ -422,28 +422,70 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn is_binding_start(&self, is_module: bool) -> bool {
         match self.current() {
-            Token::Let
-            | Token::Def
-            | Token::Native
-            | Token::Type
-            | Token::Trait
-            | Token::Impl
-            | Token::At
-            | Token::Pub => true,
-            Token::Mod => is_module,
+            Token::Let => !matches!(
+                self.nth(1),
+                Token::Dot
+                    | Token::RParen
+                    | Token::RBrace
+                    | Token::RBracket
+                    | Token::Comma
+                    | Token::Semicolon
+                    | Token::EqualEqual
+                    | Token::BangEqual
+                    | Token::Plus
+                    | Token::Minus
+                    | Token::Star
+                    | Token::Slash
+                    | Token::AndAnd
+                    | Token::OrOr
+                    | Token::Pipe
+                    | Token::Question
+            ),
+            Token::Def => is_ident_token(self.nth(1)) || matches!(self.nth(1), Token::Colon | Token::Equal),
+            Token::Native => is_ident_token(self.nth(1)),
+            Token::Type => is_ident_token(self.nth(1)),
+            Token::Trait => is_ident_token(self.nth(1)) || self.nth(1) == Token::LBrace,
+            Token::Impl => is_ident_token(self.nth(1)) || self.nth(1) == Token::LParen,
+            Token::Pub => is_ident_token(self.nth(1)),
+            Token::At => true,
+            Token::Mod => is_module && (is_ident_token(self.nth(1)) || self.nth(1) == Token::Semicolon),
             Token::Identifier => match self.nth_text(0) {
-                "use" => self.nth(1) == Token::Identifier,
-                "decl" => self.nth(1) == Token::Identifier && self.nth(2) == Token::Colon,
+                "use" => is_ident_token(self.nth(1)),
+                "decl" => is_ident_token(self.nth(1)) && self.nth(2) == Token::Colon,
                 "data" => {
                     is_module
-                        && matches!(
-                            self.nth(1),
-                            Token::Identifier | Token::Colon | Token::Equal
-                        )
+                        && (is_ident_token(self.nth(1))
+                            || matches!(self.nth(1), Token::Colon | Token::Equal))
                 }
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    pub(crate) fn at_ident(&self) -> bool {
+        is_ident_token(self.current())
+    }
+
+    pub(crate) fn bump_ident(&mut self) -> usize {
+        self.bump_as(Token::Identifier)
+    }
+
+    pub(crate) fn eat_ident(&mut self) -> bool {
+        if self.at_ident() {
+            self.bump_ident();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn expect_ident(&mut self) -> bool {
+        if self.eat_ident() {
+            true
+        } else {
+            self.err_here("invalid syntax, expected identifier");
+            false
         }
     }
 
@@ -470,7 +512,7 @@ impl<'a> Parser<'a> {
                 | Token::Dollar
                 | Token::Minus
                 | Token::Bang
-        )
+        ) || is_non_primary_keyword(self.current())
     }
 
     /// Disambiguate `{ ... }` between `DictExpr` and `Block` (matching `grammar.js`).
@@ -480,7 +522,7 @@ impl<'a> Parser<'a> {
         let t2 = self.nth(2);
         match t1 {
             Token::RBrace | Token::Ellipsis | Token::At => true,
-            Token::Identifier => matches!(t2, Token::Colon | Token::Comma | Token::RBrace),
+            tok if is_ident_token(tok) => matches!(t2, Token::Colon | Token::Comma | Token::RBrace),
             Token::DoubleQuote => self.after_string_is_colon(1),
             Token::RawString => t2 == Token::Colon,
             _ => false,
@@ -529,7 +571,7 @@ impl<'a> Parser<'a> {
     /// True if `let <cur>` starts a simple `ident (: expr)? = ...` binding rather than a pattern.
     pub(crate) fn let_lhs_is_simple(&self) -> bool {
         match self.current() {
-            Token::Identifier => matches!(
+            tok if is_ident_token(tok) => matches!(
                 self.nth(1),
                 Token::Colon | Token::Equal | Token::Semicolon | Token::EOF
             ),
@@ -549,6 +591,55 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+}
+
+pub(crate) fn is_ident_token(tok: Token) -> bool {
+    matches!(
+        tok,
+        Token::Identifier
+            | Token::Let
+            | Token::Decl
+            | Token::Def
+            | Token::Do
+            | Token::Native
+            | Token::For
+            | Token::Type
+            | Token::Trait
+            | Token::Impl
+            | Token::Fn
+            | Token::FunctionType
+            | Token::Interpreter
+            | Token::If
+            | Token::Else
+            | Token::Match
+            | Token::Return
+            | Token::Mod
+            | Token::Pub
+            | Token::Use
+            | Token::Data
+            | Token::Import
+            | Token::As
+            | Token::StructInitializer
+            | Token::EnumInitializer
+            | Token::Json
+            | Token::Yaml
+            | Token::Toml
+    )
+}
+
+pub(crate) fn is_non_primary_keyword(tok: Token) -> bool {
+    is_ident_token(tok)
+        && !matches!(
+            tok,
+            Token::Identifier
+                | Token::Do
+                | Token::Fn
+                | Token::FunctionType
+                | Token::Interpreter
+                | Token::If
+                | Token::Match
+                | Token::Return
+        )
 }
 
 pub(crate) fn token_label(kind: Token) -> &'static str {
