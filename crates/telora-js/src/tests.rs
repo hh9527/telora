@@ -999,7 +999,8 @@ pub use onto::onto::{ DateTimeUtc, Query, Table };
             bundled_data: vec![GcBundledData {
                 symbol: 0,
                 name: "model_foo/rows.json".into(),
-                json_bytes: rows_json.as_bytes().to_vec(),
+                format: telora_wasm_gc::artifact::GcDataFormat::Json,
+                bytes: rows_json.as_bytes().to_vec(),
             }],
         },
     )

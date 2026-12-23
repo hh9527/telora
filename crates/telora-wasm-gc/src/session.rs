@@ -1,9 +1,10 @@
 //! Wasmtime engine, AOT serialization, and deterministic WasmGC evaluation session.
 use crate::{
+    artifact::GcDataFormat,
     codegen::{compile_check, compile_export, compile_service, compile_tests, compile_transient},
     host::{GcDebugEvent, GcRuntimeConfig, StoreState, build_engine, build_linker, new_store},
     host_encode::{TypePres, encode_json_to_anyref},
-    host_json::{extract_value_pres, parse_json_bytes_to_value_ref},
+    host_json::{extract_value_pres, parse_data_bytes_to_value_ref},
     host_util::SourceLines,
     output::{
         GcDiagnostic, GcValue, decode_anyref, decode_diagnostics, gc_value_to_serde_json,
@@ -153,6 +154,7 @@ pub struct GcJsonCallOutcome {
 pub struct GcDataInput<'a> {
     pub symbol: u32,
     pub name: &'a str,
+    pub format: GcDataFormat,
     pub src_id: Option<u32>,
     pub bytes: &'a [u8],
 }
@@ -206,13 +208,23 @@ pub fn inject_data_inputs(
             });
         }
         let mut scope = RootScope::new(&mut *store);
-        let parsed =
-            parse_json_bytes_to_value_ref(&mut scope, input.bytes, input.name, input.src_id, 0)
-                .map_err(|e| format!("WasmGC parse data {:?}: {e}", input.name))?;
+        let parsed = parse_data_bytes_to_value_ref(
+            &mut scope,
+            input.format.to_data_plan(),
+            input.bytes,
+            input.name,
+            input.src_id,
+            0,
+        )
+        .map_err(|e| format!("WasmGC parse data {:?}: {e}", input.name))?;
         let val = match parsed {
             Ok(v) => v,
             Err(msg) => {
-                return Err(format!("invalid JSON data source {:?}: {msg}", input.name));
+                return Err(format!(
+                    "invalid {} data source {:?}: {msg}",
+                    input.format.label(),
+                    input.name
+                ));
             }
         };
         let mut res = [Val::I32(0)];

@@ -157,7 +157,8 @@ pub type MainService = struct {
     let bundled = vec![GcBundledData {
         symbol: cfg_sym,
         name: "app/cfg.json".into(),
-        json_bytes: br#"{"scale":10}"#.to_vec(),
+        format: crate::artifact::GcDataFormat::Json,
+        bytes: br#"{"scale":10}"#.to_vec(),
     }];
     let with_data = attach_data(&wasm, &bundled).unwrap();
     let published = finish_publication(
@@ -262,4 +263,76 @@ pub type MainService = struct {
         }),
         "expected <input> 42..57 in {locs:?}"
     );
+}
+
+#[test]
+fn transform_service_accepts_yaml_data_and_toml_source() {
+    let src = r#"
+use std::transform_service as service;
+use std::codec as codec;
+use std::value::{ Value };
+data cfg = import(yaml) "./cfg.yaml";
+
+type Cfg = struct { scale: Int };
+type Weights = struct { bias: Int };
+
+@service::ServiceSources::source("weights")
+type Adder = struct { scale: Int, bias: Int };
+
+impl service::TransformService for Adder {
+    init: fn(ctx) {
+        let c = codec::decode@[(Cfg)](cfg).unwrap!();
+        let w = codec::decode@[(Weights)](ctx.sources["weights"]).unwrap!();
+        { scale: c.scale, bias: w.bias }.ty!(Self)
+    },
+    transform: fn(self, input) {
+        let n = codec::decode@[(Int)](input).unwrap!();
+        Value::Int(n * self.scale + self.bias)
+    },
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("calc")
+    calc: Adder,
+};
+"#;
+    let wasm = compile_transform_service(src, Some("app/cfg.yaml"));
+    let cfg_sym = read_artifact(&wasm).unwrap().manifest.data_modules[0].symbol;
+    let bundled = vec![GcBundledData {
+        symbol: cfg_sym,
+        name: "app/cfg.yaml".into(),
+        format: crate::artifact::GcDataFormat::Yaml,
+        bytes: b"scale: 10\n".to_vec(),
+    }];
+    let with_data = attach_data(&wasm, &bundled).unwrap();
+    let published = finish_publication(
+        &with_data,
+        &GcPublication {
+            version: PUBLICATION_VERSION,
+            initialization_fuel: 20_000_000,
+            request_fuel: 200_000,
+            memory_limit: 8 << 20,
+        },
+    )
+    .unwrap();
+
+    let mut session = GcTransformSession::load(&published, 20_000_000, 200_000, 8 << 20).unwrap();
+    let init = session
+        .initialize_with_formats(&[("weights", crate::artifact::GcDataFormat::Toml, b"bias = 3\n")])
+        .unwrap();
+    assert!(init.success, "init diagnostics: {:?}", init.diagnostics);
+
+    let r1: serde_json::Value =
+        serde_json::from_slice(&session.transform(br#"{"method":"calc","input":4}"#).unwrap())
+            .unwrap();
+    assert_eq!(r1["error"], false);
+    assert_eq!(r1["ok"], 43);
+
+    session.reset().unwrap();
+    let r2: serde_json::Value =
+        serde_json::from_slice(&session.transform(br#"{"method":"calc","input":5}"#).unwrap())
+            .unwrap();
+    assert_eq!(r2["error"], false);
+    assert_eq!(r2["ok"], 53);
 }

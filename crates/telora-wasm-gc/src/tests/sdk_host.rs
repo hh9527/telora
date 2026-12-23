@@ -586,7 +586,8 @@ fn compile_sdk_from_memory(
         bundled.push(GcBundledData {
             symbol: 0,
             name,
-            json_bytes: text.into_bytes(),
+            format: crate::artifact::GcDataFormat::Json,
+            bytes: text.into_bytes(),
         });
     }
 

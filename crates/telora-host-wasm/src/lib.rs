@@ -587,7 +587,8 @@ pub extern "C" fn path_join_pack(pack_ptr: u32, pack_len: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn json_parse_plan(
+pub extern "C" fn data_parse_plan(
+    format: u32,
     ptr: u32,
     len: u32,
     src_id: u32,
@@ -596,11 +597,23 @@ pub extern "C" fn json_parse_plan(
     call_loc: i64,
     record_blame: i32,
 ) -> i32 {
+    let (fmt, default_name) = match format {
+        1 => (telora_host_core::data_format::Format::Json, "<json>"),
+        2 => (telora_host_core::data_format::Format::Yaml, "<yaml>"),
+        3 => (telora_host_core::data_format::Format::Toml, "<toml>"),
+        _ => {
+            HOST.with(|h| {
+                h.borrow_mut().set_out(b"unknown data format");
+            });
+            return 0;
+        }
+    };
     let bytes = unsafe { slice_from_raw(ptr, len) };
-    let source_name = if has_src_id != 0 { "<source>" } else { "<json>" };
+    let source_name = if has_src_id != 0 { "<source>" } else { default_name };
     HOST.with(|h| {
         let mut inst = h.borrow_mut();
-        match inst.state.json_parse_plan(
+        match inst.state.data_parse_plan(
+            fmt,
             bytes,
             source_name,
             (has_src_id != 0).then_some(src_id),
@@ -617,6 +630,19 @@ pub extern "C" fn json_parse_plan(
             }
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn json_parse_plan(
+    ptr: u32,
+    len: u32,
+    src_id: u32,
+    has_src_id: i32,
+    fallback_loc: i64,
+    call_loc: i64,
+    record_blame: i32,
+) -> i32 {
+    data_parse_plan(1, ptr, len, src_id, has_src_id, fallback_loc, call_loc, record_blame)
 }
 
 #[unsafe(no_mangle)]
@@ -707,6 +733,83 @@ mod tests {
             .json_parse_plan(br#"{"z":1,"a":"ok"}"#, "<json>", None, 99, None)
             .unwrap();
         assert!(!plan.is_empty());
+    }
+
+    #[test]
+    fn yaml_and_toml_parse_plans() {
+        fn read_tags(plan: &[u8]) -> Vec<u8> {
+            let count = u32::from_le_bytes(plan[0..4].try_into().unwrap()) as usize;
+            let mut cur = 8usize;
+            let mut tags = Vec::with_capacity(count);
+            for _ in 0..count {
+                cur += 8; // loc
+                let tag = plan[cur];
+                cur += 1;
+                tags.push(tag);
+                match tag {
+                    0..=2 => {}
+                    3 | 4 => cur += 8,
+                    5 | 8..=12 => {
+                        let len = u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4 + len;
+                    }
+                    6 => {
+                        let len = u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4 + len * 4;
+                    }
+                    7 => {
+                        let len = u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
+                        cur += 4;
+                        for _ in 0..len {
+                            let klen =
+                                u32::from_le_bytes(plan[cur..cur + 4].try_into().unwrap()) as usize;
+                            cur += 4 + klen + 4;
+                        }
+                    }
+                    other => panic!("unexpected tag {other}"),
+                }
+            }
+            assert_eq!(cur, plan.len());
+            tags
+        }
+
+        let mut st = HostState::new();
+        let yaml_plan = st
+            .data_parse_plan(
+                telora_host_core::data_format::Format::Yaml,
+                b"bytes: !!binary SGk=\n",
+                "<yaml>",
+                None,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(read_tags(&yaml_plan), vec![8, 7]);
+
+        let toml_plan = st
+            .data_parse_plan(
+                telora_host_core::data_format::Format::Toml,
+                b"d = 2024-02-29\nt = 12:34:56\nl = 2024-02-29T12:34:56\no = 2024-02-29T12:34:56+00:00\n",
+                "<toml>",
+                None,
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(read_tags(&toml_plan), vec![9, 11, 12, 10, 7]);
+
+        let err = st
+            .data_parse_plan(
+                telora_host_core::data_format::Format::Toml,
+                b"a = 9223372036854775808\n\"\\u0061\" = 1e999\n",
+                "<toml>",
+                None,
+                10,
+                Some(20),
+            )
+            .unwrap_err();
+        assert!(err.contains('\n'), "expected newline-joined diagnostics: {err:?}");
+        assert!(err.contains("first defined here (locs[1])"), "unexpected err: {err:?}");
     }
 
     #[test]

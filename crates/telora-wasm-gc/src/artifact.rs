@@ -6,7 +6,59 @@ use wasm_encoder::{CustomSection, Section};
 pub const SECTION_MANIFEST: &str = "telora.gc.manifest";
 pub const SECTION_DATA: &str = "telora.gc.data";
 pub const SECTION_BUILD: &str = "telora.gc.build";
-pub const PUBLICATION_VERSION: u32 = 5;
+pub const PUBLICATION_VERSION: u32 = 6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GcDataFormat {
+    #[default]
+    Json,
+    Yaml,
+    Toml,
+}
+
+impl GcDataFormat {
+    pub fn to_data_plan(self) -> telora_data::data_plan::Format {
+        match self {
+            Self::Json => telora_data::data_plan::Format::Json,
+            Self::Yaml => telora_data::data_plan::Format::Yaml,
+            Self::Toml => telora_data::data_plan::Format::Toml,
+        }
+    }
+
+    pub fn from_data_plan(format: telora_data::data_plan::Format) -> Self {
+        match format {
+            telora_data::data_plan::Format::Json => Self::Json,
+            telora_data::data_plan::Format::Yaml => Self::Yaml,
+            telora_data::data_plan::Format::Toml => Self::Toml,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Json),
+            2 => Some(Self::Yaml),
+            3 => Some(Self::Toml),
+            _ => None,
+        }
+    }
+
+    pub fn to_code(self) -> u32 {
+        match self {
+            Self::Json => 1,
+            Self::Yaml => 2,
+            Self::Toml => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GcPublication {
@@ -20,7 +72,10 @@ pub struct GcPublication {
 pub struct GcBundledData {
     pub symbol: u32,
     pub name: String,
-    pub json_bytes: Vec<u8>,
+    #[serde(default)]
+    pub format: GcDataFormat,
+    #[serde(alias = "json_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 pub struct GcArtifact {

@@ -94,24 +94,23 @@ pub(crate) fn execute(
     }
     crate::source_arg::reject_stdin_sources(&arguments.sources)?;
     let limits = config.data_limits;
-    let mut source_bufs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut source_bufs: Vec<(String, telora_wasm_gc::artifact::GcDataFormat, Vec<u8>)> =
+        Vec::new();
     for reader in crate::source_arg::service_source_readers(arguments.sources) {
         let reader = reader?;
-        if !matches!(reader.format, Format::Json) {
-            return Err(format!(
-                "YAML/TOML service source {:?} is not supported in WasmGC runtime (JSON only)",
-                reader.name
-            ));
-        }
         let bytes =
             crate::source_arg::read_limited(reader.reader, limits.file_size, &reader.name)?;
-        source_bufs.push((reader.name, bytes));
+        source_bufs.push((
+            reader.name,
+            telora_wasm_gc::artifact::GcDataFormat::from_data_plan(reader.format),
+            bytes,
+        ));
     }
-    let source_refs: Vec<(&str, &[u8])> = source_bufs
+    let source_refs: Vec<(&str, telora_wasm_gc::artifact::GcDataFormat, &[u8])> = source_bufs
         .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .map(|(n, f, b)| (n.as_str(), *f, b.as_slice()))
         .collect();
-    let initialization = service.initialize(&source_refs)?;
+    let initialization = service.initialize_with_formats(&source_refs)?;
     for diagnostic in &initialization.diagnostics {
         emit_diagnostic(diagnostic)?;
     }

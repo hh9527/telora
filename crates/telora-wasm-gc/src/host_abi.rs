@@ -42,7 +42,7 @@ pub const IMP_FMT_WRITE_FMT: u32 = 36;
 pub const IMP_FMT_RENDER: u32 = 37;
 pub const IMP_FMT_EQ: u32 = 38;
 pub const IMP_FMT_PREPARE: u32 = 39;
-pub const IMP_JSON_PARSE: u32 = 40;
+pub const IMP_DATA_PARSE: u32 = 40;
 pub const IMP_JSON_STRINGIFY: u32 = 41;
 pub const IMP_REGEX_COMPILE: u32 = 42;
 pub const IMP_REGEX_IS_MATCH: u32 = 43;
@@ -133,7 +133,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("fmt_render", vec![ValType::I32, ValType::I64], vec![str_r]),
         ("fmt_eq", vec![ValType::I32, ValType::I32], vec![ValType::I32]),
         ("fmt_prepare", vec![arr_r, ValType::I32, ValType::I32, ValType::I64], vec![arr_opt]),
-        ("json_parse", vec![arr_r, ValType::I32, ValType::I32, ValType::I64, ValType::I64], vec![abs_struct_opt]),
+        ("data_parse", vec![ValType::I32, arr_r, ValType::I32, ValType::I32, ValType::I64, ValType::I64], vec![abs_struct_opt]),
         ("json_stringify", vec![abs_struct, ValType::I32, ValType::I64], vec![abs_struct_opt]),
         ("regex_compile", vec![arr_r, ValType::I32, ValType::I32, ValType::I64], vec![ValType::I32]),
         ("regex_is_match", vec![ValType::I32, arr_r, ValType::I32, ValType::I32], vec![ValType::I32]),

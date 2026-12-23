@@ -20,7 +20,7 @@ pub struct Cli {
     /// Serving transports are deferred in WasmGC runtime.
     #[arg(long, value_name = "URI")]
     serve: Option<telora_run::transport::Bind>,
-    /// NAME=PATH or NAME=file+json://PATH.
+    /// NAME=PATH or NAME=file+(json|yaml|toml)://PATH.
     #[arg(long = "source")]
     sources: Vec<String>,
     /// Initialization fuel budget in millions (overrides the artifact).
@@ -74,9 +74,8 @@ fn source(value: &str) -> Result<SourceInput> {
     };
     let format = match format.to_ascii_lowercase().as_str() {
         "json" => 1,
-        "yaml" | "yml" | "toml" => {
-            bail!("YAML/TOML sources are not supported in WasmGC runtime (JSON only)")
-        }
+        "yaml" | "yml" => 2,
+        "toml" => 3,
         _ => bail!("unknown data source format"),
     };
     Ok(SourceInput {

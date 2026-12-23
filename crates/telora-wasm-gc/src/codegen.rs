@@ -1292,6 +1292,11 @@ fn build_witness_type(manifest: &Manifest, types: &mut TypeRegistry) -> Option<u
     let v_string = variant_wasm("String")?;
     let v_array = variant_wasm("Array")?;
     let v_object = variant_wasm("Object")?;
+    let v_bytes = variant_wasm("Bytes")?;
+    let v_local_date = variant_wasm("LocalDate")?;
+    let v_local_time = variant_wasm("LocalTime")?;
+    let v_local_date_time = variant_wasm("LocalDateTime")?;
+    let v_offset_date_time = variant_wasm("OffsetDateTime")?;
 
     let arr_ty_id = info.variants.iter().find(|v| v.name == "Array")?.payload?;
     let arr_info = &manifest.types[arr_ty_id as usize];
@@ -1318,6 +1323,11 @@ fn build_witness_type(manifest: &Manifest, types: &mut TypeRegistry) -> Option<u
         dict_val,
         dict_keys_backing,
         dict_vals_backing,
+        v_bytes,
+        v_local_date,
+        v_local_time,
+        v_local_date_time,
+        v_offset_date_time,
     ]
     .into_iter()
     .map(|idx| ref_concrete(false, idx))

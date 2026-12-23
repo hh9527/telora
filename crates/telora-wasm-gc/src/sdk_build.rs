@@ -378,7 +378,7 @@ pub fn build_sdk_artifact(
         provided
             .iter()
             .find(|d| d.name == name)
-            .map(|d| d.json_bytes.clone())
+            .map(|d| (d.format, d.bytes.clone()))
             .ok_or_else(|| format!("missing bundled SDK data module {name:?}"))
     })
 }
@@ -387,7 +387,7 @@ pub fn build_sdk_artifact_with_data_loader(
     mir: &Mir,
     resolver: &PluginResolver<'_>,
     opts: SdkBuildOptions,
-    mut load_data: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    mut load_data: impl FnMut(&str) -> Result<(crate::artifact::GcDataFormat, Vec<u8>), String>,
 ) -> Result<Vec<u8>, String> {
     let prefix = format!("{}/", opts.crate_name);
     let mut sdk_module_ids = Vec::new();
@@ -820,10 +820,12 @@ pub fn build_sdk_artifact_with_data_loader(
     }
     let mut bundled = Vec::with_capacity(compiled.manifest.data_modules.len());
     for data in &compiled.manifest.data_modules {
+        let (format, bytes) = load_data(&data.name)?;
         bundled.push(GcBundledData {
             symbol: data.symbol,
             name: data.name.clone(),
-            json_bytes: load_data(&data.name)?,
+            format,
+            bytes,
         });
     }
     let with_data = attach_data(&compiled.wasm_bytes, &bundled)?;

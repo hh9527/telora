@@ -1,8 +1,8 @@
 //! Host-managed TransformService / ServiceCollection WasmGC lifecycle and trap recovery.
 use crate::{
-    artifact::{GcBundledData, GcPublication, read_artifact},
+    artifact::{GcBundledData, GcDataFormat, GcPublication, read_artifact},
     host::{GcDebugEvent, GcRuntimeConfig, StoreState},
-    host_json::parse_json_bytes_to_value_ref,
+    host_json::{parse_data_bytes_to_value_ref, parse_json_bytes_to_value_ref},
     host_util::SourceLines,
     output::{GcDiagnostic, GcValue, decode_anyref, decode_diagnostics},
     session::{GcDataInput, GcEngine, inject_data_inputs, instantiate_store},
@@ -33,7 +33,7 @@ pub struct GcTransformSession {
     store: Store<StoreState>,
     instance: wasmtime::Instance,
     sources: Vec<String>,
-    saved_sources: Vec<(String, Vec<u8>)>,
+    saved_sources: Vec<(String, GcDataFormat, Vec<u8>)>,
     input_src_id: u32,
     init_fuel: u64,
     request_fuel: u64,
@@ -111,8 +111,9 @@ impl GcTransformSession {
                 .map(|d| GcDataInput {
                     symbol: d.symbol,
                     name: &d.name,
+                    format: d.format,
                     src_id: None,
-                    bytes: &d.json_bytes,
+                    bytes: &d.bytes,
                 })
                 .collect();
             inject_data_inputs(&mut store, &instance, &inputs)?;
@@ -161,7 +162,8 @@ impl GcTransformSession {
             self.bundled_data.push(GcBundledData {
                 symbol: input.symbol,
                 name: input.name.to_owned(),
-                json_bytes: input.bytes.to_vec(),
+                format: input.format,
+                bytes: input.bytes.to_vec(),
             });
         }
         Ok(())
@@ -192,6 +194,17 @@ impl GcTransformSession {
     }
 
     pub fn initialize(&mut self, sources: &[(&str, &[u8])]) -> Result<GcInitOutcome, String> {
+        let with_fmt: Vec<(&str, GcDataFormat, &[u8])> = sources
+            .iter()
+            .map(|(n, b)| (*n, GcDataFormat::Json, *b))
+            .collect();
+        self.initialize_with_formats(&with_fmt)
+    }
+
+    pub fn initialize_with_formats(
+        &mut self,
+        sources: &[(&str, GcDataFormat, &[u8])],
+    ) -> Result<GcInitOutcome, String> {
         if self.ready || self.poisoned {
             return Err("service initialization cannot be repeated".into());
         }
@@ -200,13 +213,13 @@ impl GcTransformSession {
             || !sources
                 .iter()
                 .zip(&self.sources)
-                .all(|((supplied, _), declared)| supplied == declared)
+                .all(|((supplied, _, _), declared)| supplied == declared)
         {
             return Err("service sources do not match declared sources".into());
         }
         self.saved_sources = sources
             .iter()
-            .map(|(n, b)| ((*n).to_owned(), b.to_vec()))
+            .map(|(n, f, b)| ((*n).to_owned(), *f, b.to_vec()))
             .collect();
 
         let start_fuel = self.store.get_fuel().unwrap_or(0);
@@ -223,7 +236,7 @@ impl GcTransformSession {
         store: &mut Store<StoreState>,
         instance: &wasmtime::Instance,
         manifest: &Manifest,
-        sources: &[(&str, &[u8])],
+        sources: &[(&str, GcDataFormat, &[u8])],
     ) -> Result<GcInitOutcome, String> {
         let root_fn = instance
             .get_func(&mut *store, "__telora_root")
@@ -233,7 +246,7 @@ impl GcTransformSession {
             .ok_or("WasmGC service missing __telora_service_init")?;
 
         let mut parsed_pairs = Vec::with_capacity(sources.len());
-        let mut sorted: Vec<(&str, &[u8])> = sources.to_vec();
+        let mut sorted: Vec<(&str, GcDataFormat, &[u8])> = sources.to_vec();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
 
         // Register virtual source ids for initialization sources so diagnostics can report source names cleanly.
@@ -247,7 +260,7 @@ impl GcTransformSession {
             .max()
             .unwrap_or(0)
             + 1;
-        for (idx, (name, bytes)) in sorted.iter().enumerate() {
+        for (idx, (name, _, bytes)) in sorted.iter().enumerate() {
             let sid = next_base + idx as u32;
             if let Ok(text) = core::str::from_utf8(bytes) {
                 let lines = LineIndex::new(text)
@@ -274,9 +287,16 @@ impl GcTransformSession {
             root_fn
                 .call(&mut scope, &[], &mut plan_res)
                 .map_err(|e| format!("WasmGC service plan failed: {e}"))?;
-            for ((name, bytes), sid) in sorted.iter().zip(src_ids) {
-                match parse_json_bytes_to_value_ref(&mut scope, bytes, name, Some(sid), 0)
-                    .map_err(|e| format!("WasmGC parse service source {name:?}: {e}"))?
+            for ((name, format, bytes), sid) in sorted.iter().zip(src_ids) {
+                match parse_data_bytes_to_value_ref(
+                    &mut scope,
+                    format.to_data_plan(),
+                    bytes,
+                    name,
+                    Some(sid),
+                    0,
+                )
+                .map_err(|e| format!("WasmGC parse service source {name:?}: {e}"))?
                 {
                     Ok(v) => parsed_pairs.push((*name, v)),
                     Err(msg) => {
@@ -378,10 +398,10 @@ impl GcTransformSession {
             &self.manifest,
             &self.bundled_data,
         )?;
-        let source_refs: Vec<(&str, &[u8])> = self
+        let source_refs: Vec<(&str, GcDataFormat, &[u8])> = self
             .saved_sources
             .iter()
-            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .map(|(n, f, b)| (n.as_str(), *f, b.as_slice()))
             .collect();
         let outcome =
             Self::run_service_init(&mut fresh_store, &fresh_instance, &self.manifest, &source_refs)?;

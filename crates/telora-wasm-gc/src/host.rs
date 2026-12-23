@@ -1,7 +1,7 @@
 //! Deterministic Wasmtime + Copying-GC runtime host implementation (RFC 0324).
 use crate::{
     host_abi::*,
-    host_json::{ValuePres, json_parse_impl, json_stringify_impl},
+    host_json::{ValuePres, data_parse_impl, json_stringify_impl},
     host_util::{
         SourceLines, error_code_message, fmt_nodes_eq, normalize_lexical_path, render_fmt,
         scan_fmt_template, uri_decode, uri_encode,
@@ -1031,7 +1031,7 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         },
     )?;
 
-    linker.func_wrap("telora_host", "json_parse", json_parse_impl)?;
+    linker.func_wrap("telora_host", "data_parse", data_parse_impl)?;
     linker.func_wrap("telora_host", "json_stringify", json_stringify_impl)?;
 
     linker.func_wrap(

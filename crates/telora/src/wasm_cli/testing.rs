@@ -1,7 +1,7 @@
 //! Test scheduling and reports are Host protocol; callbacks stay in WasmGC.
 use super::test_fixtures::{Fixtures, Input, diagnostic};
 use telora_core::{
-    DataLimits, Diagnostic, Loc, SourceDatabase, TestContext, data_plan::Format,
+    DataLimits, Diagnostic, Loc, SourceDatabase, TestContext,
     source::Severity,
     test_plan::{TestNotice, TestPlan, TestReport, TestResult},
 };
@@ -102,15 +102,6 @@ pub(crate) fn run(
                         continue;
                     }
                 };
-                if !matches!(plan.format, Format::Json) {
-                    expanded += 1;
-                    result.diagnostics.push(diagnostic(
-                        "YAML/TOML test fixtures are not supported in WasmGC runtime (JSON only)",
-                        origin,
-                    ));
-                    report.cases.push(result);
-                    continue;
-                }
                 let text = fixtures.sources.get(plan.source).text();
                 let len = text.byte_len() as u32;
                 let bytes = text
@@ -118,8 +109,9 @@ pub(crate) fn run(
                     .map(|c| c.into_owned().into_bytes())
                     .unwrap_or_default();
                 let src_name = fixtures.sources.get(plan.source).name.to_string();
-                let input = testing.parse_json_fixture(
+                let input = testing.parse_data_fixture(
                     &src_name,
+                    telora_wasm_gc::artifact::GcDataFormat::from_data_plan(plan.format),
                     Some(plan.source.get()),
                     &bytes,
                 );

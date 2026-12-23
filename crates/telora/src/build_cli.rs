@@ -1,7 +1,7 @@
 //! File publication is separate from source execution.
 use clap::{Args, ValueEnum};
 use std::{io::Write, path::PathBuf};
-use telora_core::{data_plan::Format, mir::ModuleTarget, source::Severity};
+use telora_core::{mir::ModuleTarget, source::Severity};
 use telora_wasm_gc::artifact::{GcBundledData, GcPublication, PUBLICATION_VERSION, attach_data, finish_publication};
 
 #[derive(Args)]
@@ -136,16 +136,11 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
     let mut bundled = Vec::with_capacity(compiled.manifest.data_modules.len());
     for data in &compiled.manifest.data_modules {
         let (format, text) = inventory.read_data_text(&data.name, config.data_limits.file_size)?;
-        if !matches!(format, Format::Json) {
-            return Err(format!(
-                "YAML/TOML data module {:?} is not supported in WasmGC build (JSON only)",
-                data.name
-            ));
-        }
         bundled.push(GcBundledData {
             symbol: data.symbol,
             name: data.name.clone(),
-            json_bytes: text.into_bytes(),
+            format: telora_wasm_gc::artifact::GcDataFormat::from_data_plan(format),
+            bytes: text.into_bytes(),
         });
     }
     let bytes = attach_data(&compiled.wasm_bytes, &bundled)?;
@@ -230,12 +225,10 @@ fn execute_sdk(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
         },
         |name| {
             let (format, text) = inventory.read_data_text(name, config.data_limits.file_size)?;
-            if !matches!(format, Format::Json) {
-                return Err(format!(
-                    "YAML/TOML data module {name:?} is not supported in WasmGC SDK build (JSON only)"
-                ));
-            }
-            Ok(text.into_bytes())
+            Ok((
+                telora_wasm_gc::artifact::GcDataFormat::from_data_plan(format),
+                text.into_bytes(),
+            ))
         },
     )?;
     let parent = args

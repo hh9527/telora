@@ -22,7 +22,7 @@ impl std::error::Error for InitializationError {}
 pub struct SourceInput {
     pub name: String,
     pub data: Vec<u8>,
-    /// 1 = JSON; YAML/TOML are unsupported in WasmGC runtime.
+    /// 1 = JSON, 2 = YAML, 3 = TOML.
     pub format: u32,
 }
 
@@ -88,17 +88,16 @@ impl Runner {
 
     pub fn initialize(&mut self, sources: &[SourceInput]) -> Result<Vec<serde_json::Value>> {
         let now = Instant::now();
+        let mut triples = Vec::with_capacity(sources.len());
         for s in sources {
-            ensure!(
-                s.format == 1,
-                "YAML/TOML sources are unsupported in WasmGC runtime (JSON only)"
-            );
+            let format = telora_wasm_gc::artifact::GcDataFormat::from_code(s.format)
+                .ok_or_else(|| anyhow::anyhow!("unknown data source format code {}", s.format))?;
+            triples.push((s.name.as_str(), format, s.data.as_slice()));
         }
-        let pairs: Vec<(&str, &[u8])> = sources
-            .iter()
-            .map(|s| (s.name.as_str(), s.data.as_slice()))
-            .collect();
-        let outcome = self.session.initialize(&pairs).map_err(anyhow::Error::msg)?;
+        let outcome = self
+            .session
+            .initialize_with_formats(&triples)
+            .map_err(anyhow::Error::msg)?;
         self.timings.initialize_ms = now.elapsed().as_secs_f64() * 1000.;
         if !outcome.success {
             return Err(InitializationError {

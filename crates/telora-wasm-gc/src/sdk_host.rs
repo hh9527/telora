@@ -150,8 +150,9 @@ impl WarmSdkRuntime {
                 .map(|d| GcDataInput {
                     symbol: d.symbol,
                     name: &d.name,
+                    format: d.format,
                     src_id: None,
-                    bytes: &d.json_bytes,
+                    bytes: &d.bytes,
                 })
                 .collect();
             inject_data_inputs(&mut store, &instance, &inputs)?;

@@ -9,7 +9,6 @@ use crate::static_input::Inventory;
 use std::path::PathBuf;
 use telora_core::{
     Diagnostic, SourceDatabase,
-    data_plan::Format,
     mir::{ModuleTarget, SealedMir},
     source::Severity,
 };
@@ -32,6 +31,7 @@ pub(crate) fn error(message: impl Into<String>) -> Diagnostic {
 pub(crate) struct OwnedDataInput {
     pub symbol: u32,
     pub name: String,
+    pub format: telora_wasm_gc::artifact::GcDataFormat,
     pub src_id: u32,
     pub bytes: Vec<u8>,
 }
@@ -42,6 +42,7 @@ pub(crate) fn data_inputs_as_gc(owned: &[OwnedDataInput]) -> Vec<GcDataInput<'_>
         .map(|d| GcDataInput {
             symbol: d.symbol,
             name: &d.name,
+            format: d.format,
             src_id: Some(d.src_id),
             bytes: &d.bytes,
         })
@@ -64,13 +65,6 @@ pub(crate) fn prepare_data_inputs(
                 continue;
             }
         };
-        if !matches!(format, Format::Json) {
-            diagnostics.push(error(format!(
-                "YAML/TOML data module {:?} is not supported in WasmGC runtime (JSON only)",
-                module.name
-            )));
-            continue;
-        }
         let source = match sources.try_add_data(module.name.clone(), text.clone()) {
             Ok(id) => id,
             Err(e) => {
@@ -81,6 +75,7 @@ pub(crate) fn prepare_data_inputs(
         prepared.push(OwnedDataInput {
             symbol: module.symbol,
             name: module.name.clone(),
+            format: telora_wasm_gc::artifact::GcDataFormat::from_data_plan(format),
             src_id: source.get(),
             bytes: text.into_bytes(),
         });

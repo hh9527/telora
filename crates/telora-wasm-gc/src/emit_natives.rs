@@ -55,9 +55,9 @@ impl Emitter<'_> {
             (13, "decode_with") => self.native_codec_decode(),
             (16, _) => self.native_hash(&name),
             (17, "stringify" | "stringify_pretty") => self.native_json_stringify(&name),
-            (17, "parse_raw") => self.native_json_parse_raw(),
-            (9, "parse_raw") => self.native_unsupported_data_parse("TOML"),
-            (24, "parse_raw") => self.native_unsupported_data_parse("YAML"),
+            (17, "parse_raw") => self.native_data_parse_raw(1),
+            (24, "parse_raw") => self.native_data_parse_raw(2),
+            (9, "parse_raw") => self.native_data_parse_raw(3),
             (19, _) => self.native_regex(&name),
             (20, _) => self.native_fmt(&name),
             (26, "call_with_diagnostics") => self.native_call_with_diagnostics(),
@@ -825,7 +825,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn native_json_parse_raw(&mut self) -> Result<u32, String> {
+    fn native_data_parse_raw(&mut self, format_code: i32) -> Result<u32, String> {
         let node = self.key.node;
         let args = self.mir.types[self.ty(node)?.index()].arguments.clone();
         let res_ty = args[2];
@@ -833,10 +833,11 @@ impl Emitter<'_> {
         let val_wasm = self.types.wasm_type(val_ty).unwrap();
         let input = self.param(1);
         let raw = self.local(ref_abstract(true, AbstractHeapType::Struct));
+        self.emit(I::I32Const(format_code));
         self.push_str_slice(input);
         self.push_call_loc();
         self.push_struct_loc(node, input, args[1])?;
-        self.extend([I::Call(IMP_JSON_PARSE), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
+        self.extend([I::Call(IMP_DATA_PARSE), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
         let bid = self.local(ValType::I32);
         self.extend([I::Call(IMP_BLAME_FROM_LAST_JSON), I::LocalSet(bid)]);
         let blame = self.scalar_handle_from(node, bid)?;
@@ -1328,24 +1329,6 @@ impl Emitter<'_> {
         self.push_local(ok_v);
         self.extend([I::LocalSet(out), I::End]);
         Ok(out)
-    }
-
-    fn native_unsupported_data_parse(&mut self, format_name: &str) -> Result<u32, String> {
-        let msg = format!("{format_name} parsing is not supported in WasmGC runtime (JSON only)");
-        let bytes = msg.as_bytes();
-        self.push_call_loc();
-        self.emit_bytes_array(bytes);
-        self.extend([
-            I::I32Const(0),
-            I::I32Const(bytes.len() as i32),
-            I::Call(IMP_FAIL),
-        ]);
-        self.return_failure()?;
-        let out_ty = *self.mir.types[self.ty(self.key.node)?.index()]
-            .arguments
-            .last()
-            .ok_or("WasmGC: missing parse_raw return type")?;
-        Ok(self.local_val(out_ty))
     }
 
     fn native_service_reply(&mut self) -> Result<u32, String> {

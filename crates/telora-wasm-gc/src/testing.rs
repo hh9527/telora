@@ -1,7 +1,8 @@
 //! Deferred test execution protocol on WasmGC (`Collector::Copying` + `OwnedRooted`).
 use crate::{
+    artifact::GcDataFormat,
     host::{GcDebugEvent, StoreState},
-    host_json::parse_json_bytes_to_value_ref,
+    host_json::parse_data_bytes_to_value_ref,
     host_util::SourceLines,
     loc,
     output::{GcDiagnostic, GcSourceLoc, GcSourcePoint, GcValue, decode_anyref, decode_diagnostics},
@@ -151,6 +152,16 @@ impl GcTestSession {
         src_id: Option<u32>,
         bytes: &[u8],
     ) -> Result<Result<GcTestValue, String>, String> {
+        self.parse_data_fixture(name, GcDataFormat::Json, src_id, bytes)
+    }
+
+    pub fn parse_data_fixture(
+        &mut self,
+        name: &str,
+        format: GcDataFormat,
+        src_id: Option<u32>,
+        bytes: &[u8],
+    ) -> Result<Result<GcTestValue, String>, String> {
         if let Some(id) = src_id
             && !self.store.data().manifest.sources.iter().any(|s| s.id == id)
             && let Ok(text) = core::str::from_utf8(bytes)
@@ -169,8 +180,15 @@ impl GcTestSession {
             });
         }
         let mut scope = RootScope::new(&mut self.store);
-        let parsed = parse_json_bytes_to_value_ref(&mut scope, bytes, name, src_id, 0)
-            .map_err(|e| format!("WasmGC parse fixture {name:?}: {e}"))?;
+        let parsed = parse_data_bytes_to_value_ref(
+            &mut scope,
+            format.to_data_plan(),
+            bytes,
+            name,
+            src_id,
+            0,
+        )
+        .map_err(|e| format!("WasmGC parse fixture {name:?}: {e}"))?;
         match parsed {
             Ok(sref) => {
                 let owned = sref

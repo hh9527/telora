@@ -88,7 +88,8 @@ fn compile_mir_and_build_sdk(
         bundled.push(GcBundledData {
             symbol: 0,
             name,
-            json_bytes: text.into_bytes(),
+            format: crate::artifact::GcDataFormat::Json,
+            bytes: text.into_bytes(),
         });
     }
     let resolver = PluginResolver::InMemory(BTreeMap::new());
@@ -1273,7 +1274,8 @@ pub use onto::onto::{ DateTimeUtc, Query, Table };
             bundled_data: vec![GcBundledData {
                 symbol: 0,
                 name: "model_foo/rows.json".into(),
-                json_bytes: rows_json.as_bytes().to_vec(),
+                format: crate::artifact::GcDataFormat::Json,
+                bytes: rows_json.as_bytes().to_vec(),
             }],
         },
     )

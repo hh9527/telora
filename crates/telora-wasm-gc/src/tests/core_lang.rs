@@ -379,3 +379,39 @@ pub def answer: Bool = {
     let outcome = GcSession::eval(&engine, &compiled).expect("eval returns trap");
     assert!(outcome.trap.is_some());
 }
+
+#[test]
+fn yaml_and_toml_parse_and_json_stringify_rejections() {
+    let src = r#"
+use std::json as json;
+use std::yaml as yaml;
+use std::toml as toml;
+use std::value::{ Value };
+use std::diagnostics as diag;
+
+pub def answer: Bool = {
+    let y = yaml::parse("name: Ada\nbytes: !!binary SGk=\n").unwrap!();
+    let t = toml::parse("day = 2024-02-29\ntime = 12:34:56\nlocal = 2024-02-29T12:34:56\noffset = 2024-02-29 12:34:56+00:00\n").unwrap!();
+    let y_ok = y == Value::Object({
+        name: Value::String("Ada"),
+        bytes: Value::Bytes(b"Hi"),
+    });
+    let t_ok = t == Value::Object({
+        day: Value::LocalDate("2024-02-29"),
+        time: Value::LocalTime("12:34:56"),
+        local: Value::LocalDateTime("2024-02-29T12:34:56"),
+        offset: Value::OffsetDateTime("2024-02-29T12:34:56Z"),
+    });
+    let bytes_rejected = match diag::with_diagnostics(fn(v) { json::stringify(v) })(Value::Bytes(b"Hi")) {
+        Err(_) => True,
+        Ok(_) => False,
+    };
+    let date_rejected = match diag::with_diagnostics(fn(v) { json::stringify(v) })(Value::LocalDate("2024-02-29")) {
+        Err(_) => True,
+        Ok(_) => False,
+    };
+    y_ok && t_ok && bytes_rejected && date_rejected
+};
+"#;
+    assert_eq!(eval_val(src), GcValue::Bool(true));
+}
