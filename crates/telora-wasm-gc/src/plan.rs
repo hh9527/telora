@@ -174,6 +174,8 @@ pub struct Plan {
     pub fn_bytes_cmp: u32,
     pub fn_int_to_bytes: u32,
     pub fn_bytes_concat: u32,
+    pub fn_int_dec_len: u32,
+    pub fn_write_int_bytes: u32,
     pub fn_json_parse_val: Option<u32>,
     pub fn_json_parse: Option<u32>,
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
@@ -217,6 +219,8 @@ impl Plan {
             fn_bytes_cmp: 0,
             fn_int_to_bytes: 0,
             fn_bytes_concat: 0,
+            fn_int_dec_len: 0,
+            fn_write_int_bytes: 0,
             fn_json_parse_val: None,
             fn_json_parse: None,
             regex_dfas: Vec::new(),
@@ -484,7 +488,9 @@ impl Plan {
         plan.fn_bytes_cmp = helper_base + 1;
         plan.fn_int_to_bytes = helper_base + 2;
         plan.fn_bytes_concat = helper_base + 3;
-        let mut next_helper = helper_base + 4;
+        plan.fn_int_dec_len = helper_base + 4;
+        plan.fn_write_int_bytes = helper_base + 5;
+        let mut next_helper = helper_base + 6;
 
         let mut has_json_parse = false;
         let mut has_regex_compile = false;

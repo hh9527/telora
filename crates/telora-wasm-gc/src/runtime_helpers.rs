@@ -12,13 +12,16 @@ pub(crate) struct InternalHelper {
     pub func: Function,
 }
 
-/// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat]` in fixed order matching `Plan`.
-pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelper; 4] {
+/// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat, int_dec_len, write_int_bytes]`
+/// in fixed order matching `Plan`.
+pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelper; 6] {
     [
         build_bytes_eq(types),
         build_bytes_cmp(types),
         build_int_to_bytes(types),
         build_bytes_concat(types),
+        build_int_dec_len(types),
+        build_write_int_bytes(types),
     ]
 }
 
@@ -343,6 +346,119 @@ fn build_bytes_concat(types: &mut TypeRegistry) -> InternalHelper {
     InternalHelper { ty_idx, func: f }
 }
 
+// (v: i64) -> i32
+fn build_int_dec_len(types: &mut TypeRegistry) -> InternalHelper {
+    let ty_idx = types.alloc_fn_type(vec![ValType::I64], vec![ValType::I32]);
+    // 0: v (i64), 1: u (i64), 2: is_neg (i32), 3: digits (i32)
+    let mut f = Function::new([(1, ValType::I64), (2, ValType::I32)]);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64Const(0));
+    f.instruction(&I::I64LtS);
+    f.instruction(&I::LocalTee(2));
+    f.instruction(&I::If(BlockType::Result(ValType::I64)));
+    f.instruction(&I::I64Const(0));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I64Sub);
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::End);
+    f.instruction(&I::LocalSet(1));
+
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I64Const(10));
+    f.instruction(&I::I64LtU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I64Const(10));
+    f.instruction(&I::I64DivU);
+    f.instruction(&I::LocalSet(1));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
+}
+
+// (dst: (ref null $TY_BYTES), offset: i32, len: i32, v: i64) -> ()
+fn build_write_int_bytes(types: &mut TypeRegistry) -> InternalHelper {
+    let b_ref = ref_concrete(true, TY_BYTES);
+    let ty_idx = types.alloc_fn_type(
+        vec![b_ref, ValType::I32, ValType::I32, ValType::I64],
+        vec![],
+    );
+    // Params: 0: dst, 1: offset, 2: len, 3: v
+    // Locals: 4: u (i64), 5: is_neg (i32), 6: pos (i32)
+    let mut f = Function::new([(1, ValType::I64), (2, ValType::I32)]);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I64Const(0));
+    f.instruction(&I::I64LtS);
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::If(BlockType::Result(ValType::I64)));
+    f.instruction(&I::I64Const(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I64Sub);
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::End);
+    f.instruction(&I::LocalSet(4));
+
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Const(b'-' as i32));
+    f.instruction(&I::ArraySet(TY_BYTES));
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(6));
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I64Const(10));
+    f.instruction(&I::I64RemU);
+    f.instruction(&I::I32WrapI64);
+    f.instruction(&I::I32Const(b'0' as i32));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::ArraySet(TY_BYTES));
+
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I64Const(10));
+    f.instruction(&I::I64DivU);
+    f.instruction(&I::LocalTee(4));
+    f.instruction(&I::I64Eqz);
+    f.instruction(&I::BrIf(1));
+
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(6));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
+}
+
 enum InterpPart<'a> {
     Literal(&'a str),
     DisplayString(HirId),
@@ -419,28 +535,33 @@ impl Emitter<'_> {
             }
         }
 
-        // Evaluate all parts in source order into (bytes_arr, start, len) triples.
+        // Two-pass zero-intermediate-allocation interpolation:
+        // Pass 1 evaluates all parts in source order and accumulates exact total byte length.
+        enum ReadyPart<'b> {
+            Lit(&'b str),
+            Str { arr: u32, start: u32, len: u32 },
+            Int { val: u32, len: u32 },
+            Bool { val: u32, len: u32 },
+        }
         let bytes_ref = ref_concrete(true, TY_BYTES);
-        let mut chunks: Vec<(u32, u32, u32)> = Vec::with_capacity(parts.len());
+        let static_len: i32 = parts
+            .iter()
+            .filter_map(|p| match p {
+                InterpPart::Literal(s) => Some(s.len() as i32),
+                _ => None,
+            })
+            .sum();
         let total_len = self.local(ValType::I32);
-        self.extend([I::I32Const(0), I::LocalSet(total_len)]);
+        self.extend([I::I32Const(static_len), I::LocalSet(total_len)]);
+        let mut ready: Vec<ReadyPart<'_>> = Vec::with_capacity(parts.len());
 
         for part in parts {
-            let arr_l = self.local(bytes_ref);
-            let start_l = self.local(ValType::I32);
-            let len_l = self.local(ValType::I32);
             match part {
-                InterpPart::Literal(s) => {
-                    self.emit_bytes_array(s.as_bytes());
-                    self.extend([
-                        I::LocalSet(arr_l),
-                        I::I32Const(0),
-                        I::LocalSet(start_l),
-                        I::I32Const(s.len() as i32),
-                        I::LocalSet(len_l),
-                    ]);
-                }
+                InterpPart::Literal(s) => ready.push(ReadyPart::Lit(s)),
                 InterpPart::DisplayString(expr) => {
+                    let arr_l = self.local(bytes_ref);
+                    let start_l = self.local(ValType::I32);
+                    let len_l = self.local(ValType::I32);
                     let v = self.expression(expr)?;
                     self.push_local(v);
                     self.extend([
@@ -457,56 +578,62 @@ impl Emitter<'_> {
                         I::StructGet { struct_type_index: TY_STR, field_index: 3 },
                         I::LocalGet(start_l),
                         I::I32Sub,
-                        I::LocalSet(len_l),
+                        I::LocalTee(len_l),
+                        I::LocalGet(total_len),
+                        I::I32Add,
+                        I::LocalSet(total_len),
                     ]);
+                    ready.push(ReadyPart::Str {
+                        arr: arr_l,
+                        start: start_l,
+                        len: len_l,
+                    });
                 }
                 InterpPart::DisplayInt(expr) => {
+                    let val_l = self.local(ValType::I64);
+                    let len_l = self.local(ValType::I32);
                     let v = self.expression(expr)?;
                     self.push_local(v);
                     self.extend([
                         I::StructGet { struct_type_index: TY_INT, field_index: 1 },
-                        I::Call(self.plan.fn_int_to_bytes),
-                        I::LocalTee(arr_l),
-                        I::ArrayLen,
-                        I::LocalSet(len_l),
-                        I::I32Const(0),
-                        I::LocalSet(start_l),
+                        I::LocalTee(val_l),
+                        I::Call(self.plan.fn_int_dec_len),
+                        I::LocalTee(len_l),
+                        I::LocalGet(total_len),
+                        I::I32Add,
+                        I::LocalSet(total_len),
                     ]);
+                    ready.push(ReadyPart::Int {
+                        val: val_l,
+                        len: len_l,
+                    });
                 }
                 InterpPart::DisplayBool(expr) => {
+                    let val_l = self.local(ValType::I32);
+                    let len_l = self.local(ValType::I32);
                     let v = self.expression(expr)?;
                     self.push_local(v);
                     self.extend([
                         I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
-                        I::If(BlockType::Empty),
-                    ]);
-                    self.emit_bytes_array(b"True");
-                    self.extend([
-                        I::LocalSet(arr_l),
+                        I::LocalTee(val_l),
                         I::I32Const(4),
-                        I::LocalSet(len_l),
-                        I::Else,
-                    ]);
-                    self.emit_bytes_array(b"False");
-                    self.extend([
-                        I::LocalSet(arr_l),
                         I::I32Const(5),
-                        I::LocalSet(len_l),
-                        I::End,
-                        I::I32Const(0),
-                        I::LocalSet(start_l),
+                        I::LocalGet(val_l),
+                        I::Select,
+                        I::LocalTee(len_l),
+                        I::LocalGet(total_len),
+                        I::I32Add,
+                        I::LocalSet(total_len),
                     ]);
+                    ready.push(ReadyPart::Bool {
+                        val: val_l,
+                        len: len_l,
+                    });
                 }
             }
-            self.extend([
-                I::LocalGet(total_len),
-                I::LocalGet(len_l),
-                I::I32Add,
-                I::LocalSet(total_len),
-            ]);
-            chunks.push((arr_l, start_l, len_l));
         }
 
+        // Pass 2 allocates exactly one byte buffer and writes every part in place.
         let out_arr = self.local(bytes_ref);
         let offset = self.local(ValType::I32);
         self.extend([
@@ -516,22 +643,93 @@ impl Emitter<'_> {
             I::I32Const(0),
             I::LocalSet(offset),
         ]);
-        for (arr_l, start_l, len_l) in chunks {
-            self.extend([
-                I::LocalGet(out_arr),
-                I::LocalGet(offset),
-                I::LocalGet(arr_l),
-                I::LocalGet(start_l),
-                I::LocalGet(len_l),
-                I::ArrayCopy {
-                    array_type_index_dst: TY_BYTES,
-                    array_type_index_src: TY_BYTES,
-                },
-                I::LocalGet(offset),
-                I::LocalGet(len_l),
-                I::I32Add,
-                I::LocalSet(offset),
-            ]);
+        for part in ready {
+            match part {
+                ReadyPart::Lit(s) => {
+                    if s.len() <= 8 {
+                        for (k, &b) in s.as_bytes().iter().enumerate() {
+                            self.extend([I::LocalGet(out_arr), I::LocalGet(offset)]);
+                            if k > 0 {
+                                self.extend([I::I32Const(k as i32), I::I32Add]);
+                            }
+                            self.extend([I::I32Const(i32::from(b)), I::ArraySet(TY_BYTES)]);
+                        }
+                    } else {
+                        let seg = self.data.intern(s.as_bytes());
+                        self.extend([
+                            I::LocalGet(out_arr),
+                            I::LocalGet(offset),
+                            I::I32Const(0),
+                            I::I32Const(s.len() as i32),
+                            I::ArrayInitData {
+                                array_type_index: TY_BYTES,
+                                array_data_index: seg,
+                            },
+                        ]);
+                    }
+                    self.extend([
+                        I::LocalGet(offset),
+                        I::I32Const(s.len() as i32),
+                        I::I32Add,
+                        I::LocalSet(offset),
+                    ]);
+                }
+                ReadyPart::Str { arr, start, len } => {
+                    self.extend([
+                        I::LocalGet(out_arr),
+                        I::LocalGet(offset),
+                        I::LocalGet(arr),
+                        I::LocalGet(start),
+                        I::LocalGet(len),
+                        I::ArrayCopy {
+                            array_type_index_dst: TY_BYTES,
+                            array_type_index_src: TY_BYTES,
+                        },
+                        I::LocalGet(offset),
+                        I::LocalGet(len),
+                        I::I32Add,
+                        I::LocalSet(offset),
+                    ]);
+                }
+                ReadyPart::Int { val, len } => {
+                    self.extend([
+                        I::LocalGet(out_arr),
+                        I::LocalGet(offset),
+                        I::LocalGet(len),
+                        I::LocalGet(val),
+                        I::Call(self.plan.fn_write_int_bytes),
+                        I::LocalGet(offset),
+                        I::LocalGet(len),
+                        I::I32Add,
+                        I::LocalSet(offset),
+                    ]);
+                }
+                ReadyPart::Bool { val, len } => {
+                    self.extend([I::LocalGet(val), I::If(BlockType::Empty)]);
+                    for (k, &b) in b"True".iter().enumerate() {
+                        self.extend([I::LocalGet(out_arr), I::LocalGet(offset)]);
+                        if k > 0 {
+                            self.extend([I::I32Const(k as i32), I::I32Add]);
+                        }
+                        self.extend([I::I32Const(i32::from(b)), I::ArraySet(TY_BYTES)]);
+                    }
+                    self.emit(I::Else);
+                    for (k, &b) in b"False".iter().enumerate() {
+                        self.extend([I::LocalGet(out_arr), I::LocalGet(offset)]);
+                        if k > 0 {
+                            self.extend([I::I32Const(k as i32), I::I32Add]);
+                        }
+                        self.extend([I::I32Const(i32::from(b)), I::ArraySet(TY_BYTES)]);
+                    }
+                    self.extend([
+                        I::End,
+                        I::LocalGet(offset),
+                        I::LocalGet(len),
+                        I::I32Add,
+                        I::LocalSet(offset),
+                    ]);
+                }
+            }
         }
 
         let out = self.local(ref_concrete(true, TY_STR));

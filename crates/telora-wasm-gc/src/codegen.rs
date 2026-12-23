@@ -20,9 +20,22 @@ use wasm_encoder::{
 pub struct PassiveData {
     pub segments: Vec<Vec<u8>>,
     pub intern: BTreeMap<Vec<u8>, u32>,
+    pub const_bytes_base: u32,
+    pub const_bytes: Vec<Vec<u8>>,
+    pub const_bytes_map: BTreeMap<Vec<u8>, u32>,
 }
 
 impl PassiveData {
+    pub fn new(const_bytes_base: u32) -> Self {
+        Self {
+            segments: Vec::new(),
+            intern: BTreeMap::new(),
+            const_bytes_base,
+            const_bytes: Vec::new(),
+            const_bytes_map: BTreeMap::new(),
+        }
+    }
+
     pub fn intern(&mut self, bytes: &[u8]) -> u32 {
         if let Some(&idx) = self.intern.get(bytes) {
             return idx;
@@ -31,6 +44,16 @@ impl PassiveData {
         self.segments.push(bytes.to_vec());
         self.intern.insert(bytes.to_vec(), idx);
         idx
+    }
+
+    pub fn intern_const_bytes(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&idx) = self.const_bytes_map.get(bytes) {
+            return self.const_bytes_base + idx;
+        }
+        let idx = self.const_bytes.len() as u32;
+        self.const_bytes.push(bytes.to_vec());
+        self.const_bytes_map.insert(bytes.to_vec(), idx);
+        self.const_bytes_base + idx
     }
 }
 
@@ -1125,7 +1148,9 @@ pub fn compile_with_mode_and_sdk(
         elements.declared(Elements::Functions(list.into()));
     }
 
-    let mut data_pool = PassiveData::default();
+    let const_bytes_base =
+        FIRST_DEMAND_GLOBAL + (plan.demands.len() as u32) * 2 + u32::from(service_contract.is_some());
+    let mut data_pool = PassiveData::new(const_bytes_base);
     let mut code = CodeSection::new();
     for &(key, _) in &key_type_indices {
         let func = crate::emit::compile_function(mir, &plan, &types, &mut data_pool, key)?;
@@ -1136,6 +1161,25 @@ pub fn compile_with_mode_and_sdk(
     }
     for h in &helpers {
         code.function(&h.func);
+    }
+
+    for bytes in &data_pool.const_bytes {
+        let mut insns = Vec::with_capacity(bytes.len() + 1);
+        for &b in bytes {
+            insns.push(I::I32Const(i32::from(b)));
+        }
+        insns.push(I::ArrayNewFixed {
+            array_type_index: crate::types::TY_BYTES,
+            array_size: bytes.len() as u32,
+        });
+        globals.global(
+            GlobalType {
+                val_type: ref_concrete(false, crate::types::TY_BYTES),
+                mutable: false,
+                shared: false,
+            },
+            &ConstExpr::extended(insns),
+        );
     }
 
     let type_sec = types.encode_type_section();

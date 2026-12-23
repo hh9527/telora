@@ -288,20 +288,9 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn emit_bytes_array(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            self.extend([
-                I::I32Const(0),
-                I::I32Const(0),
-                I::ArrayNew(TY_BYTES),
-            ]);
-        } else if bytes.len() <= 32 {
-            for &b in bytes {
-                self.emit(I::I32Const(i32::from(b)));
-            }
-            self.emit(I::ArrayNewFixed {
-                array_type_index: TY_BYTES,
-                array_size: bytes.len() as u32,
-            });
+        if bytes.len() <= 64 {
+            let g = self.data.intern_const_bytes(bytes);
+            self.emit(I::GlobalGet(g));
         } else {
             let seg = self.data.intern(bytes);
             self.extend([
