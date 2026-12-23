@@ -214,6 +214,9 @@ struct Solver<'a> {
     /// A Function's parameter/result slots belong to the value domain. This
     /// evidence lets calls constrain unknown value slots without guessing that
     /// an unresolved type-level callee is an ordinary function.
+    /// Reusable stamp buffer and epoch for cycle checks in `Solver::occurs`.
+    occurs_stamp: Vec<u32>,
+    occurs_epoch: u32,
     value_slots: Vec<bool>,
 }
 
@@ -482,6 +485,8 @@ impl Solver<'_> {
             bottom_candidates: vec![],
             literal_bottom_candidates: vec![],
             generalizations: vec![],
+            occurs_stamp: vec![],
+            occurs_epoch: 0,
             value_slots: vec![false; mir.hir.len()],
             contract_slots: vec![false; mir.hir.len()],
             revision: 0,

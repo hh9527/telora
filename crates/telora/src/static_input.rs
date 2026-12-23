@@ -81,6 +81,31 @@ impl Inventory {
         self.runtime
     }
 
+    pub fn read_original_source(&self, module_name: &str) -> Option<String> {
+        let text = if let Some(entry) = self.entries.get(module_name) {
+            match &entry.source {
+                Source::Embedded(s) => (*s).to_owned(),
+                Source::Generated(s) => s.clone(),
+                Source::File(path) => fs::read_to_string(path).ok()?,
+            }
+        } else {
+            let target_owner = module_name
+                .split_once('/')
+                .map_or(module_name, |(owner, _)| owner);
+            let declaration = self
+                .workspace
+                .as_ref()?
+                .discover_module(target_owner, module_name)
+                .ok()??;
+            fs::read_to_string(&declaration.physical_path).ok()?
+        };
+        Some(if self.normalize_eol {
+            normalize_lf(text)
+        } else {
+            text
+        })
+    }
+
     pub fn append_generated_source(
         &mut self,
         module_name: &str,

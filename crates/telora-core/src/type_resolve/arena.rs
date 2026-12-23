@@ -108,17 +108,37 @@ impl Solver<'_> {
         };
         Some(&self.mir.type_terms[id.index()])
     }
-    fn occurs(&self, needle: TypeSlotId, value: TypeSlotId) -> bool {
-        let mut pending = vec![value];
-        let mut visited = BTreeSet::new();
+    fn occurs(&mut self, needle: TypeSlotId, value: TypeSlotId) -> bool {
+        let value = self.root(value);
+        if value == needle {
+            return true;
+        }
+        let Some(term) = self.term(value) else {
+            return false;
+        };
+        if term.arguments.is_empty() {
+            return false;
+        }
+        let mut pending = term.arguments.clone();
+        if self.occurs_stamp.len() < self.mir.ty_slots.len() {
+            self.occurs_stamp.resize(self.mir.ty_slots.len(), 0);
+        }
+        self.occurs_epoch = self.occurs_epoch.wrapping_add(1);
+        if self.occurs_epoch == 0 {
+            self.occurs_stamp.fill(0);
+            self.occurs_epoch = 1;
+        }
+        let epoch = self.occurs_epoch;
+        self.occurs_stamp[value.index()] = epoch;
         while let Some(slot) = pending.pop() {
             let slot = self.root(slot);
             if slot == needle {
                 return true;
             }
-            if !visited.insert(slot) {
+            if self.occurs_stamp[slot.index()] == epoch {
                 continue;
             }
+            self.occurs_stamp[slot.index()] = epoch;
             if let Some(term) = self.term(slot) {
                 pending.extend(&term.arguments);
             }

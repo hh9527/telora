@@ -122,3 +122,159 @@ pub def answer: (Int, Int) = (
     let v = eval_expanded(&mut sources, plugins, &mut cache);
     assert_eq!(v, GcValue::Tuple(vec![GcValue::Int(3), GcValue::Int(42)]));
 }
+
+#[test]
+fn expansion_plan_cache_collapses_warm_run_to_single_round_and_invalidates_on_edit() {
+    use crate::auto_impl::{AutoImplHost, PluginResolver, expand_auto_impls};
+    use std::collections::BTreeSet;
+    use telora_core::mir::{AutoImplId, Mir, ModuleKind, ModuleTarget, SealedMir};
+    use telora_core::module_resolve::{self, ModuleSpec};
+    use telora_core::source::Diagnostic;
+    use telora_core::static_sources::{BUILTINS, native_module};
+
+    struct PlanHost<'a> {
+        originals: &'a BTreeMap<String, String>,
+        working: BTreeMap<String, String>,
+        resolver: &'a PluginResolver<'a>,
+        plan_id: &'a str,
+    }
+    impl AutoImplHost for PlanHost<'_> {
+        fn solve(&mut self, expanded: &BTreeSet<(String, String)>) -> Mir {
+            let mut inventory = Vec::new();
+            let mut texts = BTreeMap::new();
+            for &(name, text) in BUILTINS {
+                inventory.push(ModuleSpec {
+                    native: native_module(name),
+                    name: name.to_owned(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: if name == "std/prelude" {
+                        vec![]
+                    } else {
+                        vec!["std/prelude".into()]
+                    },
+                });
+                texts.insert(name.to_owned(), text.to_owned());
+            }
+            for (name, text) in &self.working {
+                inventory.push(ModuleSpec {
+                    native: None,
+                    name: name.clone(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: vec!["std/prelude".into()],
+                });
+                texts.insert(name.clone(), text.clone());
+            }
+            let mut mir = module_resolve::resolve(inventory, &["app".to_owned()], |_, n| {
+                texts.get(n).cloned().ok_or_else(|| format!("missing {n}"))
+            });
+            if !mir.diagnostics.is_empty() {
+                return mir;
+            }
+            telora_core::symbol_resolve::resolve(&mut mir);
+            if !mir.diagnostics.is_empty() {
+                return mir;
+            }
+            let mut evaluator = crate::type_fn::WasmGcTypeFnEvaluator::new(self.resolver);
+            telora_core::type_resolve::resolve_with_hooks(
+                &mut mir,
+                telora_core::CompilerOptions::default(),
+                expanded,
+                Some(&mut evaluator),
+            );
+            mir
+        }
+        fn select_auto_impls(
+            &self,
+            mir: &Mir,
+            sealed: SealedMir<'_>,
+        ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+            let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+                panic!("root unbound");
+            };
+            let sym = *mir.exports[root_id.index()]
+                .iter()
+                .find(|s| mir.symbols[s.index()].name == "answer")
+                .expect("answer export");
+            sealed.auto_impls_for_export(sym)
+        }
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            self.working
+                .get_mut(target_module)
+                .expect("target module")
+                .push_str(snippet);
+            Ok(())
+        }
+        fn expansion_plan_id(&self) -> Option<String> {
+            Some(self.plan_id.to_owned())
+        }
+        fn read_module_source(&self, module_name: &str) -> Option<String> {
+            self.originals.get(module_name).cloned()
+        }
+    }
+
+    let make_src = |val: i64| {
+        format!(
+            r#"use std::fmt as fmt;
+
+@fmt::Display
+type Item = struct {{ n: Int }};
+
+pub def answer: String = fmt::to_string({{ n: {val} }}.ty!(Item));
+"#
+        )
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "telora_plan_cache_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let resolver = PluginResolver::InMemory(BTreeMap::new());
+
+    // Cold run: executes plugin across multiple rounds and saves expansion plan.
+    let originals1 = BTreeMap::from([("app".into(), make_src(7))]);
+    let mut cache1 = AutoImplCache::with_disk_dir(&tmp_dir);
+    let mut host1 = PlanHost {
+        originals: &originals1,
+        working: originals1.clone(),
+        resolver: &resolver,
+        plan_id: "export:app:answer:false",
+    };
+    expand_auto_impls(&resolver, &mut cache1, &mut host1)
+        .map_err(|(_, msg)| msg)
+        .expect("cold run");
+    assert!(cache1.stats.rounds >= 2);
+    assert_eq!(cache1.stats.executions, 1);
+
+    // Warm run with brand-new in-memory cache: hits plan and converges in 1 round.
+    let mut cache2 = AutoImplCache::with_disk_dir(&tmp_dir);
+    let mut host2 = PlanHost {
+        originals: &originals1,
+        working: originals1.clone(),
+        resolver: &resolver,
+        plan_id: "export:app:answer:false",
+    };
+    expand_auto_impls(&resolver, &mut cache2, &mut host2)
+        .map_err(|(_, msg)| msg)
+        .expect("warm run");
+    assert_eq!(cache2.stats.rounds, 1);
+    assert_eq!(cache2.stats.executions, 0);
+    assert_eq!(cache2.stats.cache_hits, 1);
+
+    // Edited source module: invalidates plan and re-runs multi-round expansion.
+    let originals3 = BTreeMap::from([("app".into(), make_src(99))]);
+    let mut cache3 = AutoImplCache::with_disk_dir(&tmp_dir);
+    let mut host3 = PlanHost {
+        originals: &originals3,
+        working: originals3.clone(),
+        resolver: &resolver,
+        plan_id: "export:app:answer:false",
+    };
+    expand_auto_impls(&resolver, &mut cache3, &mut host3)
+        .map_err(|(_, msg)| msg)
+        .expect("edited run");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(cache3.stats.rounds >= 2);
+    assert_eq!(cache3.stats.executions, 0);
+    assert_eq!(cache3.stats.cache_hits, 1);
+}

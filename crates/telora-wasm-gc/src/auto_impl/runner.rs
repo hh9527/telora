@@ -451,6 +451,73 @@ pub trait AutoImplHost {
         sealed: SealedMir<'_>,
     ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>>;
     fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String>;
+    fn expansion_plan_id(&self) -> Option<String> {
+        None
+    }
+    fn read_module_source(&self, _module_name: &str) -> Option<String> {
+        None
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExpansionPlan {
+    version: String,
+    builtins_fp: String,
+    modules: Vec<(String, String)>,
+    plugins: Vec<(String, String, String)>,
+    expansions: Vec<(String, String, String, String)>,
+}
+
+const EXPANSION_PLAN_VERSION: &str = "telora.auto_impl.plan.v1";
+
+fn sha256_document(doc: &telora_core::DocumentText) -> String {
+    let mut ctx = telora_sha256::Context::default();
+    ctx.update(&(doc.byte_len() as u64).to_be_bytes());
+    for chunk in doc.chunks() {
+        ctx.update(chunk.as_bytes());
+    }
+    ctx.finish().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn try_load_expansion_plan(
+    dir: &Path,
+    plan_path: &Path,
+    resolver: &PluginResolver<'_>,
+    cache: &mut AutoImplCache,
+    host: &impl AutoImplHost,
+) -> Option<Vec<(String, String, String, String)>> {
+    let raw = fs::read_to_string(plan_path).ok()?;
+    let plan: ExpansionPlan = serde_json::from_str(&raw).ok()?;
+    if plan.version != EXPANSION_PLAN_VERSION
+        || plan.builtins_fp != builtins_fingerprint()
+        || plan.expansions.is_empty()
+    {
+        return None;
+    }
+    for (mod_name, expected_hash) in &plan.modules {
+        let text = host.read_module_source(mod_name)?;
+        if sha256_hex(&[text.as_bytes()]) != *expected_hash {
+            return None;
+        }
+    }
+    for (decl_crate, entry, expected_fp) in &plan.plugins {
+        let fp = plugin_source_fingerprint(decl_crate, entry, resolver, cache).ok()?;
+        if fp != *expected_fp {
+            return None;
+        }
+    }
+    let mut loaded = Vec::with_capacity(plan.expansions.len());
+    for (target_mod, pair_target, pair_trait, cache_key) in plan.expansions {
+        let snippet = if let Some(hit) = cache.outputs.get(&cache_key) {
+            hit.clone()
+        } else {
+            let disk_text = fs::read_to_string(dir.join(format!("{cache_key}.telora"))).ok()?;
+            cache.outputs.insert(cache_key.clone(), disk_text.clone());
+            disk_text
+        };
+        loaded.push((target_mod, pair_target, pair_trait, snippet));
+    }
+    Some(loaded)
 }
 
 /// Repeatedly solves Stage 1, inspects only the reachable `AutoImplId`s from the
@@ -462,12 +529,90 @@ pub fn expand_auto_impls(
     host: &mut impl AutoImplHost,
 ) -> Result<Mir, (Option<Mir>, String)> {
     let mut expanded = BTreeSet::<(String, String)>::new();
+    let plan_path = match (&cache.disk_dir, host.expansion_plan_id()) {
+        (Some(dir), Some(plan_id)) => Some((
+            dir.clone(),
+            dir.join(format!(
+                "plan-{}.json",
+                sha256_hex(&[b"telora.auto_impl.plan_id.v1", plan_id.as_bytes()])
+            )),
+        )),
+        _ => None,
+    };
+    let mut plan_preseeded = false;
+    if let Some((dir, path)) = &plan_path
+        && let Some(loaded) = try_load_expansion_plan(dir, path, resolver, cache, host)
+    {
+        for (target_mod, pair_target, pair_trait, snippet) in loaded {
+            host.append_source(&target_mod, &snippet)
+                .map_err(|e| (None, e))?;
+            expanded.insert((pair_target, pair_trait));
+            cache.stats.cache_hits += 1;
+        }
+        plan_preseeded = true;
+    }
+
+    let mut original_module_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut modified_modules: BTreeSet<String> = BTreeSet::new();
+    let mut used_plugins: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut applied_expansions: Vec<(String, String, String, String)> = Vec::new();
+    let record_modules = |mir: &Mir,
+                          hashes: &mut BTreeMap<String, String>,
+                          modified: &BTreeSet<String>| {
+        for module in &mir.modules {
+            if module.name == "std"
+                || module.name.starts_with("std/")
+                || modified.contains(&module.name)
+                || hashes.contains_key(&module.name)
+            {
+                continue;
+            }
+            if let telora_core::mir::ModuleState::Source { source, .. } = module.state
+                && let Some(doc) = mir.sources.get(source).text().document()
+            {
+                hashes.insert(module.name.clone(), sha256_document(doc));
+            }
+        }
+    };
+    let save_plan = |mir: &Mir,
+                     plan_path: &Option<(PathBuf, PathBuf)>,
+                     plan_preseeded: bool,
+                     applied: &[(String, String, String, String)],
+                     modules: &BTreeMap<String, String>,
+                     plugins: &BTreeMap<(String, String), String>| {
+        if !plan_preseeded
+            && !applied.is_empty()
+            && mir.type_fns.is_empty()
+            && let Some((dir, path)) = plan_path
+        {
+            let plan = ExpansionPlan {
+                version: EXPANSION_PLAN_VERSION.to_owned(),
+                builtins_fp: builtins_fingerprint().to_owned(),
+                modules: modules
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                plugins: plugins
+                    .iter()
+                    .map(|((c, e), fp)| (c.clone(), e.clone(), fp.clone()))
+                    .collect(),
+                expansions: applied.to_vec(),
+            };
+            if let Ok(json) = serde_json::to_vec(&plan) {
+                let _ = fs::create_dir_all(dir);
+                let _ = fs::write(path, json);
+            }
+        }
+    };
 
     for round in 0..MAX_EXPANSION_ROUNDS {
         let mut mir = host.solve(&expanded);
         cache.stats.rounds = round + 1;
         if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err((Some(mir), String::new()));
+        }
+        if !plan_preseeded {
+            record_modules(&mir, &mut original_module_hashes, &modified_modules);
         }
         if !mir.auto_impls.iter().any(|record| {
             let target_sym = &mir.symbols[record.target_symbol.index()];
@@ -485,6 +630,14 @@ pub fn expand_auto_impls(
                 format!("{trait_mod}::{}", trait_sym.name),
             ))
         }) {
+            save_plan(
+                &mir,
+                &plan_path,
+                plan_preseeded,
+                &applied_expansions,
+                &original_module_hashes,
+                &used_plugins,
+            );
             return Ok(mir);
         }
         let sealed = match mir.seal() {
@@ -520,6 +673,14 @@ pub fn expand_auto_impls(
             !expanded.contains(&pair_key)
         });
         if pending_ids.is_empty() {
+            save_plan(
+                &mir,
+                &plan_path,
+                plan_preseeded,
+                &applied_expansions,
+                &original_module_hashes,
+                &used_plugins,
+            );
             return Ok(mir);
         }
 
@@ -651,8 +812,27 @@ pub fn expand_auto_impls(
                 }
             };
 
+            if !plan_preseeded && !original_module_hashes.contains_key(&target_mod) {
+                if let Some(orig) = host.read_module_source(&target_mod) {
+                    original_module_hashes
+                        .insert(target_mod.clone(), sha256_hex(&[orig.as_bytes()]));
+                }
+            }
             host.append_source(&target_mod, &snippet)
                 .map_err(|e| (None, e))?;
+            modified_modules.insert(target_mod.clone());
+            if !plan_preseeded {
+                used_plugins.insert(
+                    (trait_spec_crate, record.plugin_entry.clone()),
+                    plugin_fp,
+                );
+                applied_expansions.push((
+                    target_mod,
+                    pair_key.0.clone(),
+                    pair_key.1.clone(),
+                    cache_key,
+                ));
+            }
             expanded.insert(pair_key);
         }
 

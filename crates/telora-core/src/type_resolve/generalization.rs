@@ -71,11 +71,14 @@ impl Solver<'_> {
             });
         }
         let mut edges = vec![vec![]; count];
+        let mut owned_stamp = vec![0u32; self.mir.hir.len()];
+        let mut owned_epoch = 0u32;
         for index in 0..count {
             // Expansive bindings can connect recursive functions too, e.g.
             // a -> b -> {call: a}. Keep them in the dependency graph even
             // though they cannot introduce an implicit scheme themselves.
             let extra_nodes;
+            let is_candidate = self.generalizations[index].is_some();
             let nodes = if let Some(candidate) = &self.generalizations[index] {
                 &candidate.nodes
             } else {
@@ -104,7 +107,16 @@ impl Solver<'_> {
                 extra_nodes = nodes;
                 &extra_nodes
             };
-            let owned = nodes.iter().copied().collect::<BTreeSet<_>>();
+            if is_candidate {
+                owned_epoch = owned_epoch.wrapping_add(1);
+                if owned_epoch == 0 {
+                    owned_stamp.fill(0);
+                    owned_epoch = 1;
+                }
+                for &node in nodes {
+                    owned_stamp[node.index()] = owned_epoch;
+                }
+            }
             let mut captures = BTreeSet::new();
             let mut dependencies = BTreeSet::new();
             for &node in nodes {
@@ -124,10 +136,11 @@ impl Solver<'_> {
                     ) {
                         dependencies.insert(symbol);
                     }
-                    if !self.mir.symbols[symbol.index()]
-                        .declarations
-                        .iter()
-                        .any(|node| owned.contains(node))
+                    if is_candidate
+                        && !self.mir.symbols[symbol.index()]
+                            .declarations
+                            .iter()
+                            .any(|node| owned_stamp[node.index()] == owned_epoch)
                     {
                         captures.insert(symbol);
                     }
@@ -142,17 +155,24 @@ impl Solver<'_> {
             // Recursive components retain the original shared monomorphic slots.
             self.generalizations[index] = None;
         }
+        let mut seen_sym_stamp = vec![0u32; count];
+        let mut sym_epoch = 0u32;
         for index in 0..count {
             if self.generalizations[index].is_none() {
                 continue;
             }
             let mut pending = edges[index].clone();
-            let mut seen = BTreeSet::new();
+            sym_epoch = sym_epoch.wrapping_add(1);
+            if sym_epoch == 0 {
+                seen_sym_stamp.fill(0);
+                sym_epoch = 1;
+            }
             let mut dependencies = vec![];
             while let Some(target) = pending.pop() {
-                if !seen.insert(target) {
+                if seen_sym_stamp[target] == sym_epoch {
                     continue;
                 }
+                seen_sym_stamp[target] = sym_epoch;
                 if self.generalizations[target].is_some() {
                     dependencies.push(SymbolId(target as u32));
                 } else {
@@ -164,6 +184,13 @@ impl Solver<'_> {
     }
 
     pub(super) fn unknown_leaves(&self, slot: TypeSlotId) -> Vec<TypeSlotId> {
+        let slot = self.root(slot);
+        match self.term(slot) {
+            Some(term) if term.arguments.is_empty() => return vec![],
+            None if self.mir.ty_slots[slot.index()] == TypeState::Unknown => return vec![slot],
+            None => return vec![],
+            Some(_) => {}
+        }
         let mut pending = vec![slot];
         let mut seen = BTreeSet::new();
         let mut result = vec![];
@@ -182,6 +209,25 @@ impl Solver<'_> {
     }
 
     pub(super) fn generalize_ready(&mut self) -> bool {
+        let ready = self
+            .generalizations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| {
+                candidate
+                    .as_ref()
+                    .filter(|candidate| {
+                        candidate
+                            .dependencies
+                            .iter()
+                            .all(|symbol| self.generalizations[symbol.index()].is_none())
+                    })
+                    .map(|_| index)
+            })
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            return false;
+        }
         let mut blocked = BTreeSet::new();
         let mut constrained = BTreeSet::new();
         // Pending derived results are not independent holes. Solver-only
@@ -259,25 +305,6 @@ impl Solver<'_> {
         for requirement in &self.mir.bound_requirements {
             blocked.extend(self.unknown_leaves(requirement.subject));
             constrained.extend(self.unknown_leaves(requirement.subject));
-        }
-        let ready = self
-            .generalizations
-            .iter()
-            .enumerate()
-            .filter_map(|(index, candidate)| {
-                candidate
-                    .as_ref()
-                    .filter(|candidate| {
-                        candidate
-                            .dependencies
-                            .iter()
-                            .all(|symbol| self.generalizations[symbol.index()].is_none())
-                    })
-                    .map(|_| index)
-            })
-            .collect::<Vec<_>>();
-        if ready.is_empty() {
-            return false;
         }
         for index in ready {
             let candidate = self.generalizations[index].take().unwrap();

@@ -1,6 +1,6 @@
 //! Explicit source interfaces. Invalid interfaces remain inspectable but cannot seal.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclarationContractState {
@@ -20,13 +20,27 @@ pub struct DeclarationContract {
 }
 
 impl Mir {
-    fn contract_hole(&self, annotation: HirId) -> Option<HirId> {
+    fn contract_hole(
+        &self,
+        annotation: HirId,
+        no_hole: &mut [bool],
+        seen_stamp: &mut [u32],
+        stamp: &mut u32,
+        visited: &mut Vec<HirId>,
+    ) -> Option<HirId> {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen_stamp.fill(0);
+            *stamp = 1;
+        }
+        visited.clear();
         let mut pending = vec![annotation];
-        let mut seen = BTreeSet::new();
         while let Some(node) = pending.pop() {
-            if !seen.insert(node) {
+            if no_hole[node.index()] || seen_stamp[node.index()] == *stamp {
                 continue;
             }
+            seen_stamp[node.index()] = *stamp;
+            visited.push(node);
             let syntax = &self.hir[node.index()];
             if matches!(syntax.kind, HirKind::InferredTypeArgument) {
                 return Some(node);
@@ -50,6 +64,9 @@ impl Mir {
                         }),
                 );
             }
+        }
+        for &node in visited.iter() {
+            no_hole[node.index()] = true;
         }
         None
     }
@@ -97,6 +114,10 @@ impl Mir {
                 exports.push(export);
             }
         }
+        let mut no_hole = vec![false; self.hir.len()];
+        let mut seen_stamp = vec![0u32; self.hir.len()];
+        let mut stamp = 0u32;
+        let mut visited = Vec::new();
         declarations
             .into_iter()
             .filter_map(|(symbol, exports)| {
@@ -114,7 +135,13 @@ impl Mir {
                         });
                 let state = match annotation {
                     None => DeclarationContractState::Missing,
-                    Some(annotation) => match self.contract_hole(annotation) {
+                    Some(annotation) => match self.contract_hole(
+                        annotation,
+                        &mut no_hole,
+                        &mut seen_stamp,
+                        &mut stamp,
+                        &mut visited,
+                    ) {
                         Some(hole) => DeclarationContractState::Incomplete(hole),
                         None => match self
                             .symbol_types

@@ -258,6 +258,15 @@ pub(crate) fn solve_and_expand_export(
             self.inventory
                 .append_generated_source(target_module, snippet)
         }
+        fn expansion_plan_id(&self) -> Option<String> {
+            Some(format!(
+                "export:{}:{}:{}",
+                self.root, self.export_name, self.transform
+            ))
+        }
+        fn read_module_source(&self, module_name: &str) -> Option<String> {
+            self.inventory.read_original_source(module_name)
+        }
     }
 
     let workspace = inventory.workspace();
@@ -333,6 +342,12 @@ pub(crate) fn solve_and_expand_modules(
         fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
             self.inventory
                 .append_generated_source(target_module, snippet)
+        }
+        fn expansion_plan_id(&self) -> Option<String> {
+            Some(format!("modules:{}", self.roots.join(",")))
+        }
+        fn read_module_source(&self, module_name: &str) -> Option<String> {
+            self.inventory.read_original_source(module_name)
         }
     }
 
