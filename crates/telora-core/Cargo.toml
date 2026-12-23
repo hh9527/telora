@@ -7,6 +7,7 @@ edition.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+telora-cst = { path = "../telora-cst" }
 telora-data = { path = "../telora-data", features = ["serde"] }
 codespan-reporting = "0.13"
 regex = "1.12"
@@ -14,13 +15,8 @@ regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tree-sitter = "=0.25.10"
-tree-sitter-telora = { path = "../../tree-sitter-telora" }
 
 [features]
 default = []
 # Unsafe experimental surface for handwritten mutable performance oracles only.
 experimental-mut-oracle = []
-
-[dev-dependencies]
-telora-cst = { path = "../telora-cst" }

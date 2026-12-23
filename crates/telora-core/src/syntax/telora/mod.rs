@@ -1,30 +1,63 @@
 pub mod ast;
 pub mod cst;
 mod token;
-mod tree_sitter;
 pub use cst::CstData;
 pub use token::Token;
 
+fn convert_errors(errors: Vec<telora_cst::ParseError>) -> Vec<cst::Diagnostic> {
+    errors
+        .into_iter()
+        .map(|error| {
+            cst::Diagnostic::error()
+                .with_message(error.message)
+                .with_labels(vec![codespan_reporting::diagnostic::Label::primary(
+                    (),
+                    error.span,
+                )])
+        })
+        .collect()
+}
+
 /// Parse with cooperative cancellation. A cancelled parse publishes no CST.
-/// Checks during parsing (including source reads), token/CST traversal, and
-/// structural validation. Individual node operations are not preemptible.
+/// Checks during chunk gathering, lexing, parsing, and structural validation.
+/// Individual node operations are not preemptible.
 pub fn parse_document_cancellable(
     source_id: crate::source::SourceId,
     source: &crate::document::DocumentText,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<super::Parse<CstData>> {
-    tree_sitter::parse_document_cancellable(source_id, source, cancelled)
+    let mut is_cancelled = false;
+    let mut check = || {
+        if !is_cancelled && cancelled() {
+            is_cancelled = true;
+        }
+        is_cancelled
+    };
+    let output = telora_cst::parse_chunks_cancellable(source.chunks(), &mut check)?;
+    finish_parse_cancellable(
+        source_id,
+        output.syntax,
+        convert_errors(output.errors),
+        &mut check,
+    )
 }
 
 pub fn parse(source_id: crate::source::SourceId, source: &str) -> super::Parse<CstData> {
-    tree_sitter::parse(source_id, source)
+    let output = telora_cst::parse(source);
+    finish_parse_cancellable(
+        source_id,
+        output.syntax,
+        convert_errors(output.errors),
+        &mut || false,
+    )
+    .expect("uncancelled parse")
 }
 
 pub fn parse_document(
     source_id: crate::source::SourceId,
     source: &crate::document::DocumentText,
 ) -> super::Parse<CstData> {
-    tree_sitter::parse_document(source_id, source)
+    parse_document_cancellable(source_id, source, &mut || false).expect("uncancelled parse")
 }
 
 fn finish_parse_cancellable(

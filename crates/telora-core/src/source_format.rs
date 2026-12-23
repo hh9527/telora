@@ -1,5 +1,8 @@
 //! Syntax-only source formatting. Literal bytes and the non-trivia CST are preserved.
-use tree_sitter::{Node, Parser};
+use crate::syntax::telora::{
+    CstData, Token,
+    cst::{Node, NodeRef, Rule},
+};
 
 const INDENT: usize = 4;
 
@@ -14,87 +17,116 @@ pub fn format(source: &str, width: usize) -> Result<String, String> {
     }
     let mut database = crate::SourceDatabase::default();
     let id = database.add("<fmt>", source);
-    let parsed = crate::syntax::telora::parse(id, source);
-    if let Some(error) = parsed.diagnostics.first() {
+    let original = crate::syntax::telora::parse(id, source);
+    if let Some(error) = original.diagnostics.first() {
         return Err(database.render(error));
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_telora::LANGUAGE.into())
-        .map_err(|e| e.to_string())?;
-    let original = parser
-        .parse(source, None)
-        .ok_or("source parse interrupted")?;
-    if original.root_node().has_error() {
-        return Err("cannot format a source with syntax errors".into());
+    let doc = Formatter {
+        source,
+        cst: &original.syntax,
     }
-    let doc = Formatter { source }.node(original.root_node());
+    .node(NodeRef::ROOT);
     let mut result = doc.render(width);
     if !result.is_empty() && !result.ends_with('\n') {
         result.push('\n');
     }
-    let formatted = parser
-        .parse(&result, None)
-        .ok_or("formatted parse interrupted")?;
+    let formatted_id = database.add("<fmt-check>", &result);
+    let formatted = crate::syntax::telora::parse(formatted_id, &result);
     // Fail closed: spacing must preserve both syntax shape and exact token/literal bytes.
-    if formatted.root_node().has_error()
-        || fingerprint(original.root_node(), source) != fingerprint(formatted.root_node(), &result)
+    if !formatted.diagnostics.is_empty()
+        || fingerprint(&original.syntax, source) != fingerprint(&formatted.syntax, &result)
     {
         return Err("formatter changed the syntax structure; source was not written".into());
     }
     Ok(result)
 }
 
-fn trivia(node: Node<'_>) -> bool {
-    matches!(node.kind(), "spaces" | "tabs" | "newline")
+fn trivia(cst: &CstData, node: NodeRef) -> bool {
+    matches!(cst.get(node), Node::Token(Token::Whitespace, _))
 }
 
-fn atomic(node: Node<'_>) -> bool {
-    node.child_count() == 0
-        || matches!(
-            node.kind(),
-            "string_expr"
-                | "string_pattern"
-                | "string_literal"
-                | "raw_string"
-                | "concat_string"
-                | "bytes_expr"
-                | "comment"
-        )
+fn is_comment(cst: &CstData, node: NodeRef) -> bool {
+    matches!(cst.get(node), Node::Token(Token::Comment, _))
 }
 
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.children(&mut cursor)
-        .filter(|node| !trivia(*node))
+fn atomic(cst: &CstData, node: NodeRef) -> bool {
+    match cst.get(node) {
+        Node::Token(..) => true,
+        Node::Rule(rule, _) => matches!(
+            rule,
+            Rule::StringExpr
+                | Rule::StringPattern
+                | Rule::StringLiteral
+                | Rule::ConcatExpression
+                | Rule::BytesExpr
+        ),
+    }
+}
+
+fn is_empty_body(cst: &CstData, node: NodeRef) -> bool {
+    matches!(cst.get(node), Node::Rule(Rule::Body | Rule::ModuleBody, _))
+        && cst.children(node).all(|child| trivia(cst, child))
+}
+
+fn children(cst: &CstData, node: NodeRef) -> Vec<NodeRef> {
+    cst.children(node)
+        .filter(|&child| !trivia(cst, child) && !is_empty_body(cst, child))
         .collect()
 }
 
-fn fingerprint(node: Node<'_>, source: &str) -> Vec<(String, String)> {
+#[derive(Debug, PartialEq, Eq)]
+enum FpItem {
+    Open(Rule),
+    Close,
+    Token(Token, String),
+    Atomic(Rule, String),
+    Comment(String),
+}
+
+fn fingerprint(cst: &CstData, source: &str) -> Vec<FpItem> {
     let mut result = Vec::new();
-    let mut stack = vec![(node, false)];
+    let mut stack = vec![(NodeRef::ROOT, false)];
     while let Some((node, end)) = stack.pop() {
-        if trivia(node) || node.kind() == "comment" {
+        if trivia(cst, node) || is_comment(cst, node) {
             continue;
         }
         if end {
-            result.push((")".into(), String::new()));
-        } else if atomic(node) {
-            result.push((node.kind().into(), source[node.byte_range()].into()));
-        } else {
-            result.push((node.kind().into(), "(".into()));
-            stack.push((node, true));
-            stack.extend(children(node).into_iter().rev().map(|child| (child, false)));
+            result.push(FpItem::Close);
+            continue;
+        }
+        match cst.get(node) {
+            Node::Token(tok, _) => {
+                result.push(FpItem::Token(tok, source[cst.span(node)].into()));
+            }
+            Node::Rule(rule, _) if atomic(cst, node) => {
+                result.push(FpItem::Atomic(rule, source[cst.span(node)].into()));
+            }
+            Node::Rule(rule, _) => {
+                result.push(FpItem::Open(rule));
+                stack.push((node, true));
+                stack.extend(
+                    cst.children(node)
+                        .filter(|&child| !trivia(cst, child))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, false)),
+                );
+            }
         }
     }
     // Comments can attach to a different parent after a line break, but their order
     // and contents must remain exact too.
-    let mut stack = vec![node];
+    let mut stack = vec![NodeRef::ROOT];
     while let Some(node) = stack.pop() {
-        if node.kind() == "comment" {
-            result.push(("comment".into(), source[node.byte_range()].into()));
-        } else if !atomic(node) {
-            stack.extend(children(node).into_iter().rev());
+        if is_comment(cst, node) {
+            result.push(FpItem::Comment(source[cst.span(node)].into()));
+        } else if !atomic(cst, node) {
+            let kids: Vec<_> = cst
+                .children(node)
+                .filter(|&child| !trivia(cst, child))
+                .collect();
+            stack.extend(kids.into_iter().rev());
         }
     }
     result
@@ -102,57 +134,61 @@ fn fingerprint(node: Node<'_>, source: &str) -> Vec<(String, String)> {
 
 struct Formatter<'a> {
     source: &'a str,
+    cst: &'a CstData,
 }
 
 impl Formatter<'_> {
-    fn text(&self, node: Node<'_>) -> &str {
-        &self.source[node.byte_range()]
+    fn text(&self, node: NodeRef) -> &str {
+        &self.source[self.cst.span(node)]
     }
 
-    fn node(&self, node: Node<'_>) -> Doc {
-        if trivia(node) {
+    fn node(&self, node: NodeRef) -> Doc {
+        if trivia(self.cst, node) {
             return Doc::text("");
         }
-        if atomic(node) {
+        if atomic(self.cst, node) {
             return Doc::text(self.text(node));
         }
-        let nodes = children(node);
-        if matches!(node.kind(), "source_file" | "module_body" | "block_body") {
-            return self.sequence(&nodes, node.kind(), true);
+        let Node::Rule(rule, _) = self.cst.get(node) else {
+            return Doc::text(self.text(node));
+        };
+        let nodes = children(self.cst, node);
+        if matches!(rule, Rule::Program | Rule::ModuleBody | Rule::Body) {
+            return self.sequence(&nodes, rule, true);
         }
         // Delimiters occur as direct children, so nested pairs cannot be confused.
         let opening = nodes
             .iter()
-            .position(|n| matches!(self.text(*n), "{" | "[" | "(" | "\\("));
+            .position(|&n| matches!(self.text(n), "{" | "[" | "(" | "\\("));
         if let Some(open) = opening {
             let close_text = match self.text(nodes[open]) {
                 "{" => "}",
                 "[" => "]",
                 _ => ")",
             };
-            if let Some(close) = nodes.iter().rposition(|n| self.text(*n) == close_text) {
+            if let Some(close) = nodes.iter().rposition(|&n| self.text(n) == close_text) {
                 if close > open {
                     let mut docs = vec![];
                     if open > 0 {
-                        docs.push(self.sequence(&nodes[..open], node.kind(), false));
-                        docs.push(self.separator(nodes[open - 1], nodes[open], node.kind(), false));
+                        docs.push(self.sequence(&nodes[..open], rule, false));
+                        docs.push(self.separator(nodes[open - 1], nodes[open], rule, false));
                     }
                     docs.push(Doc::text(self.text(nodes[open])));
                     if close > open + 1 {
                         let hard = matches!(
-                            node.kind(),
-                            "block"
-                                | "enum_initializer"
-                                | "trait_binding"
-                                | "impl_binding"
-                                | "match_expr"
-                        ) || node.kind() == "struct_initializer"
-                            && self.text(nodes[open]) == "{";
+                            rule,
+                            Rule::Block
+                                | Rule::EnumInitializer
+                                | Rule::TraitBinding
+                                | Rule::ImplBinding
+                                | Rule::MatchExpr
+                        ) || (rule == Rule::StructInitializer
+                            && self.text(nodes[open]) == "{");
                         let boundary = if hard { Doc::hard() } else { Doc::line("") };
                         docs.push(
                             Doc::concat(vec![
                                 boundary.clone(),
-                                self.sequence(&nodes[open + 1..close], node.kind(), hard),
+                                self.sequence(&nodes[open + 1..close], rule, hard),
                             ])
                             .nest(),
                         );
@@ -163,31 +199,33 @@ impl Formatter<'_> {
                         docs.push(self.separator(
                             nodes[close],
                             nodes[close + 1],
-                            node.kind(),
+                            rule,
                             false,
                         ));
-                        docs.push(self.sequence(&nodes[close + 1..], node.kind(), false));
+                        docs.push(self.sequence(&nodes[close + 1..], rule, false));
                     }
                     return Doc::concat(docs).group();
                 }
             }
         }
-        self.sequence(&nodes, node.kind(), false)
+        self.sequence(&nodes, rule, false)
     }
 
-    fn sequence(&self, nodes: &[Node<'_>], parent: &str, hard: bool) -> Doc {
+    fn sequence(&self, nodes: &[NodeRef], parent: Rule, hard: bool) -> Doc {
         let mut docs = vec![];
-        for (index, node) in nodes.iter().enumerate() {
+        for (index, &node) in nodes.iter().enumerate() {
             if index > 0 {
-                docs.push(self.separator(nodes[index - 1], *node, parent, hard));
+                docs.push(self.separator(nodes[index - 1], node, parent, hard));
             }
-            docs.push(self.node(*node));
+            docs.push(self.node(node));
         }
         Doc::concat(docs)
     }
 
-    fn statement_break(&self, left: Node<'_>, right: Node<'_>) -> Doc {
-        let gap = &self.source[left.end_byte()..right.start_byte()];
+    fn statement_break(&self, left: NodeRef, right: NodeRef) -> Doc {
+        let left_end = self.cst.span(left).end;
+        let right_start = self.cst.span(right).start;
+        let gap = &self.source[left_end..right_start];
         if gap.bytes().filter(|byte| *byte == b'\n').count() >= 2 {
             Doc::concat(vec![Doc::hard(), Doc::hard()])
         } else {
@@ -195,23 +233,25 @@ impl Formatter<'_> {
         }
     }
 
-    fn separator(&self, left: Node<'_>, right: Node<'_>, parent: &str, hard: bool) -> Doc {
+    fn separator(&self, left: NodeRef, right: NodeRef, parent: Rule, hard: bool) -> Doc {
         let a = self.text(left);
         let b = self.text(right);
-        if left.kind() == "comment" {
+        if is_comment(self.cst, left) {
             return Doc::hard();
         }
-        if right.kind() == "comment" {
-            return if left.end_position().row == right.start_position().row {
+        if is_comment(self.cst, right) {
+            let left_end = self.cst.span(left).end;
+            let right_start = self.cst.span(right).start;
+            return if !self.source[left_end..right_start].contains(['\n', '\r']) {
                 Doc::text(" ")
             } else {
                 self.statement_break(left, right)
             };
         }
-        if matches!(parent, "module_body" | "block_body" | "source_file") {
+        if matches!(parent, Rule::ModuleBody | Rule::Body | Rule::Program) {
             return self.statement_break(left, right);
         }
-        if left.kind() == "decorator" {
+        if matches!(self.cst.get(left), Node::Rule(Rule::Decorator, _)) {
             return Doc::hard();
         }
         if matches!(b, "," | ";" | ":" | "." | "::" | "?" | "@")
@@ -233,21 +273,28 @@ impl Formatter<'_> {
         if a == ":" {
             return Doc::text(" ");
         }
-        if matches!(parent, "unary_expr" | "trait_bound") && matches!(a, "-" | "!" | "?") {
+        if matches!(parent, Rule::UnaryExpr | Rule::TraitBound) && matches!(a, "-" | "!" | "?") {
             return Doc::text("");
         }
-        if (b == "!" && matches!(parent, "named_intrinsic" | "postfix_intrinsic_suffix"))
+        if (b == "!"
+            && matches!(
+                parent,
+                Rule::NamedIntrinsic | Rule::PostfixIntrinsicSuffix
+            ))
             || matches!(
-                right.kind(),
-                "arguments"
-                    | "parameters"
-                    | "type_arguments"
-                    | "type_parameters"
-                    | "section_arguments"
+                self.cst.get(right),
+                Node::Rule(
+                    Rule::Arguments
+                        | Rule::Parameters
+                        | Rule::TypeArguments
+                        | Rule::TypeParameters
+                        | Rule::SectionArguments,
+                    _
+                )
             )
             || b == "("
             || b == "\\("
-            || b == "[" && matches!(parent, "index_expr" | "type_apply_expr")
+            || (b == "[" && matches!(parent, Rule::IndexExpr | Rule::TypeApplyExpr))
         {
             return Doc::text("");
         }
@@ -451,6 +498,9 @@ mod tests {
         ];
         let mut checked = 0;
         while let Some(path) = pending.pop() {
+            if !path.exists() {
+                continue;
+            }
             if path.is_dir() {
                 pending.extend(
                     std::fs::read_dir(path)
