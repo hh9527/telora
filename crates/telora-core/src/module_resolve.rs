@@ -159,6 +159,7 @@ pub fn resolve_with_discovery_cancellable(
         if cancelled() {
             return None;
         }
+        let hir_start = mir.hir.len();
         let lowered = hir_lower::lower_module(&mut mir, id, source, &parsed.syntax);
         if cancelled() {
             return None;
@@ -182,8 +183,7 @@ pub fn resolve_with_discovery_cancellable(
             .cloned()
             .map(|name| (None, name))
             .collect::<Vec<_>>();
-        let static_roots = mir
-            .hir
+        let static_roots = mir.hir[hir_start..]
             .iter()
             .filter(|node| node.module == id)
             .flat_map(|node| match &node.kind {

@@ -252,9 +252,7 @@ pub(crate) fn solve_and_expand_export(
                 .iter()
                 .find(|id| mir.symbols[id.index()].name == self.export_name)
                 .ok_or_else(|| vec![error(format!("module has no export {:?}", self.export_name))])?;
-            sealed
-                .seal_export(symbol)
-                .map(|exe| exe.auto_impls().to_vec())
+            sealed.auto_impls_for_export(symbol)
         }
         fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
             self.inventory

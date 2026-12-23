@@ -33,6 +33,23 @@ impl Solver<'_> {
         origin: Option<Location>,
     ) -> bool {
         let start = self.evidence_cursor;
+        let mut by_trait_and_arg0: BTreeMap<(SymbolId, TypeConstructor), Vec<usize>> =
+            BTreeMap::new();
+        let mut wildcard_by_trait: BTreeMap<SymbolId, Vec<usize>> = BTreeMap::new();
+        let mut unindexed_impls: Vec<usize> = Vec::new();
+        for (impl_idx, implementation) in self.mir.trait_implementations.iter().enumerate() {
+            match self.impl_head_key(implementation.trait_type) {
+                Some((trait_sym, Some(arg0_ctor))) => by_trait_and_arg0
+                    .entry((trait_sym, arg0_ctor))
+                    .or_default()
+                    .push(impl_idx),
+                Some((trait_sym, None)) => wildcard_by_trait
+                    .entry(trait_sym)
+                    .or_default()
+                    .push(impl_idx),
+                None => unindexed_impls.push(impl_idx),
+            }
+        }
         while self.evidence_cursor < self.mir.evidence.len() {
             if !self.check_type_expansion(origin) {
                 for node in &mut self.mir.evidence[start..] {
@@ -56,13 +73,32 @@ impl Solver<'_> {
                 self.mir.evidence[index].state = BoundState::Rejected;
                 continue;
             };
-            let mut candidates = vec![];
-            let implementations = self.mir.trait_implementations.clone();
-            for implementation in implementations {
+            let mut candidates: Vec<(usize, BTreeMap<SymbolId, TypeId>)> = vec![];
+            let raw_head = self.impl_head_key(raw);
+            let candidate_indices: Vec<usize> = match raw_head {
+                Some((trait_sym, Some(arg0_ctor))) => by_trait_and_arg0
+                    .get(&(trait_sym, arg0_ctor))
+                    .into_iter()
+                    .flatten()
+                    .chain(wildcard_by_trait.get(&trait_sym).into_iter().flatten())
+                    .chain(unindexed_impls.iter())
+                    .copied()
+                    .collect(),
+                Some((trait_sym, None)) => wildcard_by_trait
+                    .get(&trait_sym)
+                    .into_iter()
+                    .flatten()
+                    .chain(unindexed_impls.iter())
+                    .copied()
+                    .collect(),
+                None => (0..self.mir.trait_implementations.len()).collect(),
+            };
+            for impl_idx in candidate_indices {
+                let implementation = &self.mir.trait_implementations[impl_idx];
                 let mut substitutions = BTreeMap::new();
                 if self.match_type(implementation.trait_type, raw, &mut substitutions) {
                     let mut applicable = true;
-                    if let Some(bridge) = self.compiler_codec_bridge(&implementation) {
+                    if let Some(bridge) = self.compiler_codec_bridge(implementation) {
                         applicable = matches!(
                             self.mir.types[subject.index()].constructor,
                             TypeConstructor::Nominal(sym)
@@ -71,29 +107,33 @@ impl Solver<'_> {
                                     CodecBridge::FromStr => attrs.decode_by_parse,
                                 })
                         );
-                    } else if self.compiler_regex_parse_bridge(&implementation) {
+                    } else if self.compiler_regex_parse_bridge(implementation) {
                         applicable = self.mir.regex_parsers.iter().any(|parser| {
                             let mut sub = BTreeMap::new();
                             self.match_type(parser.owner, subject, &mut sub)
                         });
                     }
                     if applicable {
-                        candidates.push((implementation, substitutions));
+                        candidates.push((impl_idx, substitutions));
                     }
                 }
             }
-            if candidates
-                .iter()
-                .any(|(implementation, _)| self.concrete_implementation(implementation))
-            {
-                candidates
-                    .retain(|(implementation, _)| self.concrete_implementation(implementation));
+            if candidates.iter().any(|(impl_idx, _)| {
+                self.concrete_implementation(&self.mir.trait_implementations[*impl_idx])
+            }) {
+                candidates.retain(|(impl_idx, _)| {
+                    self.concrete_implementation(&self.mir.trait_implementations[*impl_idx])
+                });
             } else if let Some(rank) = candidates
                 .iter()
-                .map(|(implementation, _)| self.fallback_rank(implementation))
+                .map(|(impl_idx, _)| {
+                    self.fallback_rank(&self.mir.trait_implementations[*impl_idx])
+                })
                 .max()
             {
-                candidates.retain(|(implementation, _)| self.fallback_rank(implementation) == rank);
+                candidates.retain(|(impl_idx, _)| {
+                    self.fallback_rank(&self.mir.trait_implementations[*impl_idx]) == rank
+                });
             }
             if candidates.len() != 1 {
                 self.mir.evidence[index].state = if candidates.is_empty() {
@@ -103,12 +143,20 @@ impl Solver<'_> {
                 };
                 continue;
             }
-            let (implementation, substitutions) = candidates.pop().unwrap();
-            self.mir.evidence[index].auto_impl = implementation.auto_impl;
-            self.mir.evidence[index].implementation = Some(implementation.symbol);
+            let (impl_idx, substitutions) = candidates.pop().unwrap();
+            let (impl_symbol, impl_auto_impl, impl_requirements) = {
+                let implementation = &self.mir.trait_implementations[impl_idx];
+                (
+                    implementation.symbol,
+                    implementation.auto_impl,
+                    implementation.requirements.clone(),
+                )
+            };
+            self.mir.evidence[index].auto_impl = impl_auto_impl;
+            self.mir.evidence[index].implementation = Some(impl_symbol);
             self.mir.evidence[index].arguments =
                 substitutions.iter().map(|(&p, &t)| (p, t)).collect();
-            for (parameter, bound) in implementation.requirements {
+            for (parameter, bound) in impl_requirements {
                 let Some(&subject) = substitutions.get(&parameter) else {
                     self.mir.evidence[index].state = BoundState::Unresolved;
                     continue;

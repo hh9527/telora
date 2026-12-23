@@ -469,6 +469,24 @@ pub fn expand_auto_impls(
         if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return Err((Some(mir), String::new()));
         }
+        if !mir.auto_impls.iter().any(|record| {
+            let target_sym = &mir.symbols[record.target_symbol.index()];
+            let target_mod = target_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.as_str())
+                .unwrap_or("");
+            let trait_sym = &mir.symbols[record.trait_symbol.index()];
+            let trait_mod = trait_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.as_str())
+                .unwrap_or("");
+            !expanded.contains(&(
+                format!("{target_mod}::{}", target_sym.name),
+                format!("{trait_mod}::{}", trait_sym.name),
+            ))
+        }) {
+            return Ok(mir);
+        }
         let sealed = match mir.seal() {
             Ok(sealed) => sealed,
             Err(ds) => {
@@ -729,9 +747,7 @@ impl AutoImplHost for InMemoryHost<'_> {
                     locs: vec![],
                 }]
             })?;
-        sealed
-            .seal_export(symbol)
-            .map(|exe| exe.auto_impls().to_vec())
+        sealed.auto_impls_for_export(symbol)
     }
 
     fn append_source(&mut self, target_mod: &str, snippet: &str) -> Result<(), String> {

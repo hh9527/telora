@@ -231,27 +231,33 @@ impl FunctionBodyDependencyGraph {
                 .or_default()
                 .push(root);
         }
-        let call_callees = mir
-            .hir
-            .iter()
-            .filter(|node| matches!(node.kind, HirKind::Call))
-            .flat_map(|node| {
-                node.children
-                    .iter()
-                    .filter(|edge| edge.role == Role::Callee)
-                    .map(|edge| edge.node)
-            })
-            .collect::<BTreeSet<_>>();
+        let mut call_callees = vec![false; mir.hir.len()];
+        for node in &mir.hir {
+            if matches!(node.kind, HirKind::Call) {
+                for edge in &node.children {
+                    if edge.role == Role::Callee {
+                        call_callees[edge.node.index()] = true;
+                    }
+                }
+            }
+        }
         let parameter_targets = propagate_parameter_targets(mir, &roots, &function_index);
         let mut functions = Vec::with_capacity(roots.len());
+        let mut seen_stamp = vec![0u32; mir.hir.len()];
+        let mut stamp = 0u32;
         for (index, root) in roots.iter().copied().enumerate() {
             let mut dependencies = BTreeSet::new();
             let mut pending = body_roots(mir, root.node);
-            let mut seen = BTreeSet::new();
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_stamp.fill(0);
+                stamp = 1;
+            }
             while let Some(node) = pending.pop() {
-                if !seen.insert(node) {
+                if seen_stamp[node.index()] == stamp {
                     continue;
                 }
+                seen_stamp[node.index()] = stamp;
                 if node != root.node && is_function_body(mir, node) {
                     if let Some(&target) = function_index.ids.get(&ExecutionRoot {
                         node,
@@ -285,7 +291,7 @@ impl FunctionBodyDependencyGraph {
                         dependencies.insert(FunctionBodyDependency::TopLevel(symbol));
                     }
                     if matches!(mir.symbols[symbol.index()].kind, SymbolKind::Parameter)
-                        && call_callees.contains(&node)
+                        && call_callees[node.index()]
                         && let Some(signature) = effective_type(mir, root.instance, node)
                         && mir.types[signature.index()].constructor == TypeConstructor::Function
                     {

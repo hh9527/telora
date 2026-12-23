@@ -340,6 +340,73 @@ impl<'a> SealedMir<'a> {
         self.publish_execution(node, roots, regex_parsers, checks)
     }
 
+    /// Collect AutoImpls reachable from `export` without building the full
+    /// `FunctionBodyDependencyGraph`.
+    pub fn auto_impls_for_export(self, export: SymbolId) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let failure = |message: &str| {
+            vec![Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: message.into(),
+                locs: vec![],
+            }]
+        };
+        let symbol = mir
+            .symbols
+            .get(export.index())
+            .ok_or_else(|| failure("execution export has no symbol"))?;
+        let ResolveState::Bound(target) = symbol.resolution else {
+            return Err(failure("execution export is not resolved"));
+        };
+        if !matches!(
+            mir.symbols[target.index()].kind,
+            SymbolKind::Declaration(
+                BindingKind::Let
+                    | BindingKind::Def
+                    | BindingKind::Native
+                    | BindingKind::Decl
+                    | BindingKind::Impl
+            )
+        ) {
+            return Err(failure("execution export must name a value declaration"));
+        }
+        let node = *mir.symbols[target.index()]
+            .declarations
+            .last()
+            .ok_or_else(|| failure("execution export has no declaration"))?;
+        if mir.auto_impls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut roots = vec![ExecutionRoot {
+            node,
+            instance: None,
+        }];
+        let regex_parsers: Vec<usize> = mir
+            .regex_parsers
+            .iter()
+            .enumerate()
+            .filter(|(_, parser)| parser.concrete)
+            .map(|(index, parser)| {
+                roots.push(ExecutionRoot {
+                    node: parser.regex_expr,
+                    instance: parser.instance,
+                });
+                index
+            })
+            .collect();
+        parse_adapter_roots(mir, &regex_parsers, &mut roots);
+        for check in &mir.construction_checks {
+            if check.concrete {
+                roots.push(ExecutionRoot {
+                    node: check.checker,
+                    instance: check.instance,
+                });
+            }
+        }
+        let (_, _, _, auto_impls) = self.publish_closure(roots)?;
+        Ok(auto_impls)
+    }
+
     /// Collect all AutoImpls reachable from `modules` plus any declared on non-std
     /// types in those modules (for module-wide checking and test harnesses).
     pub fn auto_impls_in_modules(
@@ -347,13 +414,95 @@ impl<'a> SealedMir<'a> {
         modules: &[ModuleId],
     ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
         let mir = self.mir();
+        if mir.auto_impls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let module_set: BTreeSet<ModuleId> = modules.iter().copied().collect();
         let mut ids = if self.has_module_roots(modules) {
-            self.seal_modules(modules)?.auto_impls().to_vec()
+            let mut globals = BTreeSet::new();
+            for (index, symbol) in mir.symbols.iter().enumerate() {
+                if matches!(
+                    symbol.kind,
+                    SymbolKind::Declaration(
+                        BindingKind::Let | BindingKind::Def | BindingKind::Decl | BindingKind::Native
+                    )
+                ) && !symbol
+                    .declarations
+                    .iter()
+                    .any(|node| mir.value_materializations[node.index()].is_some())
+                    && symbol.module.is_some_and(|module| {
+                        module_set.contains(&module)
+                            && symbol.scope.is_some()
+                            && symbol.scope == mir.module_scopes[module.index()]
+                    })
+                {
+                    globals.insert(SymbolId(index as u32));
+                }
+            }
+            let mut roots = vec![];
+            for &symbol in &globals {
+                if mir.symbol_generics[symbol.index()].is_empty() {
+                    roots.extend(
+                        mir.symbols[symbol.index()]
+                            .declarations
+                            .iter()
+                            .map(|&node| ExecutionRoot {
+                                node,
+                                instance: None,
+                            }),
+                    );
+                }
+            }
+            for (id, instance) in mir.generic_instances() {
+                if instance.concrete && globals.contains(&instance.symbol) {
+                    roots.extend(
+                        mir.symbols[instance.symbol.index()]
+                            .declarations
+                            .iter()
+                            .map(|&node| ExecutionRoot {
+                                node,
+                                instance: Some(id),
+                            }),
+                    );
+                }
+            }
+            let regex_parsers: Vec<usize> = mir
+                .regex_parsers
+                .iter()
+                .enumerate()
+                .filter(|(_, parser)| {
+                    parser.concrete
+                        && module_set.contains(&mir.hir[parser.decorator.index()].module)
+                })
+                .map(|(index, parser)| {
+                    roots.push(ExecutionRoot {
+                        node: parser.regex_expr,
+                        instance: parser.instance,
+                    });
+                    index
+                })
+                .collect();
+            parse_adapter_roots(mir, &regex_parsers, &mut roots);
+            for check in &mir.construction_checks {
+                if check.concrete
+                    && module_set.contains(&mir.hir[check.checker.index()].module)
+                {
+                    roots.push(ExecutionRoot {
+                        node: check.checker,
+                        instance: check.instance,
+                    });
+                }
+            }
+            if roots.is_empty() {
+                Vec::new()
+            } else {
+                let (_, _, _, auto_impls) = self.publish_closure(roots)?;
+                auto_impls
+            }
         } else {
             Vec::new()
         };
         let mut seen: BTreeSet<AutoImplId> = ids.iter().copied().collect();
-        let module_set: BTreeSet<ModuleId> = modules.iter().copied().collect();
         for (idx, record) in mir.auto_impls.iter().enumerate() {
             if let Some(m) = mir.symbols[record.target_symbol.index()].module
                 && module_set.contains(&m)
@@ -368,13 +517,18 @@ impl<'a> SealedMir<'a> {
         Ok(ids)
     }
 
-    fn publish_execution(
-        self,
-        node: HirId,
+    fn publish_closure(
+        &self,
         roots: Vec<ExecutionRoot>,
-        regex_parsers: Vec<usize>,
-        checks: Vec<usize>,
-    ) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
+    ) -> Result<
+        (
+            ExecutionClosure,
+            BTreeSet<SymbolId>,
+            BTreeSet<GenericInstanceId>,
+            Vec<AutoImplId>,
+        ),
+        Vec<Diagnostic>,
+    > {
         let mir = self.mir();
         let mut roots = roots.into_iter().collect::<BTreeSet<_>>();
         let closure = loop {
@@ -461,6 +615,18 @@ impl<'a> SealedMir<'a> {
             }
         }
         let auto_impls = collect_reachable_auto_impls(mir, &closure, &instances);
+        Ok((closure, globals, instances, auto_impls))
+    }
+
+    fn publish_execution(
+        self,
+        node: HirId,
+        roots: Vec<ExecutionRoot>,
+        regex_parsers: Vec<usize>,
+        checks: Vec<usize>,
+    ) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let (closure, globals, instances, auto_impls) = self.publish_closure(roots)?;
         let function_dependencies =
             FunctionBodyDependencyGraph::build(mir, &closure, &globals, &regex_parsers);
         Ok(SealedExecutable {

@@ -322,14 +322,19 @@ impl Solver<'_> {
         // Normalize the provisional DAG into canonical TypeIds. Scans continue
         // only while a constructor becomes known or inherits a child conflict.
         let mut canonical = BTreeMap::<(TypeConstructor, Vec<TypeId>), TypeId>::new();
-        loop {
+        let mut active = Vec::new();
+        for index in 0..self.mir.ty_slots.len() {
+            let slot = TypeSlotId(index as u32);
+            let root = self.find(slot);
+            if root == slot && matches!(self.mir.ty_slots[index], TypeState::Structure(_)) {
+                active.push(index);
+            }
+        }
+        let mut next_active = Vec::with_capacity(active.len());
+        while !active.is_empty() {
             let mut changed = false;
-            for index in 0..self.mir.ty_slots.len() {
-                let slot = TypeSlotId(index as u32);
-                let root = self.find(slot);
-                if root != slot {
-                    continue;
-                }
+            next_active.clear();
+            for &index in &active {
                 let TypeState::Structure(term) = self.mir.ty_slots[index] else {
                     continue;
                 };
@@ -361,11 +366,14 @@ impl Solver<'_> {
                     });
                     self.mir.ty_slots[index] = TypeState::Known(id);
                     changed = true;
+                } else {
+                    next_active.push(index);
                 }
             }
             if !changed {
                 break;
             }
+            std::mem::swap(&mut active, &mut next_active);
         }
         for index in 0..self.mir.ty_slots.len() {
             let root = self.find(TypeSlotId(index as u32));

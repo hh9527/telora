@@ -13,6 +13,28 @@ pub(super) enum CodecBridge {
 }
 
 impl Solver<'_> {
+    pub(in crate::type_resolve::evidence) fn impl_head_key(
+        &self,
+        trait_type: TypeId,
+    ) -> Option<(SymbolId, Option<TypeConstructor>)> {
+        let ty = &self.mir.types[trait_type.index()];
+        let TypeConstructor::Nominal(trait_symbol) = ty.constructor else {
+            return None;
+        };
+        let head = match ty.arguments.first() {
+            Some(&arg0) => {
+                let ctor = &self.mir.types[arg0.index()].constructor;
+                if matches!(ctor, TypeConstructor::Parameter(_)) {
+                    None
+                } else {
+                    Some(ctor.clone())
+                }
+            }
+            None => None,
+        };
+        Some((trait_symbol, head))
+    }
+
     pub(super) fn is_trait(&self, symbol: SymbolId) -> bool {
         self.mir.symbols[symbol.index()].kind == SymbolKind::Declaration(BindingKind::Trait)
     }
@@ -63,9 +85,38 @@ impl Solver<'_> {
         if self.mir.type_layouts.len() < self.mir.types.len() {
             self.materialize_layouts();
         }
+        let mut concrete_seen: BTreeMap<(u8, SymbolId, TypeConstructor), Vec<usize>> =
+            BTreeMap::new();
+        let mut wildcard_seen: BTreeMap<(u8, SymbolId), Vec<usize>> = BTreeMap::new();
+        let mut all_seen: BTreeMap<(u8, SymbolId), Vec<usize>> = BTreeMap::new();
+        let mut candidates = Vec::new();
         for (index, implementation) in self.mir.trait_implementations.iter().enumerate() {
-            for other in &self.mir.trait_implementations[..index] {
-                if self.fallback_rank(implementation) == self.fallback_rank(other)
+            let rank = self.fallback_rank(implementation);
+            let head = self.impl_head_key(implementation.trait_type);
+            candidates.clear();
+            match &head {
+                Some((trait_sym, Some(arg0_ctor))) => {
+                    if let Some(bucket) = concrete_seen.get(&(rank, *trait_sym, arg0_ctor.clone()))
+                    {
+                        candidates.extend_from_slice(bucket);
+                    }
+                    if let Some(bucket) = wildcard_seen.get(&(rank, *trait_sym)) {
+                        candidates.extend_from_slice(bucket);
+                    }
+                    candidates.sort_unstable();
+                }
+                Some((trait_sym, None)) => {
+                    if let Some(bucket) = all_seen.get(&(rank, *trait_sym)) {
+                        candidates.extend_from_slice(bucket);
+                    }
+                }
+                None => {
+                    candidates.extend(0..index);
+                }
+            }
+            for &other_index in &candidates {
+                let other = &self.mir.trait_implementations[other_index];
+                if self.fallback_rank(other) == rank
                     && self.overlapping_patterns(implementation.trait_type, other.trait_type)
                 {
                     let here = self.mir.symbols[implementation.symbol.index()].declarations[0];
@@ -91,6 +142,19 @@ impl Solver<'_> {
                             self.mir.hir[previous.index()].location,
                         ),
                     );
+                }
+            }
+            if let Some((trait_sym, arg0_ctor)) = head {
+                all_seen.entry((rank, trait_sym)).or_default().push(index);
+                match arg0_ctor {
+                    Some(ctor) => concrete_seen
+                        .entry((rank, trait_sym, ctor))
+                        .or_default()
+                        .push(index),
+                    None => wildcard_seen
+                        .entry((rank, trait_sym))
+                        .or_default()
+                        .push(index),
                 }
             }
         }
