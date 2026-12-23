@@ -492,15 +492,13 @@ impl Emitter<'_> {
                 self.extend([I::Call(IMP_REGEX_COMPILE), I::LocalTee(id), I::I32Const(0), I::I32LtS, I::If(BlockType::Empty)]);
                 self.return_failure()?;
                 self.emit(I::End);
+                self.emit_regex_compile_tag(a, id);
                 self.scalar_handle_from(node, id)
             }
             "is_match" => {
                 let text = self.param(1);
                 let out = self.local(ValType::I32);
-                self.push_local(a);
-                self.emit(I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 });
-                self.push_str_slice(text);
-                self.extend([I::Call(IMP_REGEX_IS_MATCH), I::LocalSet(out)]);
+                self.emit_regex_is_match_fast(a, text, out);
                 self.scalar_bool_from(node, out)
             }
             _ => Err(format!("WasmGC: unknown regex native {name}")),
@@ -833,11 +831,24 @@ impl Emitter<'_> {
         let val_wasm = self.types.wasm_type(val_ty).unwrap();
         let input = self.param(1);
         let raw = self.local(ref_abstract(true, AbstractHeapType::Struct));
-        self.emit(I::I32Const(format_code));
-        self.push_str_slice(input);
-        self.push_call_loc();
-        self.push_struct_loc(node, input, args[1])?;
-        self.extend([I::Call(IMP_DATA_PARSE), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
+        if format_code == 1
+            && let Some(fn_json) = self.plan.fn_json_parse
+        {
+            self.push_str_slice(input);
+            self.push_struct_loc(node, input, args[1])?;
+            self.extend([I::Call(fn_json), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
+            self.emit(I::I32Const(format_code));
+            self.push_str_slice(input);
+            self.push_call_loc();
+            self.push_struct_loc(node, input, args[1])?;
+            self.extend([I::Call(IMP_DATA_PARSE), I::LocalSet(raw), I::End, I::LocalGet(raw), I::RefIsNull, I::If(BlockType::Empty)]);
+        } else {
+            self.emit(I::I32Const(format_code));
+            self.push_str_slice(input);
+            self.push_call_loc();
+            self.push_struct_loc(node, input, args[1])?;
+            self.extend([I::Call(IMP_DATA_PARSE), I::LocalTee(raw), I::RefIsNull, I::If(BlockType::Empty)]);
+        }
         let bid = self.local(ValType::I32);
         self.extend([I::Call(IMP_BLAME_FROM_LAST_JSON), I::LocalSet(bid)]);
         let blame = self.scalar_handle_from(node, bid)?;

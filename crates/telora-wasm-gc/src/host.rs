@@ -1070,7 +1070,7 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
             crate::host_json_fast::with_bytes_slice(&mut caller, &arr, s, e, |caller, bytes| {
                 charge_fuel(caller, bytes.len() as u64 / 2)?;
                 let text = core::str::from_utf8(bytes)?;
-                Ok(i32::from(caller.data().regexes.get(id as usize).is_some_and(|re| re.is_match(text))))
+                Ok(i32::from(caller.data().regexes.get((id & 0xffff) as usize).is_some_and(|re| re.is_match(text))))
             })
         },
     )?;
@@ -1091,7 +1091,7 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
             charge_fuel(&mut caller, bytes.len() as u64 / 2)?;
             let text = core::str::from_utf8(&bytes)?;
             let gname = core::str::from_utf8(&name_bytes)?;
-            let Some(re) = caller.data().regexes.get(id as usize) else {
+            let Some(re) = caller.data().regexes.get((id & 0xffff) as usize) else {
                 return Ok(-2);
             };
             let Some(caps) = re.captures(text) else {
@@ -1112,8 +1112,8 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
         |caller: Caller<'_, StoreState>, a: i32, b: i32| -> i32 {
             let r = &caller.data().regexes;
             i32::from(
-                r.get(a as usize)
-                    .zip(r.get(b as usize))
+                r.get((a & 0xffff) as usize)
+                    .zip(r.get((b & 0xffff) as usize))
                     .is_some_and(|(x, y)| x.as_str() == y.as_str()),
             )
         },
@@ -1456,7 +1456,7 @@ pub fn build_linker(engine: &Engine) -> wasmtime::Result<Linker<StoreState>> {
             let captured: Option<std::collections::BTreeSet<String>> = caller
                 .data()
                 .regexes
-                .get(id as usize)
+                .get((id & 0xffff) as usize)
                 .map(|re| re.capture_names().flatten().map(str::to_owned).collect());
             if captured.as_ref() == Some(&expected) {
                 Ok(1)

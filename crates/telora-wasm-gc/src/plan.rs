@@ -174,6 +174,10 @@ pub struct Plan {
     pub fn_bytes_cmp: u32,
     pub fn_int_to_bytes: u32,
     pub fn_bytes_concat: u32,
+    pub fn_json_parse_val: Option<u32>,
+    pub fn_json_parse: Option<u32>,
+    pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
+    pub fn_regex_dfa_match: Option<u32>,
 }
 
 impl Plan {
@@ -213,6 +217,10 @@ impl Plan {
             fn_bytes_cmp: 0,
             fn_int_to_bytes: 0,
             fn_bytes_concat: 0,
+            fn_json_parse_val: None,
+            fn_json_parse: None,
+            regex_dfas: Vec::new(),
+            fn_regex_dfa_match: None,
         };
 
         for &sym in executable.globals() {
@@ -476,6 +484,86 @@ impl Plan {
         plan.fn_bytes_cmp = helper_base + 1;
         plan.fn_int_to_bytes = helper_base + 2;
         plan.fn_bytes_concat = helper_base + 3;
+        let mut next_helper = helper_base + 4;
+
+        let mut has_json_parse = false;
+        let mut has_regex_compile = false;
+        let mut has_regex_is_match = false;
+        for r in executable.closure().nodes() {
+            match native_identity(mir, r.node) {
+                Some((17, "parse_raw")) => has_json_parse = true,
+                Some((19, "compile")) => has_regex_compile = true,
+                Some((19, "is_match")) => has_regex_is_match = true,
+                _ => {}
+            }
+        }
+        if has_regex_compile && has_regex_is_match {
+            let mut lits = BTreeSet::new();
+            for r in executable.closure().nodes() {
+                if !matches!(mir.hir[r.node.index()].kind, HirKind::Call) {
+                    continue;
+                }
+                let Ok(callee) = child(mir, r.node, Role::Callee) else {
+                    continue;
+                };
+                let is_compile = mir.hir[callee.index()]
+                    .resolution
+                    .and_then(|slot| match mir.resolve_slots[slot.index()] {
+                        ResolveState::Bound(sym) => Some(sym),
+                        _ => None,
+                    })
+                    .is_some_and(|sym| {
+                        mir.symbols[sym.index()]
+                            .declarations
+                            .iter()
+                            .any(|&d| native_identity(mir, d) == Some((19, "compile")))
+                    });
+                if !is_compile {
+                    continue;
+                }
+                let Some(arg0) = mir.hir[r.node.index()]
+                    .children
+                    .iter()
+                    .find(|e| e.role == Role::Argument)
+                    .map(|e| e.node)
+                else {
+                    continue;
+                };
+                let lit = match &mir.hir[arg0.index()].kind {
+                    HirKind::String(s) => Some(s.as_str()),
+                    _ => mir.hir[arg0.index()]
+                        .resolution
+                        .and_then(|slot| match mir.resolve_slots[slot.index()] {
+                            ResolveState::Bound(sym) => mir.symbols[sym.index()].declarations.last().copied(),
+                            _ => None,
+                        })
+                        .and_then(|decl| child(mir, decl, Role::Value).ok())
+                        .and_then(|val| match &mir.hir[val.index()].kind {
+                            HirKind::String(s) => Some(s.as_str()),
+                            _ => None,
+                        }),
+                };
+                if let Some(s) = lit {
+                    lits.insert(s.to_owned());
+                    if lits.len() >= 32 {
+                        break;
+                    }
+                }
+            }
+            for pat in lits {
+                if let Some(dfa) = crate::emit_regex_dfa::compile_dfa(&pat) {
+                    plan.regex_dfas.push(dfa);
+                }
+            }
+        }
+        if has_json_parse && crate::emit_json_parse::extract_value_json_types(types).is_some() {
+            plan.fn_json_parse_val = Some(next_helper);
+            plan.fn_json_parse = Some(next_helper + 1);
+            next_helper += 2;
+        }
+        if !plan.regex_dfas.is_empty() {
+            plan.fn_regex_dfa_match = Some(next_helper);
+        }
 
         Ok(plan)
     }

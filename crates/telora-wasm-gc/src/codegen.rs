@@ -996,7 +996,23 @@ pub fn compile_with_mode_and_sdk(
         }
     }
 
-    let internal_helpers = crate::runtime_helpers::build_internal_helpers(&mut types);
+    let mut internal_helpers: Vec<_> =
+        crate::runtime_helpers::build_internal_helpers(&mut types)
+            .into_iter()
+            .collect();
+    if let Some(fn_val) = plan.fn_json_parse_val {
+        internal_helpers.extend(crate::emit_json_parse::build_json_parse_helpers(
+            &mut types,
+            plan.fn_bytes_cmp,
+            fn_val,
+        )?);
+    }
+    if plan.fn_regex_dfa_match.is_some() {
+        internal_helpers.push(crate::emit_regex_dfa::build_regex_dfa_helper(
+            &mut types,
+            &plan.regex_dfas,
+        ));
+    }
 
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
