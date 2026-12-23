@@ -170,6 +170,9 @@ pub struct Plan {
     pub service_diag_array_ty: Option<TypeId>,
     pub never_coercions: BTreeMap<(TypeId, TypeId), Key>,
     pub declared_funcs: BTreeSet<u32>,
+    pub fn_bytes_eq: u32,
+    pub fn_bytes_cmp: u32,
+    pub fn_int_to_bytes: u32,
 }
 
 impl Plan {
@@ -205,6 +208,9 @@ impl Plan {
             service_diag_array_ty: None,
             never_coercions: BTreeMap::new(),
             declared_funcs: BTreeSet::new(),
+            fn_bytes_eq: 0,
+            fn_bytes_cmp: 0,
+            fn_int_to_bytes: 0,
         };
 
         for &sym in executable.globals() {
@@ -462,6 +468,11 @@ impl Plan {
                 plan.declared_funcs.insert(fidx);
             }
         }
+
+        let helper_base = HOST_IMPORT_COUNT + plan.functions.len() as u32;
+        plan.fn_bytes_eq = helper_base;
+        plan.fn_bytes_cmp = helper_base + 1;
+        plan.fn_int_to_bytes = helper_base + 2;
 
         Ok(plan)
     }

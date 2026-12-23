@@ -13,7 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
     HirId, HirKind, Mir, PropertySite, Role, SymbolId, TypeConstructor as T, TypeId,
 };
-use wasm_encoder::{BlockType, Function, HeapType, Instruction as I, ValType};
+use wasm_encoder::{AbstractHeapType, BlockType, Function, HeapType, Instruction as I, ValType};
+
+pub struct PreparedClosure {
+    pub fn_local: u32,
+    pub env_local: u32,
+    pub sig_idx: u32,
+    pub ret_field: TypeId,
+}
 
 pub struct Emitter<'a> {
     pub mir: &'a Mir,
@@ -346,13 +353,12 @@ impl<'a> Emitter<'a> {
         Ok(self.unwrap_or_return_null(self.types.valtype(rty, true), ret_ty))
     }
 
-    pub fn invoke_closure(
+    pub fn prepare_closure(
         &mut self,
         node: HirId,
         callee: u32,
-        args: &[u32],
         callee_ty: TypeId,
-    ) -> Result<u32, String> {
+    ) -> Result<PreparedClosure, String> {
         let sig_idx = self.types.layouts[callee_ty.index()]
             .sig_type
             .ok_or("WasmGC: callee lacks sig_type")?;
@@ -363,9 +369,8 @@ impl<'a> Emitter<'a> {
             .arguments
             .last()
             .ok_or("WasmGC: missing callee return type")?;
-        let callee_ret_ty = self.types.valtype(ret_field, true);
-
         let fn_local = self.local(ref_concrete(true, sig_idx));
+        let env_local = self.local(ref_abstract(true, AbstractHeapType::Any));
         self.push_local(callee);
         self.emit(I::StructGet {
             struct_type_index: clo_idx,
@@ -374,25 +379,52 @@ impl<'a> Emitter<'a> {
         self.emit(I::LocalTee(fn_local));
         self.emit(I::RefIsNull);
         self.fail_if_i32(node, ERROR_UNINITIALIZED_CALL)?;
-
         self.push_local(callee);
         self.emit(I::StructGet {
             struct_type_index: clo_idx,
             field_index: 2,
         });
+        self.emit(I::LocalSet(env_local));
+        Ok(PreparedClosure {
+            fn_local,
+            env_local,
+            sig_idx,
+            ret_field,
+        })
+    }
+
+    pub fn invoke_prepared_closure(
+        &mut self,
+        node: HirId,
+        prep: &PreparedClosure,
+        args: &[u32],
+    ) -> Result<u32, String> {
+        let callee_ret_ty = self.types.valtype(prep.ret_field, true);
+        self.emit(I::LocalGet(prep.env_local));
         for &a in args {
             self.push_local(a);
         }
         self.push_node_loc(node)?;
-        self.push_local(fn_local);
+        self.push_local(prep.fn_local);
         if self.tail_calls.contains(&node) {
             self.dec_call_depth();
-            self.emit(I::ReturnCallRef(sig_idx));
-            return Ok(self.local_val(ret_field));
+            self.emit(I::ReturnCallRef(prep.sig_idx));
+            return Ok(self.local_val(prep.ret_field));
         }
-        self.emit(I::CallRef(sig_idx));
+        self.emit(I::CallRef(prep.sig_idx));
         let cur_ret = self.current_return_valtype()?;
         Ok(self.unwrap_or_return_null(callee_ret_ty, cur_ret))
+    }
+
+    pub fn invoke_closure(
+        &mut self,
+        node: HirId,
+        callee: u32,
+        args: &[u32],
+        callee_ty: TypeId,
+    ) -> Result<u32, String> {
+        let prep = self.prepare_closure(node, callee, callee_ty)?;
+        self.invoke_prepared_closure(node, &prep, args)
     }
 
     pub fn adapt(

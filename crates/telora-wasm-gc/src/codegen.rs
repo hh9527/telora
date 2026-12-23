@@ -996,11 +996,17 @@ pub fn compile_with_mode_and_sdk(
         }
     }
 
+    let internal_helpers = crate::runtime_helpers::build_internal_helpers(&mut types);
+
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
         functions.function(ty_idx);
     }
-    let first_helper_idx = crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32;
+    for h in &internal_helpers {
+        functions.function(h.ty_idx);
+    }
+    let first_helper_idx =
+        crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32 + internal_helpers.len() as u32;
     for h in &helpers {
         functions.function(h.ty_idx);
     }
@@ -1108,6 +1114,9 @@ pub fn compile_with_mode_and_sdk(
     for &(key, _) in &key_type_indices {
         let func = crate::emit::compile_function(mir, &plan, &types, &mut data_pool, key)?;
         code.function(&func);
+    }
+    for h in &internal_helpers {
+        code.function(&h.func);
     }
     for h in &helpers {
         code.function(&h.func);

@@ -1466,6 +1466,7 @@ impl Emitter<'_> {
         if self.mir.types[string_ty.index()].constructor != T::String {
             return Err("WasmGC: interpolation result is not sealed String".into());
         }
+        if let Some(fast) = self.try_interpolate_fast(node)? { return Ok(fast); }
         let acc = self.local(ValType::I32);
         self.extend([I::Call(IMP_FMT_EMPTY), I::LocalSet(acc)]);
         let children: Vec<_> = self.mir.hir[node.index()]

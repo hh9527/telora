@@ -507,7 +507,7 @@ impl Emitter<'_> {
         if self.mir.types[key_ty.index()].constructor == T::String {
             self.push_str_slice(key_a);
             self.push_str_slice(key_b);
-            self.emit(I::Call(IMP_BYTES_CMP));
+            self.emit(I::Call(self.plan.fn_bytes_cmp));
         } else {
             self.emit_compare_key_order(key_ty, key_a, key_b)?;
         }
@@ -744,7 +744,7 @@ impl Emitter<'_> {
         self.push_str_slice(cur_k);
         self.push_str_slice(key_str);
         self.extend([
-            I::Call(IMP_BYTES_CMP),
+            I::Call(self.plan.fn_bytes_cmp),
             I::LocalTee(cmp),
             I::I32Eqz,
             I::If(BlockType::Empty),
@@ -897,13 +897,13 @@ impl Emitter<'_> {
             T::String => {
                 self.push_str_slice(left);
                 self.push_str_slice(right);
-                self.emit(I::Call(IMP_BYTES_CMP));
+                self.emit(I::Call(self.plan.fn_bytes_cmp));
                 Ok(())
             }
             T::Bytes => {
                 self.push_bytes_slice(left);
                 self.push_bytes_slice(right);
-                self.emit(I::Call(IMP_BYTES_CMP));
+                self.emit(I::Call(self.plan.fn_bytes_cmp));
                 Ok(())
             }
             _ => {

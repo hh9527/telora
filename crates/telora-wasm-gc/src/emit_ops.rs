@@ -90,7 +90,7 @@ impl Emitter<'_> {
             self.push_str_slice(left);
             self.push_str_slice(right);
             self.extend([
-                I::Call(IMP_BYTES_CMP),
+                I::Call(self.plan.fn_bytes_cmp),
                 I::I32Const(0),
                 cmp_op,
                 I::LocalSet(out),
@@ -414,13 +414,13 @@ impl Emitter<'_> {
             T::String => {
                 self.push_str_slice(0);
                 self.push_str_slice(1);
-                self.emit(I::Call(IMP_BYTES_EQ));
+                self.emit(I::Call(self.plan.fn_bytes_eq));
                 return Ok(());
             }
             T::Bytes => {
                 self.push_bytes_slice(0);
                 self.push_bytes_slice(1);
-                self.emit(I::Call(IMP_BYTES_EQ));
+                self.emit(I::Call(self.plan.fn_bytes_eq));
                 return Ok(());
             }
             T::Native(id) if (id.module, id.slot) == (16, 3) => {

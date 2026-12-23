@@ -215,6 +215,10 @@ impl Emitter<'_> {
                 let pair_ty = self.mir.types[output.index()].arguments[0];
                 let d_arr = self.types.layouts[output.index()].backing_arr.unwrap();
                 let dback = self.local(ref_concrete(true, d_arr));
+                let sback = self.local(ref_concrete(true, arr_w));
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
+                self.emit(I::LocalSet(sback));
                 self.extend([I::LocalGet(len), I::ArrayNewDefault(d_arr), I::LocalSet(dback)]);
                 let i = self.local(ValType::I32);
                 let item = self.local_val(elem);
@@ -231,9 +235,8 @@ impl Emitter<'_> {
                 let i64_l = self.local(ValType::I64);
                 self.extend([I::LocalGet(i), I::I64ExtendI32U, I::LocalSet(i64_l)]);
                 let idx_s = self.scalar_int_from(node, i64_l)?;
-                self.push_local(input);
+                self.push_local(sback);
                 self.extend([
-                    I::StructGet { struct_type_index: view_w, field_index: 1 },
                     I::LocalGet(start),
                     I::LocalGet(i),
                     I::I32Add,
@@ -274,6 +277,14 @@ impl Emitter<'_> {
                 let pair_ty = self.mir.types[res_arr_ty.index()].arguments[0];
                 let d_arr = self.types.layouts[res_arr_ty.index()].backing_arr.unwrap();
                 let dback = self.local(ref_concrete(true, d_arr));
+                let a_back = self.local(ref_concrete(true, arr_w));
+                let b_back = self.local(ref_concrete(true, b_arr_w));
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
+                self.emit(I::LocalSet(a_back));
+                self.push_local(b_arr);
+                self.emit(I::StructGet { struct_type_index: b_view, field_index: 1 });
+                self.emit(I::LocalSet(b_back));
                 self.extend([I::LocalGet(len), I::ArrayNewDefault(d_arr), I::LocalSet(dback)]);
                 let i = self.local(ValType::I32);
                 let va = self.local_val(elem);
@@ -288,18 +299,16 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                self.push_local(input);
+                self.push_local(a_back);
                 self.extend([
-                    I::StructGet { struct_type_index: view_w, field_index: 1 },
                     I::LocalGet(start),
                     I::LocalGet(i),
                     I::I32Add,
                     I::ArrayGet(arr_w),
                     I::LocalSet(va),
                 ]);
-                self.push_local(b_arr);
+                self.push_local(b_back);
                 self.extend([
-                    I::StructGet { struct_type_index: b_view, field_index: 1 },
                     I::LocalGet(b_start),
                     I::LocalGet(i),
                     I::I32Add,
@@ -333,9 +342,13 @@ impl Emitter<'_> {
                 let i_view = self.types.wasm_type(inner_arr_ty).unwrap();
                 let i_back = self.types.layouts[inner_arr_ty.index()].backing_arr.unwrap();
                 let tmp_views = self.local(ref_concrete(true, TY_ANY_ARR));
+                let sback = self.local(ref_concrete(true, arr_w));
                 let total = self.local(ValType::I32);
                 let i = self.local(ValType::I32);
                 let pos = self.local(ValType::I32);
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
+                self.emit(I::LocalSet(sback));
                 self.extend([
                     I::LocalGet(len),
                     I::ArrayNewDefault(TY_ANY_ARR),
@@ -352,9 +365,8 @@ impl Emitter<'_> {
                     I::BrIf(1),
                 ]);
                 let elem_v = self.local_val(elem);
-                self.push_local(input);
+                self.push_local(sback);
                 self.extend([
-                    I::StructGet { struct_type_index: view_w, field_index: 1 },
                     I::LocalGet(start),
                     I::LocalGet(i),
                     I::I32Add,
@@ -475,11 +487,20 @@ impl Emitter<'_> {
                 };
                 let i = self.local(ValType::I32);
                 let item = self.local_val(elem);
+                let sback = self.local(ref_concrete(true, arr_w));
                 self.extend([
                     I::I32Const(0),
                     I::LocalSet(i),
                     I::I32Const(0),
                     I::LocalSet(used),
+                    I::LocalGet(len),
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: view_w, field_index: 1 });
+                self.emit(I::LocalSet(sback));
+                let prep_cb = self.prepare_closure(node, cb, cb_ty)?;
+                self.extend([
                     I::Block(BlockType::Empty),
                     I::Loop(BlockType::Empty),
                     I::LocalGet(i),
@@ -487,9 +508,8 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                self.push_local(input);
+                self.push_local(sback);
                 self.extend([
-                    I::StructGet { struct_type_index: view_w, field_index: 1 },
                     I::LocalGet(start),
                     I::LocalGet(i),
                     I::I32Add,
@@ -502,7 +522,7 @@ impl Emitter<'_> {
                 } else {
                     vec![item]
                 };
-                let res = self.invoke_closure(node, cb, &cb_args, cb_ty)?;
+                let res = self.invoke_prepared_closure(node, &prep_cb, &cb_args)?;
                 match name {
                     "map" => {
                         let _ = out_elem;
@@ -570,6 +590,7 @@ impl Emitter<'_> {
                     I::I32Add,
                     I::LocalSet(i),
                     I::Br(0),
+                    I::End,
                     I::End,
                     I::End,
                 ]);
@@ -855,11 +876,24 @@ impl Emitter<'_> {
                 let i = self.local(ValType::I32);
                 let ks = self.local(ref_concrete(true, TY_STR));
                 let vs = self.local_val(val_ty);
+                let sk_arr = self.local(ref_concrete(true, sk_w));
+                let sv_arr = self.local(ref_concrete(true, sv_w));
                 self.extend([
                     I::I32Const(0),
                     I::LocalSet(i),
                     I::I32Const(0),
                     I::LocalSet(used),
+                    I::LocalGet(len),
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: d_w, field_index: 1 });
+                self.emit(I::LocalSet(sk_arr));
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: d_w, field_index: 2 });
+                self.emit(I::LocalSet(sv_arr));
+                let prep_cb = self.prepare_closure(node, cb, cb_ty)?;
+                self.extend([
                     I::Block(BlockType::Empty),
                     I::Loop(BlockType::Empty),
                     I::LocalGet(i),
@@ -867,16 +901,16 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                self.push_local(input);
-                self.extend([I::StructGet { struct_type_index: d_w, field_index: 1 }, I::LocalGet(i), I::ArrayGet(sk_w), I::RefAsNonNull, I::LocalSet(ks)]);
-                self.push_local(input);
-                self.extend([I::StructGet { struct_type_index: d_w, field_index: 2 }, I::LocalGet(i), I::ArrayGet(sv_w), I::RefAsNonNull, I::LocalSet(vs)]);
+                self.push_local(sk_arr);
+                self.extend([I::LocalGet(i), I::ArrayGet(sk_w), I::RefAsNonNull, I::LocalSet(ks)]);
+                self.push_local(sv_arr);
+                self.extend([I::LocalGet(i), I::ArrayGet(sv_w), I::RefAsNonNull, I::LocalSet(vs)]);
                 let cb_args = if let Some(a) = acc {
                     vec![a, ks, vs]
                 } else {
                     vec![vs]
                 };
-                let res = self.invoke_closure(node, cb, &cb_args, cb_ty)?;
+                let res = self.invoke_prepared_closure(node, &prep_cb, &cb_args)?;
                 match name {
                     "fold" => {
                         self.push_local(res);
@@ -924,6 +958,7 @@ impl Emitter<'_> {
                     I::Br(0),
                     I::End,
                     I::End,
+                    I::End,
                 ]);
                 if let Some(a) = acc {
                     return Ok(a);
@@ -967,6 +1002,14 @@ impl Emitter<'_> {
         let i = self.local(ValType::I32);
         let kl = self.local_val(key_ty);
         let vl = self.local_val(val_ty);
+        let sk_arr = self.local(ref_concrete(true, sk_w));
+        let sv_arr = self.local(ref_concrete(true, sv_w));
+        self.push_local(input);
+        self.emit(I::StructGet { struct_type_index: d_w, field_index: 1 });
+        self.emit(I::LocalSet(sk_arr));
+        self.push_local(input);
+        self.emit(I::StructGet { struct_type_index: d_w, field_index: 2 });
+        self.emit(I::LocalSet(sv_arr));
         self.extend([
             I::I32Const(0),
             I::LocalSet(i),
@@ -977,10 +1020,10 @@ impl Emitter<'_> {
             I::I32GeU,
             I::BrIf(1),
         ]);
-        self.push_local(input);
-        self.extend([I::StructGet { struct_type_index: d_w, field_index: 1 }, I::LocalGet(i), I::ArrayGet(sk_w), I::RefAsNonNull, I::LocalSet(kl)]);
-        self.push_local(input);
-        self.extend([I::StructGet { struct_type_index: d_w, field_index: 2 }, I::LocalGet(i), I::ArrayGet(sv_w), I::RefAsNonNull, I::LocalSet(vl)]);
+        self.push_local(sk_arr);
+        self.extend([I::LocalGet(i), I::ArrayGet(sk_w), I::RefAsNonNull, I::LocalSet(kl)]);
+        self.push_local(sv_arr);
+        self.extend([I::LocalGet(i), I::ArrayGet(sv_w), I::RefAsNonNull, I::LocalSet(vl)]);
         let pair = self.build_struct_from_locals(node, pair_ty, &[kl, vl])?;
         self.push_local(back);
         self.emit(I::LocalGet(i));

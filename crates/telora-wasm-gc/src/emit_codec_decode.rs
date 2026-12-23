@@ -602,7 +602,7 @@ impl Emitter<'_> {
             self.push_str_slice(key);
             self.push_str_slice(fk);
             self.extend([
-                I::Call(IMP_BYTES_EQ),
+                I::Call(self.plan.fn_bytes_eq),
                 I::LocalGet(known),
                 I::I32Or,
                 I::LocalSet(known),
@@ -751,7 +751,7 @@ impl Emitter<'_> {
                     let k = self.emit_string_lit(self.key.node, names[v_idx].as_bytes())?;
                     self.push_str_slice(payload);
                     self.push_str_slice(k);
-                    self.extend([I::Call(IMP_BYTES_EQ), I::If(BlockType::Empty)]);
+                    self.extend([I::Call(self.plan.fn_bytes_eq), I::If(BlockType::Empty)]);
                     None
                 } else {
                     if names[v_idx] != *s_name {

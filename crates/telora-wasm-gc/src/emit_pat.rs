@@ -95,7 +95,7 @@ impl Emitter<'_> {
                 let expected = self.emit_string_lit(node, text.as_bytes())?;
                 self.push_str_slice(value);
                 self.push_str_slice(expected);
-                self.extend([I::Call(IMP_BYTES_EQ), I::I32Eqz, I::BrIf(0)]);
+                self.extend([I::Call(self.plan.fn_bytes_eq), I::I32Eqz, I::BrIf(0)]);
             }
             HirKind::TuplePattern | HirKind::StructPattern => {
                 let ty = self.ty(node)?;
