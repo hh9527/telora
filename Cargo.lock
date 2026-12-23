@@ -2015,10 +2015,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "telora-cst",
  "telora-data",
  "tree-sitter",
  "tree-sitter-telora",
 ]
+
+[[package]]
+name = "telora-cst"
+version = "0.1.0"
 
 [[package]]
 name = "telora-data"

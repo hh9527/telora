@@ -1,0 +1,577 @@
+//! Pure-Rust explicit-stack parser for Telora (O(1) OS call stack).
+mod builder;
+mod expr;
+mod pat;
+mod stmt;
+mod ty;
+
+use crate::lexer::Lexed;
+use crate::{ParseError, ParseOutput, Rule, Token};
+use builder::{Checkpoint, EventBuilder};
+
+pub(crate) fn parse_cancellable(
+    source: &str,
+    lexed: Lexed,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<ParseOutput> {
+    let Lexed {
+        tokens,
+        spans,
+        errors,
+    } = lexed;
+    let non_trivia: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| (!matches!(t, Token::Whitespace | Token::Comment)).then_some(i))
+        .collect();
+
+    let mut p = Parser {
+        source,
+        tokens: &tokens,
+        spans: &spans,
+        non_trivia,
+        cursor: 0,
+        builder: EventBuilder::new(),
+        errors,
+        stack: Vec::new(),
+    };
+    p.builder.start(Rule::Program);
+    p.builder.start(Rule::ModuleBody);
+    p.stack.push(Frame::Finish); // ModuleBody
+    p.stack.push(Frame::Body {
+        is_module: true,
+        stop_at_rbrace: false,
+    });
+
+    let mut steps = 0usize;
+    while let Some(frame) = p.stack.pop() {
+        if steps % 256 == 0 && cancelled() {
+            return None;
+        }
+        steps += 1;
+        p.step(frame);
+    }
+
+    let builder = p.builder;
+    let errors = p.errors;
+    let syntax = builder.finish_build(tokens, spans, cancelled)?;
+    Some(ParseOutput { syntax, errors })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Frame {
+    Finish,
+    Body {
+        is_module: bool,
+        stop_at_rbrace: bool,
+    },
+    AfterBodyItem {
+        is_module: bool,
+        stop_at_rbrace: bool,
+    },
+    AfterExprStmtSemi,
+    // Bindings / declarations
+    BindingAfterDecorators {
+        is_module: bool,
+        has_decorators: bool,
+    },
+    LetAfterName {
+        cp: Checkpoint,
+        has_simple_name: bool,
+    },
+    LetAfterColon {
+        cp: Checkpoint,
+        has_simple_name: bool,
+    },
+    LetAfterEq {
+        cp: Checkpoint,
+        has_simple_name: bool,
+    },
+    LetAfterVal {
+        cp: Checkpoint,
+        has_simple_name: bool,
+    },
+    LetAfterElse,
+    DeclAfterColon,
+    DefAfterName,
+    DefAfterColon,
+    DefAfterEq,
+    TypeAfterName,
+    TypeAfterParams,
+    StructFields {
+        first: bool,
+    },
+    StructFieldAfterColon,
+    EnumVariants {
+        first: bool,
+    },
+    EnumVariantAfterDecorators,
+    EnumVariantAfterLParen,
+    TraitMembers {
+        first: bool,
+    },
+    TraitMemberAfterDecorators,
+    ImplAfterFor,
+    ImplMembers {
+        first: bool,
+    },
+    ImplMemberAfterColon,
+    DecoratorAfterAt,
+    UseAfterPath,
+    UseItems {
+        first: bool,
+    },
+    DataAfterEq,
+    // Expressions
+    Expr {
+        min_bp: u8,
+    },
+    ExprContinue {
+        cp: Checkpoint,
+        min_bp: u8,
+        prev_was_splice: bool,
+    },
+    BinaryRhsDone {
+        outer_cp: Checkpoint,
+        min_bp: u8,
+    },
+    UnaryDone,
+    CallDone,
+    TypeApplyDone,
+    IndexDone,
+    SectionDone,
+    DotSuffix,
+    FieldProjEntries {
+        first: bool,
+    },
+    ArgsList {
+        first: bool,
+        allow_splice_spread: bool,
+        close: Token,
+    },
+    SectionArgsList {
+        first: bool,
+    },
+    TypeArgsList {
+        first: bool,
+    },
+    ArrayItems {
+        first: bool,
+        close: Token,
+    },
+    ArrayItemDone,
+    DictItems {
+        first: bool,
+    },
+    DictFieldAfterDecorators,
+    DictFieldAfterStringKey,
+    DictFieldAfterColon,
+    Block,
+    BlockAfterLBrace,
+    CloseBlockRBrace,
+    ClosureAfterParams,
+    ClosureAfterArrow,
+    ParamsList {
+        first: bool,
+    },
+    ParamAfterName,
+    IfAfterCond,
+    IfAfterThen,
+    IfLetAfterEq,
+    IfLetAfterCond,
+    IfLetAfterThen,
+    CtrlBlock,
+    MatchAfterScrutinee,
+    MatchArms {
+        first: bool,
+    },
+    MatchArmAfterPat,
+    MatchArmAfterGuard,
+    ReturnAfterExpr,
+    StringLiteral,
+    ConcatParts,
+    ConcatInterpDone,
+    SpliceAfterDollar,
+    // Contracts / Types
+    TypeScheme,
+    TypeSchemeAfterFor,
+    TypeParams {
+        first: bool,
+    },
+    TraitBounds {
+        first: bool,
+    },
+    Contract,
+    ContractArgs {
+        first: bool,
+    },
+    ContractArrayItems {
+        first: bool,
+    },
+    UnitContractItems {
+        first: bool,
+    },
+    FnContractParams {
+        first: bool,
+    },
+    FnContractAfterParams {
+        allow_missing_arrow: bool,
+    },
+    // Patterns
+    Pattern,
+    TuplePatItems {
+        first: bool,
+    },
+    StructPatFields {
+        first: bool,
+    },
+}
+
+pub(crate) struct Parser<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) tokens: &'a [Token],
+    pub(crate) spans: &'a [crate::Span],
+    pub(crate) non_trivia: Vec<usize>,
+    pub(crate) cursor: usize,
+    pub(crate) builder: EventBuilder,
+    pub(crate) errors: Vec<ParseError>,
+    pub(crate) stack: Vec<Frame>,
+}
+
+impl<'a> Parser<'a> {
+    fn step(&mut self, frame: Frame) {
+        match frame {
+            Frame::Finish => self.builder.finish(),
+            Frame::Body { .. }
+            | Frame::AfterBodyItem { .. }
+            | Frame::AfterExprStmtSemi
+            | Frame::BindingAfterDecorators { .. }
+            | Frame::LetAfterName { .. }
+            | Frame::LetAfterColon { .. }
+            | Frame::LetAfterEq { .. }
+            | Frame::LetAfterVal { .. }
+            | Frame::LetAfterElse
+            | Frame::DeclAfterColon
+            | Frame::DefAfterName
+            | Frame::DefAfterColon
+            | Frame::DefAfterEq
+            | Frame::TypeAfterName
+            | Frame::TypeAfterParams
+            | Frame::StructFields { .. }
+            | Frame::StructFieldAfterColon
+            | Frame::EnumVariants { .. }
+            | Frame::EnumVariantAfterDecorators
+            | Frame::EnumVariantAfterLParen
+            | Frame::TraitMembers { .. }
+            | Frame::TraitMemberAfterDecorators
+            | Frame::ImplAfterFor
+            | Frame::ImplMembers { .. }
+            | Frame::ImplMemberAfterColon
+            | Frame::DecoratorAfterAt
+            | Frame::UseAfterPath
+            | Frame::UseItems { .. }
+            | Frame::DataAfterEq => self.step_stmt(frame),
+
+            Frame::Expr { .. }
+            | Frame::ExprContinue { .. }
+            | Frame::BinaryRhsDone { .. }
+            | Frame::UnaryDone
+            | Frame::CallDone
+            | Frame::TypeApplyDone
+            | Frame::IndexDone
+            | Frame::SectionDone
+            | Frame::DotSuffix
+            | Frame::FieldProjEntries { .. }
+            | Frame::ArgsList { .. }
+            | Frame::SectionArgsList { .. }
+            | Frame::TypeArgsList { .. }
+            | Frame::ArrayItems { .. }
+            | Frame::ArrayItemDone
+            | Frame::DictItems { .. }
+            | Frame::DictFieldAfterDecorators
+            | Frame::DictFieldAfterStringKey
+            | Frame::DictFieldAfterColon
+            | Frame::Block
+            | Frame::BlockAfterLBrace
+            | Frame::CloseBlockRBrace
+            | Frame::ClosureAfterParams
+            | Frame::ClosureAfterArrow
+            | Frame::ParamsList { .. }
+            | Frame::ParamAfterName
+            | Frame::IfAfterCond
+            | Frame::IfAfterThen
+            | Frame::IfLetAfterEq
+            | Frame::IfLetAfterCond
+            | Frame::IfLetAfterThen
+            | Frame::CtrlBlock
+            | Frame::MatchAfterScrutinee
+            | Frame::MatchArms { .. }
+            | Frame::MatchArmAfterPat
+            | Frame::MatchArmAfterGuard
+            | Frame::ReturnAfterExpr
+            | Frame::StringLiteral
+            | Frame::ConcatParts
+            | Frame::ConcatInterpDone
+            | Frame::SpliceAfterDollar => self.step_expr(frame),
+
+            Frame::TypeScheme
+            | Frame::TypeSchemeAfterFor
+            | Frame::TypeParams { .. }
+            | Frame::TraitBounds { .. }
+            | Frame::Contract
+            | Frame::ContractArgs { .. }
+            | Frame::ContractArrayItems { .. }
+            | Frame::UnitContractItems { .. }
+            | Frame::FnContractParams { .. }
+            | Frame::FnContractAfterParams { .. } => self.step_ty(frame),
+
+            Frame::Pattern
+            | Frame::TuplePatItems { .. }
+            | Frame::StructPatFields { .. } => self.step_pat(frame),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eof(&self) -> bool {
+        self.cursor >= self.non_trivia.len()
+    }
+
+    #[inline]
+    pub(crate) fn nth(&self, offset: usize) -> Token {
+        self.non_trivia
+            .get(self.cursor + offset)
+            .map_or(Token::EOF, |&i| self.tokens[i])
+    }
+
+    #[inline]
+    pub(crate) fn current(&self) -> Token {
+        self.nth(0)
+    }
+
+    #[inline]
+    pub(crate) fn at(&self, kind: Token) -> bool {
+        self.current() == kind
+    }
+
+    #[inline]
+    pub(crate) fn cur_pos(&self) -> usize {
+        self.non_trivia
+            .get(self.cursor)
+            .map_or(self.source.len(), |&i| self.spans[i].start)
+    }
+
+    #[inline]
+    pub(crate) fn nth_text(&self, offset: usize) -> &'a str {
+        self.non_trivia
+            .get(self.cursor + offset)
+            .map_or("", |&i| &self.source[self.spans[i].clone()])
+    }
+
+    #[inline]
+    pub(crate) fn bump(&mut self) -> usize {
+        let idx = self.non_trivia[self.cursor];
+        self.cursor += 1;
+        self.builder.token(idx);
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn bump_as(&mut self, kind: Token) -> usize {
+        let idx = self.non_trivia[self.cursor];
+        self.cursor += 1;
+        self.builder.token_as(idx, kind);
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn eat(&mut self, kind: Token) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn expect(&mut self, kind: Token) -> bool {
+        if self.eat(kind) {
+            true
+        } else {
+            let pos = self.cur_pos();
+            self.errors.push(ParseError::new(
+                pos..pos,
+                format!("invalid syntax, expected {}", token_label(kind)),
+            ));
+            false
+        }
+    }
+
+    pub(crate) fn err_here(&mut self, message: impl Into<String>) {
+        let pos = self.cur_pos();
+        self.errors.push(ParseError::new(pos..pos, message));
+    }
+
+    pub(crate) fn err_cur_token(&mut self, message: impl Into<String>) {
+        if let Some(&i) = self.non_trivia.get(self.cursor) {
+            self.errors
+                .push(ParseError::new(self.spans[i].clone(), message));
+        } else {
+            self.err_here(message);
+        }
+    }
+
+    pub(crate) fn is_binding_start(&self, is_module: bool) -> bool {
+        match self.current() {
+            Token::Let
+            | Token::Def
+            | Token::Native
+            | Token::Type
+            | Token::Trait
+            | Token::Impl
+            | Token::At
+            | Token::Pub => true,
+            Token::Mod => is_module,
+            Token::Identifier => match self.nth_text(0) {
+                "use" => self.nth(1) == Token::Identifier,
+                "decl" => self.nth(1) == Token::Identifier && self.nth(2) == Token::Colon,
+                "data" => {
+                    is_module
+                        && matches!(
+                            self.nth(1),
+                            Token::Identifier | Token::Colon | Token::Equal
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_expr_start(&self) -> bool {
+        matches!(
+            self.current(),
+            Token::Int
+                | Token::Float
+                | Token::DoubleQuote
+                | Token::Backtick
+                | Token::RawString
+                | Token::Bytes
+                | Token::Identifier
+                | Token::Interpreter
+                | Token::Do
+                | Token::If
+                | Token::LParen
+                | Token::LBracket
+                | Token::LBrace
+                | Token::FunctionType
+                | Token::Fn
+                | Token::Match
+                | Token::Return
+                | Token::Dollar
+                | Token::Minus
+                | Token::Bang
+        )
+    }
+
+    /// Disambiguate `{ ... }` between `DictExpr` and `Block` (matching `grammar.js`).
+    pub(crate) fn is_dict_expr(&self) -> bool {
+        debug_assert!(self.at(Token::LBrace));
+        let t1 = self.nth(1);
+        let t2 = self.nth(2);
+        match t1 {
+            Token::RBrace | Token::Ellipsis | Token::At => true,
+            Token::Identifier => matches!(t2, Token::Colon | Token::Comma | Token::RBrace),
+            Token::DoubleQuote => self.after_string_is_colon(1),
+            Token::RawString => t2 == Token::Colon,
+            _ => false,
+        }
+    }
+
+    fn after_string_is_colon(&self, start_offset: usize) -> bool {
+        let mut k = start_offset;
+        if self.nth(k) != Token::DoubleQuote {
+            return false;
+        }
+        k += 1;
+        while !matches!(self.nth(k), Token::DoubleQuote | Token::EOF) {
+            k += 1;
+        }
+        if self.nth(k) == Token::DoubleQuote {
+            k += 1;
+        }
+        self.nth(k) == Token::Colon
+    }
+
+    /// Disambiguate `impl ( ... )` between `impl(T: Bound) Trait for Type` and `impl (A, B) for Type`.
+    pub(crate) fn is_impl_type_params(&self) -> bool {
+        if !self.at(Token::LParen) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut k = 0usize;
+        loop {
+            match self.nth(k) {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let next = self.nth(k + 1);
+                        return next != Token::For && next != Token::EOF;
+                    }
+                }
+                Token::EOF => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    /// True if `let <cur>` starts a simple `ident (: expr)? = ...` binding rather than a pattern.
+    pub(crate) fn let_lhs_is_simple(&self) -> bool {
+        match self.current() {
+            Token::Identifier => matches!(
+                self.nth(1),
+                Token::Colon | Token::Equal | Token::Semicolon | Token::EOF
+            ),
+            Token::Equal => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_data_format_word(&self) -> Option<Token> {
+        if !self.at(Token::Identifier) {
+            return None;
+        }
+        match self.nth_text(0) {
+            "json" => Some(Token::Json),
+            "yaml" => Some(Token::Yaml),
+            "toml" => Some(Token::Toml),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn token_label(kind: Token) -> &'static str {
+    match kind {
+        Token::LParen => "'('",
+        Token::RParen => "')'",
+        Token::LBrace => "'{'",
+        Token::RBrace => "'}'",
+        Token::LBracket => "'['",
+        Token::RBracket => "']'",
+        Token::Comma => "','",
+        Token::Colon => "':'",
+        Token::Semicolon => "';'",
+        Token::Equal => "'='",
+        Token::Arrow => "'->'",
+        Token::FatArrow => "'=>'",
+        Token::DoubleQuote => "'\"'",
+        Token::Backtick => "'`'",
+        Token::DoubleColon => "'::'",
+        Token::For => "'for'",
+        Token::Else => "'else'",
+        Token::Identifier => "identifier",
+        Token::Int => "integer",
+        _ => "token",
+    }
+}

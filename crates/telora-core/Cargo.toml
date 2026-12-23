@@ -21,3 +21,6 @@ tree-sitter-telora = { path = "../../tree-sitter-telora" }
 default = []
 # Unsafe experimental surface for handwritten mutable performance oracles only.
 experimental-mut-oracle = []
+
+[dev-dependencies]
+telora-cst = { path = "../telora-cst" }
