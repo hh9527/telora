@@ -34,6 +34,7 @@ pub enum Special {
     Normal,
     Configured,
     Unboxed,
+    JsonDecodeDirect(TypeId),
     RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
@@ -91,7 +92,8 @@ impl Key {
             Special::Parse(target)
             | Special::Encode(_, target)
             | Special::Decode(_, target)
-            | Special::DecodeVariant(_, target, _) => target,
+            | Special::DecodeVariant(_, target, _)
+            | Special::JsonDecodeDirect(target) => target,
             Special::RegexParser(index) => self.ty(mir, mir.regex_parsers[index].regex_expr)?,
             Special::NeverCoerce(_, expected) => *mir.types[expected.index()]
                 .arguments
@@ -198,6 +200,8 @@ pub struct Plan {
     pub fn_regex_dfa_match: Option<u32>,
     pub direct_def_fns: BTreeMap<Key, u32>,
     pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
+    pub json_direct_decoders: BTreeMap<TypeId, u32>,
+    pub json_decode_closures: BTreeMap<Key, (TypeId, TypeId, u32)>,
 }
 
 impl Plan {
@@ -245,6 +249,8 @@ impl Plan {
             fn_regex_dfa_match: None,
             direct_def_fns: BTreeMap::new(),
             unboxed_def_fns: BTreeMap::new(),
+            json_direct_decoders: BTreeMap::new(),
+            json_decode_closures: BTreeMap::new(),
         };
 
         for &sym in executable.globals() {
@@ -538,9 +544,72 @@ impl Plan {
                 Some((k, unboxed_key, sig))
             })
             .collect();
-        if !unboxed_candidates.is_empty() {
+        let mut json_direct_types = BTreeSet::new();
+        let mut json_decode_entries: Vec<(Key, TypeId, TypeId)> = Vec::new();
+        for (&inst_id, &k) in &plan.instances {
+            let sym = mir.generic_instances[inst_id.index()].symbol;
+            let def = &mir.symbols[sym.index()];
+            let is_json_decode = def.name == "decode"
+                && def.module.is_some_and(|m| {
+                    mir.modules[m.index()]
+                        .native
+                        .as_ref()
+                        .is_some_and(|n| n.id == 17)
+                });
+            if !is_json_decode {
+                continue;
+            }
+            let Ok(rhs) = child(mir, k.node, Role::Value) else {
+                continue;
+            };
+            if !matches!(mir.hir[rhs.index()].kind, HirKind::Closure) {
+                continue;
+            }
+            let clo_key = Key {
+                node: rhs,
+                instance: k.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            if !plan.functions.contains_key(&clo_key) {
+                continue;
+            }
+            let Ok(fn_ty) = clo_key.effective_ty(mir, rhs) else {
+                continue;
+            };
+            if mir.types[fn_ty.index()].constructor != T::Function
+                || mir.types[fn_ty.index()].arguments.len() != 2
+            {
+                continue;
+            }
+            let res_ty = mir.types[fn_ty.index()].arguments[1];
+            let Some(&target_ty) = mir.types[res_ty.index()].arguments.first() else {
+                continue;
+            };
+            if crate::emit_json_decode::is_direct_json_target(mir, &plan, types, target_ty, 0) {
+                crate::emit_json_decode::collect_direct_json_types(
+                    mir,
+                    &plan,
+                    types,
+                    target_ty,
+                    &mut json_direct_types,
+                );
+                json_decode_entries.push((clo_key, target_ty, res_ty));
+            }
+        }
+        if !unboxed_candidates.is_empty() || !json_direct_types.is_empty() {
             for &(_, uk, _) in &unboxed_candidates {
                 plan.functions.insert(uk, 0);
+            }
+            for &dt in &json_direct_types {
+                plan.functions.insert(
+                    Key {
+                        special: Special::JsonDecodeDirect(dt),
+                        callable: true,
+                        ..plan.root
+                    },
+                    0,
+                );
             }
             for (index, function) in plan.functions.values_mut().enumerate() {
                 *function = HOST_IMPORT_COUNT + index as u32;
@@ -549,9 +618,24 @@ impl Plan {
                 let fn_idx = plan.functions[&uk];
                 plan.unboxed_def_fns.insert(def_k, (fn_idx, sig));
             }
+            for dt in json_direct_types {
+                let dk = Key {
+                    special: Special::JsonDecodeDirect(dt),
+                    callable: true,
+                    ..plan.root
+                };
+                plan.json_direct_decoders.insert(dt, plan.functions[&dk]);
+            }
+            for (clo_key, target_ty, res_ty) in json_decode_entries {
+                let fn_idx = plan.json_direct_decoders[&target_ty];
+                plan.json_decode_closures
+                    .insert(clo_key, (target_ty, res_ty, fn_idx));
+            }
         }
         for (&key, &fidx) in &plan.functions {
-            if key.callable && key.special != Special::Unboxed {
+            if key.callable
+                && !matches!(key.special, Special::Unboxed | Special::JsonDecodeDirect(_))
+            {
                 plan.declared_funcs.insert(fidx);
             }
         }

@@ -3,7 +3,7 @@ use crate::{
     host_abi::{IMP_SET_INIT_ROOT, append_host_imports},
     plan::{Key, Plan, Special},
     types::{
-        DataModuleInfo, GlobalInfo, Manifest, REC_BASE, TY_ANY_ARR, TY_STR, TypeKind,
+        DataModuleInfo, GlobalInfo, Manifest, REC_BASE, TY_ANY_ARR, TY_BYTES, TY_STR, TypeKind,
         TypeRegistry, ref_abstract, ref_concrete,
     },
 };
@@ -1341,6 +1341,14 @@ fn function_type_index(
                 _ => return Err("WasmGC: Special::Unboxed requires Int or Bool return".into()),
             };
             Ok(types.alloc_fn_type(params, res))
+        }
+        Special::JsonDecodeDirect(target) => {
+            let b = ref_concrete(false, TY_BYTES);
+            let t = types.valtype(target, true);
+            Ok(types.alloc_fn_type(
+                vec![b, ValType::I32, ValType::I32, ValType::I64],
+                vec![t, ValType::I32],
+            ))
         }
         Special::Equal(ty) => {
             let vt = types.valtype(ty, false);

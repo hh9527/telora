@@ -79,6 +79,15 @@ impl<'a> Emitter<'a> {
                 let loc_idx = params.len() as u32 - 1;
                 (params, Some(loc_idx))
             }
+            Special::JsonDecodeDirect(_) => (
+                vec![
+                    ref_concrete(false, TY_BYTES),
+                    ValType::I32,
+                    ValType::I32,
+                    ValType::I64,
+                ],
+                Some(3),
+            ),
             Special::Equal(ty) => {
                 let vt = types.valtype(ty, false);
                 (vec![vt, vt], None)
@@ -699,6 +708,7 @@ pub fn compile_function(
     let mut emit = Emitter::new(mir, plan, types, data, key)?;
     match key.special {
         Special::Unboxed => emit.emit_unboxed_closure()?,
+        Special::JsonDecodeDirect(target) => emit.emit_json_decode_direct(target)?,
         Special::Equal(ty) => emit.emit_compare_type(ty)?,
         Special::Parse(ty) => {
             let v = emit.emit_parse_type(ty)?;
@@ -788,6 +798,9 @@ pub fn compile_function(
                 let sym = mir.hir_symbols[edge.node.index()]
                     .ok_or("WasmGC: parameter has no stable symbol")?;
                 emit.bindings.insert(sym, index as u32 + 1);
+            }
+            if let Some(&(target_ty, res_ty, direct_fn)) = plan.json_decode_closures.get(&key) {
+                emit.emit_json_decode_fast_prefix(target_ty, res_ty, direct_fn)?;
             }
             let body = child(mir, key.node, Role::Body)?;
             let val = emit.expression(body)?;
