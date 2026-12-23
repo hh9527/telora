@@ -11,6 +11,7 @@ mod emit_json_parse;
 pub mod emit_natives;
 pub mod emit_natives_coll;
 pub mod emit_ops;
+mod emit_opt;
 pub mod emit_parse;
 pub mod emit_pat;
 pub mod emit_quote;

@@ -494,7 +494,7 @@ impl Emitter<'_> {
                         current = child(self.mir, current, Role::Left)?;
                     }
                     HirKind::Call => {
-                        if self.mir.staged_calls.contains_key(&current) { prepared = Some(self.emit_staged_call(current)?); break; }
+                        if let Some(v) = self.try_emit_special_call(current)? { prepared = Some(v); break; }
                         let arguments = self.call_arguments(current)?;
                         pending.push(Pending::CallCallee(current, arguments));
                         current = child(self.mir, current, Role::Callee)?;

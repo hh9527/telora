@@ -180,6 +180,7 @@ pub struct Plan {
     pub fn_json_parse: Option<u32>,
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
     pub fn_regex_dfa_match: Option<u32>,
+    pub direct_def_fns: BTreeMap<Key, u32>,
 }
 
 impl Plan {
@@ -225,6 +226,7 @@ impl Plan {
             fn_json_parse: None,
             regex_dfas: Vec::new(),
             fn_regex_dfa_match: None,
+            direct_def_fns: BTreeMap::new(),
         };
 
         for &sym in executable.globals() {
@@ -569,6 +571,54 @@ impl Plan {
         }
         if !plan.regex_dfas.is_empty() {
             plan.fn_regex_dfa_match = Some(next_helper);
+        }
+
+        let def_keys: Vec<Key> = plan
+            .globals
+            .values()
+            .chain(plan.instances.values())
+            .copied()
+            .collect();
+        for k in def_keys {
+            let target = match mir.hir[k.node.index()].kind {
+                HirKind::Binding {
+                    kind: BindingKind::Native,
+                    ..
+                } => Some(Key {
+                    node: k.node,
+                    instance: k.instance,
+                    callable: true,
+                    special: Special::Normal,
+                }),
+                HirKind::Binding {
+                    kind: BindingKind::Def,
+                    ..
+                } => {
+                    if let Ok(rhs) = child(mir, k.node, Role::Value)
+                        && matches!(mir.hir[rhs.index()].kind, HirKind::Closure)
+                        && k.ty(mir, k.node).ok() == k.effective_ty(mir, k.node).ok()
+                        && k.ty(mir, rhs).ok() == k.effective_ty(mir, rhs).ok()
+                    {
+                        Some(Key {
+                            node: rhs,
+                            instance: k.instance,
+                            callable: true,
+                            special: Special::Normal,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = target {
+                let actual = plan.constructor_aliases.get(&t).copied().unwrap_or(t);
+                if plan.env_types.get(&actual).is_none()
+                    && let Some(&fn_idx) = plan.functions.get(&actual)
+                {
+                    plan.direct_def_fns.insert(k, fn_idx);
+                }
+            }
         }
 
         Ok(plan)
