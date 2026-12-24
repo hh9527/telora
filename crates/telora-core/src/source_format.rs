@@ -270,6 +270,9 @@ impl Formatter<'_> {
         if a == ";" {
             return Doc::hard();
         }
+        if hard && matches!(parent, Rule::TraitBinding | Rule::ImplBinding) {
+            return self.statement_break(left, right);
+        }
         if a == ":" {
             return Doc::text(" ");
         }

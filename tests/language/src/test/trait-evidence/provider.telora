@@ -1,6 +1,6 @@
-trait Render { render: Fn(Self) -> String };
+trait Render { decl render: Fn(Self) -> String; };
 type Item = struct {value: Int};
-impl Render for Item { render: fn(item) { `item=\{item.value}` } };
+impl Render for Item { def render = fn(item) { `item=\{item.value}` }; };
 
 def render: for(T: Render) Fn(T) -> String = fn(value) {
     Render::render(value)

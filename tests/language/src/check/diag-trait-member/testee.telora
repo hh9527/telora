@@ -1,4 +1,4 @@
-trait Display { display: Fn(Self) -> String };
+trait Display { decl display: Fn(Self) -> String; };
 type Endpoint = struct {host: String};
-impl Display for Endpoint { display: fn(value) { 42 } };
+impl Display for Endpoint { def display = fn(value) { 42 }; };
 pub use self::{Display, Endpoint};

@@ -3,7 +3,7 @@ use std::fmt as fmt;
 
 type State = enum { Ok };
 impl fmt::Display for State {
-    fmt: fn(value, f) { match value { State::Ok => fmt::write_str(f, "Ok") } },
+    def fmt = fn(value, f) { match value { State::Ok => fmt::write_str(f, "Ok") } };
 };
 
 def name: String = "Ada";

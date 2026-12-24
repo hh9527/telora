@@ -148,11 +148,11 @@ type Pair = struct {
     right: String,
 };
 impl fmt::Display for Pair {
-    fmt: fn(self, f) {
+    def fmt = fn(self, f) {
         let f1 = fmt::write_int(f, self.left);
         let f2 = fmt::write_str(f1, ":");
         fmt::write_str(f2, self.right)
-    },
+    };
 };
 
 pub def answer: String = {
@@ -222,9 +222,9 @@ use std::value::{ Value };
 type Secret = struct { raw: Int };
 
 impl codec::Encode for Secret {
-    encode: fn(self) {
+    def encode = fn(self) {
         Value::Object({ masked: Value::Int(self.raw * 10) })
-    },
+    };
 };
 
 pub def answer: Bool = {

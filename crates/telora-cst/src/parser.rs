@@ -109,15 +109,14 @@ pub(crate) enum Frame {
     },
     EnumVariantAfterDecorators,
     EnumVariantAfterLParen,
-    TraitMembers {
-        first: bool,
-    },
+    TraitMembers,
     TraitMemberAfterDecorators,
-    ImplAfterFor,
-    ImplMembers {
-        first: bool,
-    },
-    ImplMemberAfterColon,
+    TraitMemberSemi,
+    ImplAfterFirstContract,
+    ImplBeforeBody,
+    ImplMembers,
+    ImplMemberDefAfterColon,
+    ImplMemberSemi,
     DecoratorAfterAt,
     UseAfterPath,
     UseItems {
@@ -143,6 +142,7 @@ pub(crate) enum Frame {
     IndexDone,
     SectionDone,
     DotSuffix,
+    MethodCallAfterTypeArgs,
     FieldProjEntries {
         first: bool,
     },
@@ -267,11 +267,14 @@ impl<'a> Parser<'a> {
             | Frame::EnumVariants { .. }
             | Frame::EnumVariantAfterDecorators
             | Frame::EnumVariantAfterLParen
-            | Frame::TraitMembers { .. }
+            | Frame::TraitMembers
             | Frame::TraitMemberAfterDecorators
-            | Frame::ImplAfterFor
-            | Frame::ImplMembers { .. }
-            | Frame::ImplMemberAfterColon
+            | Frame::TraitMemberSemi
+            | Frame::ImplAfterFirstContract
+            | Frame::ImplBeforeBody
+            | Frame::ImplMembers
+            | Frame::ImplMemberDefAfterColon
+            | Frame::ImplMemberSemi
             | Frame::DecoratorAfterAt
             | Frame::UseAfterPath
             | Frame::UseItems { .. }
@@ -286,6 +289,7 @@ impl<'a> Parser<'a> {
             | Frame::IndexDone
             | Frame::SectionDone
             | Frame::DotSuffix
+            | Frame::MethodCallAfterTypeArgs
             | Frame::FieldProjEntries { .. }
             | Frame::ArgsList { .. }
             | Frame::SectionArgsList { .. }
@@ -578,7 +582,30 @@ impl<'a> Parser<'a> {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
                         let next = self.nth(k + 1);
-                        return next != Token::For && next != Token::EOF;
+                        return !matches!(next, Token::For | Token::LBrace | Token::EOF);
+                    }
+                }
+                Token::EOF => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    /// True if `.<ident>@[...]` is immediately followed by `(`.
+    pub(crate) fn dot_ident_is_generic_method_call(&self) -> bool {
+        if self.nth(1) != Token::At || self.nth(2) != Token::LBracket {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut k = 2usize;
+        loop {
+            match self.nth(k) {
+                Token::LBracket => depth += 1,
+                Token::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return self.nth(k + 1) == Token::LParen;
                     }
                 }
                 Token::EOF => return false,

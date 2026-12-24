@@ -37,7 +37,10 @@ impl Pass<'_> {
                         kind: BindingKind::Def,
                         ..
                     }
-                ) && matches!(self.mir.hir[value.index()].kind, HirKind::Field)
+                ) && matches!(
+                    self.mir.hir[value.index()].kind,
+                    HirKind::Field | HirKind::MethodTarget
+                )
                 {
                     let receiver = self.child(value, Role::Receiver).unwrap();
                     self.constructor_namespace(receiver)?

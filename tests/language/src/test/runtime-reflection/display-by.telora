@@ -7,7 +7,7 @@ type Endpoint = struct {host: String, port: Int};
 type Service = struct {name: String, endpoint: Endpoint, ratio: Float};
 type Explicit = struct {host: String, port: Int};
 impl fmt::Display for Explicit {
-    fmt: fn(value, f) { fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(f, "explicit("), value.host), ":"), value.port), ")") },
+    def fmt = fn(value, f) { fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(f, "explicit("), value.host), ":"), value.port), ")") };
 };
 type Plain = struct {value: Int};
 

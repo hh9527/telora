@@ -10,13 +10,13 @@ type Service = struct {name: String, endpoint: Endpoint, ratio: Float};
 
 type ExplicitEndpoint = struct {host: String, port: Int};
 impl fmt::Display for ExplicitEndpoint {
-    fmt: fn(self, f) {
+    def fmt = fn(self, f) {
         let f = fmt::write_str(f, "explicit(");
         let f = fmt::write_str(f, self.host);
         let f = fmt::write_str(f, ":");
         let f = fmt::write_int(f, self.port);
         fmt::write_str(f, ")")
-    },
+    };
 };
 
 type Plain = struct {value: Int};

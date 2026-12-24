@@ -459,8 +459,8 @@ fn unused_module_with_private_trait_implementation_checks_in_both_modes() {
     fs::write(
         cwd.join("src/implementation.telora"),
         r#"
-        trait Score { score: Fn(Self) -> Int };
-        impl Score for Int { score: fn(value) { 42 } };
+        trait Score { decl score: Fn(Self) -> Int; };
+        impl Score for Int { def score = fn(value) { 42 }; };
         pub def unused: () = ();
     "#,
     )

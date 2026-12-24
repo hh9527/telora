@@ -23,15 +23,15 @@ native prepare: Fn(String) -> (Array(String), Array(String));
 @meta::auto_impl("std/_meta/fmt:expand")
 @meta::auto_impl_params(meta::ParamMode::Inherit)
 trait Display {
-    @meta::attr(Type) by: Fn(String),
-    fmt: Fn(Self, Fmt) -> Fmt,
+    @meta::attr(Type) decl by: Fn(String);
+    decl fmt: Fn(Self, Fmt) -> Fmt;
 };
 
-impl Display for String { fmt: fn(value, f) { write_str(f, value) } };
-impl Display for Int { fmt: fn(value, f) { write_int(f, value) } };
-impl Display for Float { fmt: fn(value, f) { write_float(f, value) } };
+impl Display for String { def fmt = fn(value, f) { write_str(f, value) }; };
+impl Display for Int { def fmt = fn(value, f) { write_int(f, value) }; };
+impl Display for Float { def fmt = fn(value, f) { write_float(f, value) }; };
 impl Display for Bool {
-    fmt: fn(value, f) { write_str(f, if value { "True" } else { "False" }) }
+    def fmt = fn(value, f) { write_str(f, if value { "True" } else { "False" }) };
 };
 
 def format: for(A: Display) Fn(A, Fmt) -> Fmt = fn(value, f) {

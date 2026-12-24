@@ -90,10 +90,10 @@ fn publication_compiles_modules_and_runs_without_original_files() {
         @service::ServiceSources::source("external")
         type Model = struct {external: Value};
         impl service::TransformService for Model {
-            init: fn(ctx) { {external: ctx.sources.external}.ty!(Self) },
-            transform: fn(self, input) {
+            def init = fn(ctx) { {external: ctx.sources.external}.ty!(Self) };
+            def transform = fn(self, input) {
                 Value::Object({modules: Value::Array([js]), external: self.external, input})
-            },
+            };
         };
         @service::ServiceCollection
         pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
@@ -650,15 +650,15 @@ fn standalone_artifact_preserves_type_identity_checks_and_memory_limits() {
         def odd: Fn(Int) -> Bool = fn(n) { if n == 0 { False } else { even(n - 1) } };
         type Model = struct { kind: Type, offset: Int, choices: Array(Fn(Int) -> Bool) };
         impl service::TransformService for Model {
-            init: fn(ctx) { {kind: Id.type, offset: offsets[1], choices: [even, odd]}.ty!(Self) },
-            transform: fn(self, input) {
+            def init = fn(ctx) { {kind: Id.type, offset: offsets[1], choices: [even, odd]}.ty!(Self) };
+            def transform = fn(self, input) {
                 match codec::decode@[Id](input) {
                     Ok(id) => if self.kind == Id.type && self.choices[0](4) && self.choices[1](3) {
                         Value::Int(id.0 + self.offset)
                     } else { fail!("type identity or captured behavior changed") },
                     Err(_) => Value::False,
                 }
-            },
+            };
         };
         @service::ServiceCollection
         pub type MainService = struct { @service::ServiceCollection::slot("transform") model: Model };
@@ -1007,7 +1007,7 @@ type DimSpec = struct { name: String, wires: Array(String) };
 @meta::auto_impl("onto_meta/lib:expand_dim")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait DimMeta {
-    spec: Fn() -> DimSpec,
+    decl spec: Fn() -> DimSpec;
 };
 
 def build_dim_index: Fn(Array(DimSpec)) -> Dict(Array(String)) = fn(specs) {
@@ -1161,7 +1161,7 @@ type DimSpec = struct { name: String, wires: Array(String) };
 @meta::auto_impl("onto_meta/lib:expand_dim")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait DimMeta {
-    spec: Fn() -> DimSpec,
+    decl spec: Fn() -> DimSpec;
 };
 
 def build_dim_index: Fn(Array(DimSpec)) -> Dict(Array(String)) = fn(specs) {

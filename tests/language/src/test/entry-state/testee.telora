@@ -5,8 +5,8 @@ use crate::test_support::{expect};
 
 type Model(T) = struct {value: T};
 impl service::TransformService for Model(Value) {
-    init: fn(ctx) { {value: ctx.sources["value"]}.ty!(Self) },
-    transform: fn(self, input) { Value::Array([self.value, input]) },
+    def init = fn(ctx) { {value: ctx.sources["value"]}.ty!(Self) };
+    def transform = fn(self, input) { Value::Array([self.value, input]) };
 };
 
 pub def concrete_self: test::Test = test::should_ok(fn() {

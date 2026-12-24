@@ -3,8 +3,8 @@ use std::transform_service as service;
 use std::value::{Value};
 type ImportedService = struct {output: String};
 impl service::TransformService for ImportedService {
-    init: fn(ctx) { {output}.ty!(Self) },
-    transform: fn(self, input) { Value::String(self.output) },
+    def init = fn(ctx) { {output}.ty!(Self) };
+    def transform = fn(self, input) { Value::String(self.output) };
 };
 @service::ServiceCollection
 pub type MainService = struct { @service::ServiceCollection::slot("transform") service: ImportedService };

@@ -686,6 +686,7 @@ pub enum HirKind {
     TypeAscription,
     Binary(BinaryOperator),
     Field,
+    MethodTarget,
     FieldProjection,
     Index,
     TupleProjection(usize),
@@ -802,6 +803,7 @@ impl Mir {
                 | HirKind::StaticPath(_)
                 | HirKind::PatternName(_)
                 | HirKind::Field
+                | HirKind::MethodTarget
         )
         .then(|| {
             let id = ResolveSlotId(

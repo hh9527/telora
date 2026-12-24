@@ -114,7 +114,7 @@ pub def mutually_recursive_types: test::Test = test::should_ok(fn() {
             render: fn(context, expr) { context.prefix },
         };
         inspect_expr(expr) == 0
-            && renderer.render({prefix: "p"}, Expr::Value(1)) == "p"
+            && (renderer.render)({prefix: "p"}, Expr::Value(1)) == "p"
     })
 });
 

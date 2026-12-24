@@ -14,8 +14,8 @@ pub def answer: Value = encode({
 }.ty!(UriResult));
 type UriService = struct {};
 impl entry::TransformService for UriService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { answer },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { answer };
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: UriService };

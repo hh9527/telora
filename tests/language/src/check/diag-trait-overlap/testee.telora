@@ -1,5 +1,5 @@
-trait Display { display: Fn(Self) -> String };
-trait Marker { mark: Fn(Self) -> String };
-impl(T: Marker) Display for T { display: fn(value) { "generic" } };
-impl Display for Int { display: fn(value) { "int" } };
+trait Display { decl display: Fn(Self) -> String; };
+trait Marker { decl mark: Fn(Self) -> String; };
+impl(T: Marker) Display for T { def display = fn(value) { "generic" }; };
+impl Display for Int { def display = fn(value) { "int" }; };
 pub use self::{Display, Marker};

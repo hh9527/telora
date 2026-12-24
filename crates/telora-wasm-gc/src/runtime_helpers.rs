@@ -496,7 +496,7 @@ impl Emitter<'_> {
                     return Ok(None);
                 };
                 let cs = &self.mir.hir[callee.index()];
-                let is_interp_fmt = matches!(cs.kind, HirKind::Field)
+                let is_interp_fmt = matches!(cs.kind, HirKind::Field | HirKind::MethodTarget)
                     && cs.children.iter().any(|e| {
                         e.role == Role::Receiver
                             && matches!(&self.mir.hir[e.node.index()].kind, HirKind::Variable(n) if n == "\0interpolation_display")

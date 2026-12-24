@@ -172,7 +172,7 @@ impl Parser<'_> {
                         self.bump();
                         self.expect_ident();
                         self.expect(Token::LBrace);
-                        self.stack.push(Frame::TraitMembers { first: true });
+                        self.stack.push(Frame::TraitMembers);
                     }
                     Token::Impl => {
                         self.builder.complete_at(cp, Rule::ImplBinding);
@@ -180,11 +180,11 @@ impl Parser<'_> {
                         if self.is_impl_type_params() {
                             self.builder.start(Rule::TypeParameters);
                             self.bump(); // (
-                            self.stack.push(Frame::ImplAfterFor);
+                            self.stack.push(Frame::ImplAfterFirstContract);
                             self.stack.push(Frame::Contract);
                             self.stack.push(Frame::TypeParams { first: true });
                         } else {
-                            self.stack.push(Frame::ImplAfterFor);
+                            self.stack.push(Frame::ImplAfterFirstContract);
                             self.stack.push(Frame::Contract);
                         }
                     }
@@ -460,7 +460,7 @@ impl Parser<'_> {
                 self.expect(Token::RParen);
                 self.builder.finish();
             }
-            Frame::TraitMembers { first } => {
+            Frame::TraitMembers => {
                 if self.eat(Token::RBrace) {
                     self.expect(Token::Semicolon);
                     self.builder.finish(); // TraitBinding
@@ -471,19 +471,8 @@ impl Parser<'_> {
                     self.builder.finish();
                     return;
                 }
-                if !first && !self.eat(Token::Comma) {
-                    self.err_here("invalid syntax, expected ',' or '}'");
-                    self.expect(Token::Semicolon);
-                    self.builder.finish();
-                    return;
-                }
-                if self.eat(Token::RBrace) {
-                    self.expect(Token::Semicolon);
-                    self.builder.finish();
-                    return;
-                }
                 self.builder.start(Rule::TraitMember);
-                self.stack.push(Frame::TraitMembers { first: false });
+                self.stack.push(Frame::TraitMembers);
                 if self.at(Token::At) {
                     self.stack.push(Frame::TraitMemberAfterDecorators);
                     self.start_decorator();
@@ -492,9 +481,6 @@ impl Parser<'_> {
                 }
             }
             Frame::TraitMemberAfterDecorators => {
-                // Shared continuation for decorated TraitMember and EnumInitializerVariant.
-                // Check which rule is actually open? Avoid guessing: handle TraitMember only here.
-                // For EnumInitializerVariant we use a separate inline loop when checking `at(At)` in finish_enum_variant.
                 if self.at(Token::At) {
                     self.stack.push(Frame::TraitMemberAfterDecorators);
                     self.start_decorator();
@@ -502,15 +488,23 @@ impl Parser<'_> {
                 }
                 self.finish_trait_member_body(true);
             }
-            Frame::ImplAfterFor => {
-                self.expect(Token::For);
-                self.stack.push(Frame::ImplMembers { first: true });
-                self.stack.push(Frame::Contract);
+            Frame::TraitMemberSemi => {
+                self.expect(Token::Semicolon);
+                self.builder.finish(); // TraitMember
             }
-            Frame::ImplMembers { first } => {
-                if first {
-                    self.expect(Token::LBrace);
+            Frame::ImplAfterFirstContract => {
+                if self.eat(Token::For) {
+                    self.stack.push(Frame::ImplBeforeBody);
+                    self.stack.push(Frame::Contract);
+                } else {
+                    self.step_stmt(Frame::ImplBeforeBody);
                 }
+            }
+            Frame::ImplBeforeBody => {
+                self.expect(Token::LBrace);
+                self.stack.push(Frame::ImplMembers);
+            }
+            Frame::ImplMembers => {
                 if self.eat(Token::RBrace) {
                     self.expect(Token::Semicolon);
                     self.builder.finish(); // ImplBinding
@@ -521,25 +515,47 @@ impl Parser<'_> {
                     self.builder.finish();
                     return;
                 }
-                if !first && !self.eat(Token::Comma) {
-                    self.err_here("invalid syntax, expected ',' or '}'");
-                    self.expect(Token::Semicolon);
-                    self.builder.finish();
-                    return;
-                }
-                if self.eat(Token::RBrace) {
-                    self.expect(Token::Semicolon);
-                    self.builder.finish();
-                    return;
-                }
                 self.builder.start(Rule::ImplMember);
-                self.expect_ident();
-                self.expect(Token::Colon);
-                self.stack.push(Frame::ImplMembers { first: false });
-                self.stack.push(Frame::ImplMemberAfterColon);
+                self.stack.push(Frame::ImplMembers);
+                if self.at(Token::Pub) {
+                    self.builder.start(Rule::Visibility);
+                    self.bump();
+                    self.builder.finish();
+                }
+                match self.current() {
+                    Token::Def => {
+                        self.bump();
+                        self.expect_ident();
+                        if self.eat(Token::Colon) {
+                            self.stack.push(Frame::ImplMemberDefAfterColon);
+                            self.stack.push(Frame::TypeScheme);
+                        } else {
+                            self.step_stmt(Frame::ImplMemberDefAfterColon);
+                        }
+                    }
+                    Token::Native => {
+                        self.bump();
+                        self.expect_ident();
+                        self.expect(Token::Colon);
+                        self.stack.push(Frame::ImplMemberSemi);
+                        self.stack.push(Frame::TypeScheme);
+                    }
+                    _ => {
+                        self.err_here("expected 'def' or 'native' in impl block");
+                        if !self.eof() && !self.at(Token::RBrace) {
+                            self.bump();
+                        }
+                        self.builder.finish(); // ImplMember
+                    }
+                }
+            }
+            Frame::ImplMemberDefAfterColon => {
+                self.expect(Token::Equal);
+                self.stack.push(Frame::ImplMemberSemi);
                 self.stack.push(Frame::Expr { min_bp: 0 });
             }
-            Frame::ImplMemberAfterColon => {
+            Frame::ImplMemberSemi => {
+                self.expect(Token::Semicolon);
                 self.builder.finish(); // ImplMember
             }
             Frame::DecoratorAfterAt => {
@@ -710,7 +726,7 @@ impl Parser<'_> {
         self.bump(); // trait
         self.expect_ident();
         self.expect(Token::LBrace);
-        self.stack.push(Frame::TraitMembers { first: true });
+        self.stack.push(Frame::TraitMembers);
     }
 
     fn finish_enum_variant_after_decorators(&mut self) {
@@ -726,9 +742,21 @@ impl Parser<'_> {
     }
 
     fn finish_trait_member_body(&mut self, has_decorator: bool) {
+        if self.at(Token::Identifier) && self.contextual_word(0) == Some(Token::Decl) {
+            self.bump_as(Token::Decl);
+        } else if self.at(Token::Decl) {
+            self.bump();
+        } else {
+            self.err_here("expected 'decl' in trait member");
+            if !self.eof() && !self.at(Token::RBrace) {
+                self.bump();
+            }
+            self.builder.finish(); // TraitMember
+            return;
+        }
         self.expect_ident();
         if self.eat(Token::Colon) {
-            self.stack.push(Frame::Finish); // TraitMember
+            self.stack.push(Frame::TraitMemberSemi);
             if has_decorator && self.at(Token::FunctionType) {
                 self.builder.start(Rule::FunctionContract);
                 self.bump(); // Fn
@@ -741,6 +769,10 @@ impl Parser<'_> {
                 self.stack.push(Frame::Contract);
             }
         } else {
+            if !has_decorator {
+                self.err_here("expected ':' after trait member name");
+            }
+            self.expect(Token::Semicolon);
             self.builder.finish(); // TraitMember
         }
     }

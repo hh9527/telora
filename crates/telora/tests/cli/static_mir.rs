@@ -367,8 +367,8 @@ fn static_mir_eval_imports_data_after_static_solving() {
         data data = import(json) "./input.json";
         type Model = struct {data: Value};
         impl service.TransformService for Model {
-            init: fn(ctx) { {data}.ty!(Self) },
-            transform: fn(self, input) { self.data },
+            def init = fn(ctx) { {data}.ty!(Self) };
+            def transform = fn(self, input) { self.data };
         };
         @service::ServiceCollection
         pub type MainService = struct { @service::ServiceCollection::slot("transform") service: Model };
@@ -515,8 +515,8 @@ fn static_mir_proves_trait_property_dependencies_without_executing_functions() {
         trait Tag {};
         type Item = struct { value: Int };
         impl Tag for Item {};
-        trait Named { name: Fn(Self) -> String };
-        impl(T: Tag) Named for T { name: fn(value) { fail!("impl executed") } };
+        trait Named { decl name: Fn(Self) -> String; };
+        impl(T: Tag) Named for T { def name = fn(value) { fail!("impl executed") }; };
         def name: for(T: Named) Fn(T) -> String = fn(value) { Named.name(value) };
         pub use self::{ Item, name };
     "#,

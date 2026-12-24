@@ -325,7 +325,7 @@ impl<'a> Emitter<'a> {
             HirKind::Binary(B::StructUpdate) => self.emit_struct_update(node),
             HirKind::Binary(op) => self.emit_binary(node, *op),
             HirKind::Unary(op) => self.emit_unary(node, *op),
-            HirKind::Field => self.emit_field(node),
+            HirKind::Field | HirKind::MethodTarget => self.emit_field(node),
             HirKind::TupleProjection(idx) => self.emit_tuple_projection(node, *idx),
             HirKind::Index => self.emit_index(node),
             HirKind::TypeAscription => self.emit_expr(child(self.mir, node, Role::Value)?),
@@ -966,7 +966,7 @@ impl<'a> Emitter<'a> {
             self.mir.generic_instances[inst.index()].symbol
         } else if matches!(
             self.mir.hir[target.index()].kind,
-            HirKind::Variable(_) | HirKind::Field
+            HirKind::Variable(_) | HirKind::Field | HirKind::MethodTarget
         ) {
             symbol(self.mir, target).ok()?
         } else {

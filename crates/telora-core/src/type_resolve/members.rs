@@ -53,6 +53,34 @@ impl Solver<'_> {
             term = self.term(ty).unwrap().clone();
             metadata = true;
         }
+        let is_method_target = matches!(self.mir.hir[node.index()].kind, HirKind::MethodTarget);
+        if is_method_target && !metadata {
+            let has_field = match &term.constructor {
+                TypeConstructor::Dict => true,
+                TypeConstructor::Record(fields) => fields.iter().any(|f| f == &name),
+                TypeConstructor::Nominal(symbol) => self
+                    .nominal_members(*symbol, &term.arguments)
+                    .is_some_and(|(op, members)| {
+                        op == TypeOperation::Struct && members.iter().any(|(n, _)| n == &name)
+                    }),
+                _ => false,
+            };
+            let ty = self.diagnostic_type(receiver);
+            let message = if has_field {
+                format!(
+                    "field `{name}` cannot be called as a method; use `(receiver.{name})(...)` to call the function stored in the field"
+                )
+            } else {
+                format!("no method named `{name}` found for type {ty}")
+            };
+            self.conflict(
+                node.ty(),
+                node.ty(),
+                Some(self.mir.hir[node.index()].location),
+                message,
+            );
+            return None;
+        }
         let payload = match &term.constructor {
             TypeConstructor::Dict if !metadata => {
                 let string = self.structure(TypeConstructor::String, vec![]);

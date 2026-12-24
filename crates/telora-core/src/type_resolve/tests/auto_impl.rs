@@ -6,20 +6,20 @@ use std::meta as meta;
 
 @meta::auto_impl("plugins/src/display:expand")
 pub trait Show {
-    show: Fn(Self) -> String,
+    decl show: Fn(Self) -> String;
 
-    @meta::attr(Type)  format_template: Fn(String),
-    @meta::attr(Field) skip,
-    @meta::attr(Field) label: Fn(String),
-    @meta::attr(Field) kpi_expr: meta::ExprArg(Fn(Int) -> Int),
+    @meta::attr(Type)  decl format_template: Fn(String);
+    @meta::attr(Field) decl skip;
+    @meta::attr(Field) decl label: Fn(String);
+    @meta::attr(Field) decl kpi_expr: meta::ExprArg(Fn(Int) -> Int);
 };
 
 impl Show for Int {
-    show: fn(v) { "int" },
+    def show = fn(v) { "int" };
 };
 
 impl Show for String {
-    show: fn(v) { v },
+    def show = fn(v) { v };
 };
 "#
 }
@@ -122,7 +122,7 @@ type CustomTag = struct {
 };
 
 impl Show for CustomTag {
-    show: fn(v) { v.name },
+    def show = fn(v) { v.name };
 };
 
 pub def run: Fn() -> String = fn() {
@@ -230,12 +230,12 @@ use std::meta as meta;
 @meta::auto_impl("plugin/mod:expand")
 @meta::auto_impl_params(meta::ParamMode::None)
 pub trait RouteInfo {
-    @meta::attr(Field) tag: Fn(String),
-    count: Fn() -> Int,
+    @meta::attr(Field) decl tag: Fn(String);
+    decl count: Fn() -> Int;
 };
 
 impl(T) RouteInfo for T {
-    count: fn() { 0 },
+    def count = fn() { 0 };
 };
 "#;
     let app_src = r#"

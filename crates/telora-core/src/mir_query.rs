@@ -94,7 +94,7 @@ impl<'a> MirQuery<'a> {
             .filter_map(move |(index, node)| {
                 let resolution = &self.mir.resolve_slots[node.resolution?.index()];
                 // A field reference covers the member name, not its receiver.
-                let location = if matches!(node.kind, HirKind::Field) {
+                let location = if matches!(node.kind, HirKind::Field | HirKind::MethodTarget) {
                     node.children
                         .iter()
                         .find(|edge| edge.role == Role::Name)

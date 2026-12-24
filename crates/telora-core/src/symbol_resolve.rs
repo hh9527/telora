@@ -143,7 +143,7 @@ fn resolve_with_scheduler(mir: &mut Mir, scheduler: Scheduler) {
                         Some(name.as_str())
                     }
                     HirKind::StaticPath(path) => path.last().map(String::as_str),
-                    HirKind::Field => node
+                    HirKind::Field | HirKind::MethodTarget => node
                         .children
                         .iter()
                         .find(|edge| edge.role == Role::Name)

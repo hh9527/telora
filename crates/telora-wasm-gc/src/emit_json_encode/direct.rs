@@ -47,7 +47,7 @@ pub(super) fn resolve_module_def(mir: &Mir, key: Key, callee: HirId) -> Option<(
         mir.generic_instances[inst.index()].symbol
     } else if matches!(
         mir.hir[target.index()].kind,
-        HirKind::Variable(_) | HirKind::Field
+        HirKind::Variable(_) | HirKind::Field | HirKind::MethodTarget
     ) {
         symbol(mir, target).ok()?
     } else {

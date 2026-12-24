@@ -8,27 +8,27 @@ native decode_with: for(A) Fn(TypeOf(A), Value) -> Result(A, BlameError);
 native encode_with: for(A) Fn(TypeOf(Value), A) -> Value;
 
 trait Encode {
-    encode: Fn(Self) -> Value,
+    decl encode: Fn(Self) -> Value;
 };
 
 trait Decode {
-    decode: Fn(Value) -> Result(Self, BlameError),
+    decl decode: Fn(Value) -> Result(Self, BlameError);
 };
 
 impl(A: Display) Encode for A {
-    encode: fn(value) { encode_with(Value.type, value) },
+    def encode = fn(value) { encode_with(Value.type, value) };
 };
 
 impl(A) Encode for A {
-    encode: fn(value) { encode_with(Value.type, value) },
+    def encode = fn(value) { encode_with(Value.type, value) };
 };
 
 impl(A: FromStr) Decode for A {
-    decode: fn(value) { decode_with(A.type, value) },
+    def decode = fn(value) { decode_with(A.type, value) };
 };
 
 impl(A) Decode for A {
-    decode: fn(value) { decode_with(A.type, value) },
+    def decode = fn(value) { decode_with(A.type, value) };
 };
 
 def decode: for(A: Decode) Fn(Value) -> Result(A, BlameError) = fn(value) {

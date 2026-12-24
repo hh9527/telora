@@ -616,21 +616,22 @@ fn chunked_parse_matches_contiguous_across_every_boundary() {
     }
 }
 
-#[test]
-fn multiline_block_strings_lex_parse_recover_and_reconstruct() {
-    let rebuild_via_len = |cst: &CstData, src: &str| {
-        let mut out = String::with_capacity(src.len());
-        for i in 0..cst.node_count() {
-            let nr = NodeRef(i);
-            if let Node::Token(tok, _) = cst.get(nr) {
-                let span = cst.span(nr);
-                if !tok.write_from_len(span.end - span.start, &mut out) {
-                    out.push_str(&src[span]);
-                }
+fn rebuild_via_len(cst: &CstData, src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for i in 0..cst.node_count() {
+        let nr = NodeRef(i);
+        if let Node::Token(tok, _) = cst.get(nr) {
+            let span = cst.span(nr);
+            if !tok.write_from_len(span.end - span.start, &mut out) {
+                out.push_str(&src[span]);
             }
         }
-        out
-    };
+    }
+    out
+}
+
+#[test]
+fn multiline_block_strings_lex_parse_recover_and_reconstruct() {
     let fingerprint = |cst: &CstData| {
         (0..cst.node_count())
             .map(|i| {
@@ -734,4 +735,62 @@ fn multiline_block_strings_lex_parse_recover_and_reconstruct() {
         parse_chunks_cancellable(uc_chars.into_iter(), &mut || false).expect("uc chunked");
     assert_eq!(uc_chunked.errors, uc_parsed.errors);
     assert_eq!(fingerprint(&uc_chunked.syntax), fingerprint(&uc_parsed.syntax));
+}
+
+#[test]
+fn unified_trait_impl_method_call_and_associated_path_parse() {
+    let src = r#"
+trait DatasetMeta {
+    @meta::attr(Type)
+    decl order_by_itag;
+    @meta::attr(Type)
+    decl by: Fn(String);
+    decl spec: Fn() -> DatasetSpec;
+};
+
+impl Display for String {
+    def fmt = fn(value, f) { write_str(f, value) };
+};
+
+impl(A) Array(A) {
+    pub def length: Fn(Self) -> Int = array::length;
+    pub def map: for(B) Fn(Self, Fn(A) -> B) -> Array(B) = array::map;
+    native raw_len: Fn(Self) -> Int;
+};
+
+def use_it = fn(xs, s, f) {
+    let a = xs.map(f);
+    let b = xs.map@[String](f);
+    let c = (s.cb)(1);
+    let d = s.cb@[Int];
+    let e = Array(Int)::map@[String](xs, f);
+    let g = Array(String)::empty();
+    (a, b, c, d, e, g)
+};
+"#;
+    let parsed = parse(src);
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    assert_eq!(reconstruct(&parsed.syntax, src), src);
+    assert_eq!(rebuild_via_len(&parsed.syntax, src), src);
+
+    let count = |rule: Rule| {
+        (0..parsed.syntax.node_count())
+            .filter(|&i| parsed.syntax.match_rule(NodeRef(i), rule))
+            .count()
+    };
+    assert_eq!(count(Rule::TraitBinding), 1);
+    assert_eq!(count(Rule::TraitMember), 3);
+    assert_eq!(count(Rule::ImplBinding), 2);
+    assert_eq!(count(Rule::ImplMember), 4);
+    assert_eq!(count(Rule::MethodCallSuffix), 2);
+    assert_eq!(count(Rule::AssociatedPathExpr), 2);
+
+    // `s.cb@[Int]` without trailing `(` is NOT a method call.
+    assert!(count(Rule::TypeApplyExpr) >= 2);
+
+    // Malformed old comma-separated trait/impl produce errors and recover.
+    let old_syntax = "trait T { a: Fn(Self) -> Int, };\nimpl T for Int { a: fn(x) { x }, };";
+    let bad = parse(old_syntax);
+    assert!(!bad.errors.is_empty(), "expected syntax errors for old trait/impl syntax");
+    assert_eq!(reconstruct(&bad.syntax, old_syntax), old_syntax);
 }

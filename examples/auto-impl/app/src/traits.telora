@@ -3,41 +3,41 @@ use std::meta as meta;
 
 @meta::auto_impl("plugins/src/display:expand")
 pub trait Show {
-    show: Fn(Self) -> String,
+    decl show: Fn(Self) -> String;
 
-    @meta::attr(Type)  format_template: Fn(String),
-    @meta::attr(Field) skip,
-    @meta::attr(Field) label: Fn(String),
+    @meta::attr(Type)  decl format_template: Fn(String);
+    @meta::attr(Field) decl skip;
+    @meta::attr(Field) decl label: Fn(String);
 };
 
 @meta::auto_impl("plugins/src/domain_enum:expand")
 @meta::auto_impl_params(meta::ParamMode::None)
 pub trait Describe {
-    describe: Fn(Self) -> String,
+    decl describe: Fn(Self) -> String;
 
-    @meta::attr(Variant) tag: Fn(String),
+    @meta::attr(Variant) decl tag: Fn(String);
 };
 
 @meta::auto_impl("plugins/src/dataset:expand")
 @meta::auto_impl_params(meta::ParamMode::None)
 pub trait MetricEval {
-    eval_metric: Fn(Self) -> Float,
+    decl eval_metric: Fn(Self) -> Float;
 
-    @meta::attr(Field) kpi_expr: meta::ExprArg(Fn(Float, Float) -> Float),
+    @meta::attr(Field) decl kpi_expr: meta::ExprArg(Fn(Float, Float) -> Float);
 };
 
 impl Show for Int {
-    show: fn(v) { fmt::render(fmt::from_int(v)) },
+    def show = fn(v) { fmt::render(fmt::from_int(v)) };
 };
 
 impl Show for Float {
-    show: fn(v) { fmt::render(fmt::from_float(v)) },
+    def show = fn(v) { fmt::render(fmt::from_float(v)) };
 };
 
 impl Show for String {
-    show: fn(v) { v },
+    def show = fn(v) { v };
 };
 
 impl Show for Bool {
-    show: fn(v) { if v { "true" } else { "false" } },
+    def show = fn(v) { if v { "true" } else { "false" } };
 };

@@ -10,23 +10,23 @@ def parse_target: for(A) Fn(TypeOf(A), String) -> Result(A, ParseError) = fn(tar
 };
 
 trait FromStr {
-    from_str: Fn(String) -> Result(Self, ParseError),
+    decl from_str: Fn(String) -> Result(Self, ParseError);
 };
 
 impl FromStr for String {
-    from_str: fn(input) { parse_target(String.type, input) },
+    def from_str = fn(input) { parse_target(String.type, input) };
 };
 
 impl FromStr for Int {
-    from_str: fn(input) { parse_target(Int.type, input) },
+    def from_str = fn(input) { parse_target(Int.type, input) };
 };
 
 impl FromStr for Float {
-    from_str: fn(input) { parse_target(Float.type, input) },
+    def from_str = fn(input) { parse_target(Float.type, input) };
 };
 
 impl(T: FromStr) FromStr for Option(T) {
-    from_str: fn(input) { parse_target((Option(T)).type, input) },
+    def from_str = fn(input) { parse_target((Option(T)).type, input) };
 };
 
 pub use self::{ FromStr, ParseError, parse_target };

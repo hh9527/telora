@@ -1,5 +1,5 @@
 use std::eq as eq;
-trait Display { display: Fn(Self) -> String };
+trait Display { decl display: Fn(Self) -> String; };
 def identity: for(T: Display) Fn(T) -> T = fn(value) { value };
 pub def same_function = eq::equal(identity, identity);
 def select: for(A: Display, B) Fn(A, B) -> A = fn(left, right) { left };

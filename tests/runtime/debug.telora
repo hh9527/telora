@@ -9,8 +9,8 @@ def checks: Fn() -> Value = fn() {
 pub def answer: Value = encode(shared);
 type LegacyService = struct {};
 impl entry::TransformService for LegacyService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { checks() },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { checks() };
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };

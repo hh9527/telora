@@ -7,7 +7,7 @@ native is_match: Fn(Regex, String) -> Bool;
 def parse_by: Fn(Regex) -> Unit = fn(_regex) { () };
 
 impl(T) FromStr for T {
-    from_str: fn(input) { parse_target(T.type, input) },
+    def from_str = fn(input) { parse_target(T.type, input) };
 };
 
 pub use self::{ Regex, compile, is_match, parse_by };

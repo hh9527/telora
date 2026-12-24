@@ -116,6 +116,9 @@ impl Lower<'_> {
                 B::Trait
             }
             Rule::ImplBinding => {
+                if self.token(node, Token::For).is_none() {
+                    return Err(self.error(node, "inherent impl is not yet implemented (Phase 2)"));
+                }
                 let contracts = self.contract_parts(node);
                 let [trait_type, target] = contracts.as_slice() else {
                     return Err(self.error(node, "impl requires a trait and target type"));
@@ -136,19 +139,71 @@ impl Lower<'_> {
                     .children(node)
                     .filter(|child| self.rule(*child) == Some(Rule::ImplMember))
                 {
+                    if let Ok(vis) = self.child(member, Rule::Visibility) {
+                        return Err(self.error(vis, "pub is not allowed on trait impl members"));
+                    }
+                    if let Some(nat) = self.token(member, Token::Native) {
+                        return Err(
+                            self.error(nat, "native members are not allowed in trait impl blocks")
+                        );
+                    }
                     let name = self.required_token(member, Token::Identifier)?;
                     if !names.insert(self.text(name).into_owned()) {
                         return Err(self
                             .error(name, format!("duplicate impl member {:?}", self.text(name))));
                     }
-                    let value = self.first_expression(member)?;
+                    let equal = self.required_token(member, Token::Equal)?;
+                    let value = self
+                        .expressions(member)
+                        .into_iter()
+                        .find(|child| child.0 > equal.0)
+                        .ok_or_else(|| self.error(member, "expected expression after '='"))?;
+                    let value_input = if let Ok(scheme) = self.child(member, Rule::TypeScheme) {
+                        let tmp_name = "\0impl_member_check";
+                        let mut def_inputs = vec![self.synthetic(
+                            Role::Name,
+                            member,
+                            HirKind::Name(tmp_name.into()),
+                            vec![],
+                        )];
+                        if let Ok(params) = self.child(scheme, Rule::TypeParameters) {
+                            def_inputs.extend(
+                                self.cst
+                                    .children(params)
+                                    .filter(|child| self.rule(*child) == Some(Rule::TypeParameter))
+                                    .map(|p| Input::with(Role::TypeParameter, p, Mode::TypeParameter)),
+                            );
+                        }
+                        let contract = self.contract_child(scheme)?;
+                        def_inputs.push(Input::with(Role::Annotation, contract, Mode::Contract));
+                        def_inputs.push(Input::expr(Role::Value, value));
+                        let def_node = self.synthetic(
+                            Role::Binding,
+                            member,
+                            HirKind::Binding {
+                                kind: B::Def,
+                                initializer: None,
+                                imported: None,
+                            },
+                            def_inputs,
+                        );
+                        let res_node = self.synthetic(
+                            Role::Result,
+                            member,
+                            HirKind::Variable(tmp_name.into()),
+                            vec![],
+                        );
+                        self.synthetic(Role::Value, member, HirKind::Block, vec![def_node, res_node])
+                    } else {
+                        Input::expr(Role::Value, value)
+                    };
                     fields.push(self.synthetic(
                         Role::Field,
                         member,
                         HirKind::DictField,
                         vec![
                             Input::with(Role::Name, name, Mode::Name),
-                            Input::expr(Role::Value, value),
+                            value_input,
                         ],
                     ));
                 }

@@ -4,8 +4,8 @@ use crate::test_support::{expect};
 
 type Item = struct {x: Int};
 type Swap(A, B) = struct {next: Swap(B, A)};
-trait Printable { print: Fn(Self) -> String };
-impl Printable for Int { print: fn(value) { "int" } };
+trait Printable { decl print: Fn(Self) -> String; };
+impl Printable for Int { def print = fn(value) { "int" }; };
 def bounded_identity: for(T: Printable) Fn(T) -> T = fn(value) { value };
 def choose_left: for(A, B) Fn(A, B) -> A = fn(left, right) { left };
 def choose_int_global: for(B) Fn(Int, B) -> Int = choose_left@[Int, B];

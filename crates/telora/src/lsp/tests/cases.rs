@@ -651,10 +651,10 @@ async fn hover_preserves_the_local_function_principal_signature() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn hover_preserves_static_trait_constraints() {
-    let source = r#"trait Marker { mark: Fn(Self) -> Int };
-trait Display { display: Fn(Self) -> String };
-impl Marker for Int { mark: fn(value) { value } };
-impl(T: Marker) Display for T { display: fn(value) { `int=\{Marker.mark(value)}` } };
+    let source = r#"trait Marker { decl mark: Fn(Self) -> Int; };
+trait Display { decl display: Fn(Self) -> String; };
+impl Marker for Int { def mark = fn(value) { value }; };
+impl(T: Marker) Display for T { def display = fn(value) { `int=\{Marker.mark(value)}` }; };
 pub def render: for(T: Display) Fn(T) -> String = fn(value) {
     Display.display(value)
 };

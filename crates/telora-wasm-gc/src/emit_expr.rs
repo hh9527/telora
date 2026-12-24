@@ -463,7 +463,7 @@ impl Emitter<'_> {
                         pending.push(Pending::Propagate(current));
                         current = child(self.mir, current, Role::Operand)?;
                     }
-                    HirKind::Field => {
+                    HirKind::Field | HirKind::MethodTarget => {
                         if enum_selection(self.mir, current).is_some() {
                             break;
                         }

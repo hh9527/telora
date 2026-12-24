@@ -16,8 +16,8 @@ def functions: (Fn(Int) -> Int, Fn(Int) -> Int) = do {
 pub def answer: value::Value = codec::encode(functions.0(4));
 type LegacyService = struct {};
 impl entry::TransformService for LegacyService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) {codec::encode(functions.0(4))},
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) {codec::encode(functions.0(4))};
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };
