@@ -278,4 +278,53 @@ fn project(
     plan.source_index = Some((id, sources.get(id).line_index().clone()));
     plan
 }
+
+#[test]
+fn block_scalars_work_in_sequences_nested_keys_and_top_level() {
+    use crate::json::{DataPlanNodeKind, DataScalar};
+
+    let seq = parse("- |\n  a\n  b\n- >-\n  c\n  d\n", DataLimits::default()).unwrap();
+    let DataPlanNodeKind::Array(items) = &seq.node(seq.root()).kind else {
+        panic!("expected array");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(matches!(
+        &seq.node(items[0]).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "a\nb\n"
+    ));
+    assert!(matches!(
+        &seq.node(items[1]).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "c d"
+    ));
+
+    let nested_seq = parse("-\n  |\n    a\n    b\n", DataLimits::default()).unwrap();
+    let DataPlanNodeKind::Array(items) = &nested_seq.node(nested_seq.root()).kind else {
+        panic!("expected array");
+    };
+    assert!(matches!(
+        &nested_seq.node(items[0]).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "a\nb\n"
+    ));
+
+    let nested_map = parse("a:\n  |\n  b\n", DataLimits::default()).unwrap();
+    let DataPlanNodeKind::Object(fields) = &nested_map.node(nested_map.root()).kind else {
+        panic!("expected object");
+    };
+    assert!(matches!(
+        &nested_map.node(fields["a"].value).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "b\n"
+    ));
+
+    let top_lit = parse("|\nhello\nworld\n", DataLimits::default()).unwrap();
+    assert!(matches!(
+        &top_lit.node(top_lit.root()).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "hello\nworld\n"
+    ));
+
+    let top_folded = parse("---\n>-\n  a\n  b\n", DataLimits::default()).unwrap();
+    assert!(matches!(
+        &top_folded.node(top_folded.root()).kind,
+        DataPlanNodeKind::Scalar(DataScalar::String(s)) if s == "a b"
+    ));
+}
 mod phases;

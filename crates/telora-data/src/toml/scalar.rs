@@ -218,7 +218,7 @@ fn parse_time(time: &str) -> Result<&str, &'static str> {
     let hour = decimal(&time[0..2])?;
     let minute = decimal(&time[3..5])?;
     let second = decimal(&time[6..8])?;
-    if hour > 23 || minute > 59 || second > 59 {
+    if hour > 23 || minute > 59 || second > 60 {
         return Err("TOML time component is outside its valid range");
     }
     if time.len() > 8 {

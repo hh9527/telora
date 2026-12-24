@@ -225,3 +225,68 @@ fn qualified_trait_bounds_lower_as_static_identity_paths() {
         mir.dump()
     );
 }
+
+#[test]
+fn unterminated_bytes_and_empty_pattern_let_recover_without_panic() {
+    for src in ["def x = b\";", "def x = b\"abc;"] {
+        let mut mir = Mir::default();
+        let source = mir.sources.add("test", src);
+        let parsed = crate::syntax::telora::parse_document(
+            source,
+            mir.sources
+                .get(source)
+                .text()
+                .document()
+                .expect("code source"),
+        );
+        mir.modules.push(Module {
+            native: None,
+            name: "test".into(),
+            kind: ModuleKind::Source,
+            state: ModuleState::Unloaded,
+            imports: vec![],
+        });
+        let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+        assert!(
+            lowered
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("unterminated bytes literal")),
+            "src={src:?}, diags={:?}",
+            lowered.diagnostics
+        );
+    }
+
+    let text = "do { let (a, b) = ; a }";
+    let mut mir = Mir::default();
+    let source = mir.sources.add("test", text);
+    let parsed = crate::syntax::telora::parse_document(
+        source,
+        mir.sources
+            .get(source)
+            .text()
+            .document()
+            .expect("code source"),
+    );
+    mir.modules.push(Module {
+        native: None,
+        name: "test".into(),
+        kind: ModuleKind::Source,
+        state: ModuleState::Unloaded,
+        imports: vec![],
+    });
+    let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+    assert!(
+        mir.hir.iter().any(|n| matches!(n.kind, HirKind::Missing)),
+        "expected Missing RHS in {}",
+        mir.dump()
+    );
+    assert!(
+        mir.hir
+            .iter()
+            .any(|n| matches!(&n.kind, HirKind::Variable(name) if name == "a")),
+        "expected continuation variable `a` to be preserved in {}",
+        mir.dump()
+    );
+    let _ = lowered;
+}

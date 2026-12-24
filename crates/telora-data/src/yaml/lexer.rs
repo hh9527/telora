@@ -116,7 +116,9 @@ impl<'a> Scanner<'a> {
         while !self.text.is_char_boundary(end) {
             end -= 1;
         }
-        // A doubled quote must not be divided by our bounded scanning window.
+        // `Single::Text` stops before any `'`, so a doubled quote `''` always
+        // starts a fresh window (at least 4093 bytes unless at EOF) and cannot
+        // be split across the 4096-byte boundary.
         let run = &self.text[start..end];
         let (kind, size) = match self.mode {
             Mode::Normal => {

@@ -286,7 +286,7 @@ seal；它不证明程序无限展开，也不承诺严格的编译时间或内�
 枚举顺序影响。这是完整构建的确定性，不是跨版本或增量编辑的永久 ID 保证。
 
 TypeImage 是扁平只读数组，保存类型、已应用布局和类型定义。其索引对应静态 Pass
-分配的 TypeId。VM 安装该图后，TypeDesc、codec、Dyn 与类型元数据操作查询已有类型
+分配的 TypeId。后端与 Host 安装该图后，TypeDesc、codec 与类型元数据操作查询已有类型
 和布局；它们可以物化元数据值，但不能分配新的推导槽或求值生成类型骨架。
 
 `T` 是静态类型，`T.type` 生成带精确见证的元数据值。普通函数返回的元数据不能反向
@@ -298,57 +298,26 @@ TypeImage 是扁平只读数组，保存类型、已应用布局和类型定义�
 codegen 的公开编译入口接受 SealedExecutable。表达式类型、泛型实例、模式构造器和成员选择
 来自已完成的证据表；生成闭包、调用和构造代码不再启动类型推导。
 
-`@check` 的静态阶段确定校验器签名与构造目标；校验函数在 VM 中执行。具名字段 struct
+`@check` 的静态阶段确定校验器签名与构造目标；校验函数在 WasmGC 运行时中执行。具名字段 struct
 接收 Unchecked(T)，newtype/带载荷 enum variant 接收载荷，返回 Result((), BlameError)。
 普通构造拒绝产生运行时失败，codec 解码拒绝返回 Err。读取或复制已完成的值不会重新
 执行构造校验；新构造与 `<~` 更新会检查其结果。
-
-运行时值头是一个 8 字节 packed Loc（src-id:14、start/end:25），后接由静态布局
-决定的 payload。普通值不逐值保存 TypeId：函数签名、字段/元素布局、demand 根和 Host
-typed handle 提供封闭类型；Dyn payload 保留具体 TypeId。标量值为 16 字节；函数保存
-函数表索引与闭包环境。闭包环境将捕获指针和对应封闭 TypeId 分列存储，collector 不从
-被捕获值反查类型。
-有限且不含普通 GC 引用或内部动态所有权的 struct/tuple/newtype 将字段内联在值中；
-payload 的首个字为固定 `INLINE_FIELDS` 标记，字段区从完整值偏移 16 开始，字段
-各自保留完整来源头。按值复制不依赖原值的载荷地址。递归存储及含引用聚合使用
-间接载荷；Array 的动态元素区也使用带封闭布局的直接对象引用。普通对象的扫描
-角色与资源表索引分开，Regex/Fmt 等资源仍通过各自的表槽访问。
-String/Bytes 不足 16 字节时直接内联，最后一字节保存长度；其余值保存
-`raw/start/end`，最后一字节为 16。raw 是受管堆中稳定的逻辑引用，指向
-`len:u32/cap:u32/bytes:[u8;cap]`；start/end 相对字节区。小切片复制内联，
-长切片保活完整 Raw。执行期间 mark-sweep 只标记底层分配，不搬移内容或修补视图；
-显式边界压缩将共享 Raw 复制一次并重定位引用。没有独立内容池或 String/Bytes 表。
-线性内存 48/52 保存保留零字与活 Raw 分配字节数（含头），已包含在 managed
-统计中。结构化对象、Raw 内容与表缓冲区通过 Guest 默认 Rust 分配器独立零初始化
-分配；准确 GC 的登记表记录 Layout、范围、扫描描述和标记，内部引用保活所属分配。
-committed 包含分配的对齐存储和登记表容量，不包含底层分配器隐藏开销。
-RT 受管堆默认预算为 32 MiB，来源和 Rust 资源另受 Guest 线性内存上限约束。
-动态引用为稳定 Guest 地址；小于 origin 的引用指向永久 Wasm 静态区，origin 是链接后
-静态镜像末端。动态分配的地址及范围必须小于 0x80000000，高位命名空间用于 scratch。
-Host 交换缓冲区和来源记录使用真实线性内存地址，不能当作语言引用传入。
-40/44 为保留零字与当前受管分配字节数，56 保存 origin；这不是动态存储映射表。
-类型追踪与反射描述在编译时进入永久静态镜像。全部 Ready demand、service handler、
-活动调用根、Host pin 以及尚待消费的诊断/debug 事件保活各自可达图。初始化专用句柄
-在成功初始化后清空。显式复制回收会更新移动句柄；普通准确 GC 保持地址稳定。
-Array 完整值固定 24 字节，payload 为 reference/start/end/kind。Empty 没有底层
-存储；Single 引用一个独立完整元素槽，按元素布局扫描；Slice 引用 RawArray 头和
-共享缓冲。Dict 使用有序 keys/values 的 RawArray 列，列自身不带 Array kind。
-数组发布按长度 0/1/其余规范化，dict::keys/values 也产生合法的 Array 值。
-filter 和 Seq/Sink collect 从零容量开始，第一个结果分配单槽，第二个结果才建立
-增长缓冲；不对谓词做第二遍求值。GC 仅扫描有效元素，不扫描剩余容量。
-内部 push 仅在可写 RawArray 的 view.end 等于 raw.len 时复用尾部；历史视图和
-代码静态对象均分叉。非零 start 的视图保持自身计数与 raw end 分开计算。
-字段操作与构造胶水消费已闭合的布局证据。
-具体尺寸与表示以 `crates/telora-wasm-gc/src/types.rs` 和 `host_abi.rs` 为准，不构成发布 ABI。
 
 ### WasmGC 统一表示与 Host ABI（当前后端）
 
 `crates/telora-wasm-gc` 将封闭类型表映射为强类型 WasmGC 类型，固定预留索引如下：
 `TY_BYTES` (0)、`TY_INT` (1)、`TY_FLOAT` (2)、`TY_BOOL` (3)、`TY_UNIT` (4)、
 `TY_STR` (5)、`TY_BYTES_VAL` (6)、`TY_META` (7)、`TY_HANDLE` (8)、`TY_ANY_ARR` (9)、
-`TY_TEST` (10)、`TY_JSON_BUF` (11)，用户复合类型从 `REC_BASE` (12) 起分配。
-普通值首字段为 `loc: i64`；枚举通过 `sub` / `sub final` + `br_table` + `ref.cast` 派发；
-尾调用直接使用 Wasm 原生 `return_call` / `return_call_ref`；语言失败通过返回 `(ref null $Ret)` 传播。
+`TY_TEST` (10)、`TY_JSON_BUF` (11)，用户复合类型从 `REC_BASE` (12) 起分配在单个封闭递归类型组内。
+每个装箱值首字段均为打包的 64 位源码位置 `loc: i64`，其后是由静态布局决定的类型化字段：
+- `Int`/`Float`/`Bool`/`Unit`/`Meta`/`Handle` 直接使用对应固定 `final` struct；`Unchecked(T)` 复用 `T` 的 WasmGC 类型。
+- `String`/`Bytes` 保存 `(loc, ref $Bytes, start, end)` 视图，切片共享底层 `$Bytes` 数组。
+- 具名 `Struct`/`Record`/非空 `Tuple`/`Newtype` 映射为不可变 `final` struct；空 `Tuple` 复用 `TY_UNIT`。
+- `Enum`/`Option`/`Result`/`FoldControl` 映射为非 `final` 基类 `(loc, tag)` 与各分支 `sub final` 子类，通过 `br_table` + `ref.cast` 派发。
+- 函数值闭包为 `(loc, mut fn_ref, mut env_ref)`，可变字段支持局部互递归壳预分配；捕获环境为独立 `final` struct。
+- `Array` 为 `(loc, backing, start, end, mut tail_used)` 视图，仅当 `tail_used == end` 时在 `push` 中安全复用尾部容量，其余分支分叉。
+- `Dict`/`Map` 为按有序键排列的双平行数组 `(loc, keys, vals, len)`，通过二分查找访问。
+- 对象生命周期完全由 Wasmtime（Cranelift JIT + `Collector::Copying`）与 Cranelift stack map 管理，无手工线性内存分配器、shadow frame 或 `frame_scratch`。
 
 `host_abi.rs` 固定 `telora_host` 导入表（当前 `HOST_IMPORT_COUNT = 66`，slot 65 为 `sdk_staged_call`）。
 已落地的纯 WasmGC 热路径包括：
@@ -362,266 +331,67 @@ filter 和 Seq/Sink collect 从零容量开始，第一个结果分配单槽，�
   - `sink.rs`（L3）：`Special::JsonSink` 出口特化，穿透 `TransformService` / `ServiceCollection`、`if`/`match`/`block` 与内联 `Value::Object`/`Value::Array` 直写字节缓冲（未按字典序书写的对象字段先按源码顺序求值到局部暂存变量，再按 canonical key 顺序写出以保留副作用顺序）；
 - 外部 `sdk_staged_call` 直传 JSON 字节（`emit_staged.rs`、`sdk_host.rs`）：编译期将 `record.plan` 预序列化为 JSON 字节常量，参数直接流式写入 `TY_JSON_BUF`（跳过中间 `Value` 构造与宿主侧 `stringify_value_ref`），热 SDK 实例仍通过 `__telora_sdk_call` 消费解码后的 `Value`。
 
-MIR 的 value_materializations 按表达式记录 enum/Bool 与 newtype 构造事实，类型
-来自该节点或封闭泛型实例，Loc 来自该节点。seal 检查身份别名边界、variant 与签名；
-codegen 不沿 def/let initializer 追溯构造器。类型域别名不作为初始化 demand。
-pattern 使用单独的 member selection 事实，不执行值物化。
+MIR 的 `value_materializations` 按表达式记录 enum/Bool 与 newtype 构造事实，类型来自该节点或封闭泛型实例，Loc 来自该节点。seal 检查身份别名边界、variant 与签名；codegen 不沿 def/let initializer 追溯构造器。类型域别名不作为初始化 demand。pattern 使用单独的 member selection 事实，不执行值物化。
 
-enum 构造器代码按封闭签名和 variant 复用。其函数值的 environment 为 0，invoke
-将函数值地址作为第一个参数交给构造器胶水，用于复制 8 字节 Loc；payload
-仍按原布局搬运，不重写其来源。普通闭包使用非零环境句柄。
-生成函数使用 `(environment, arguments, output) -> i32`；成功时将完整值复制到
-非零 output 并返回该地址，语言失败返回 0。尾调用传递同一个 output。
-Equal/Json 内部 helper 返回原始状态，不把其结果解释为值。Host、高阶回调和
-service 调用提供结果区；初始化入口使用 0，由 demand 保留持久结果。Ready
-demand 的存储先于调用方结果复制发布，不保存调用方 output 地址。对非纯值的
-Ready demand 引用使用 0 借用其持久值头，避免读取全局函数也分配新的值头。
+生成函数采用 `(env, args..., call_loc: i64) -> (ref null $Ret)` 约定：非空引用表示成功结果，空引用表示语言失败并逐层快速返回；尾调用位置经 `plan_tail_calls` 识别并直接使用 Wasm 原生 `return_call` / `return_call_ref`（用户闭包入口维护 `GLOBAL_CALL_DEPTH <= 512`）。`Special::Unboxed` / `JsonEncodeDirect` / `JsonSink` 等私有特化采用多值或状态码返回约定。demand 根使用 `(value_global, state_global)` 双全局槽（`0=empty, 1=evaluating, 2=ready, 3=failed`）缓存初始化结果并检测初始化环。
 
-生成的 callable 帧使用独立的可复用 scratch 区。纯标量、有限纯聚合的普通构造、
-纯值调用结果和临时参数包按编译期分配点占槽，循环复用；来源仍存放在完整值中。
-逻辑 scratch 引用从 0x80000000 开始，与动态对象分离；普通返回先完成结果
-复制，再释放帧。语言失败走同一个退出边界；引擎 trap 后由会话终止或 reset
-清理临时区。闭包捕获和延迟 debug 事件复制纯值，保留自己的完整值副本。
+Loc 标记值的产生处：字面量、类型域物化、计算和构造写入对应表达式的位置；绑定、字段/元素读取及返回已有值转发原来源。native 计算的新值使用调用处（通过隐藏 `call_loc: i64` 参数传入），不使用库中 native 声明处。内容不变的计算仍产生新来源，可共享底层 `$Bytes`/容器存储，不能覆盖原值的位置。解析和 codec 的输入来源传播契约保持不变。
 
-尾调用先把参数包及纯值参数复制到受保护 transfer 区，再释放旧帧。callee 进入
-时采用完整包并修正包内引用，之后可正常嵌套调用；无环境构造器继续接收函数值
-本身以保留来源。临时区容量按最大活动帧需求复用，不随尾调用次数增长。调用结果
-槽在调用前保留旧内容，使 fold 的上轮结果可同时作为本轮输入。
-初始化 demand、二参数 materializer 及含动态所有权的值仍使用独立受管分配。
-生成函数发布独立 shadow frame：参数、返回值和表达式结果使用封闭类型根，原始
-分配仅保留 storage，数组构造和回调输出发布已初始化前缀，local 复用时清空根槽。
-普通退出和可恢复失败退出释放根帧，尾调用在受保护参数交接后释放旧根帧。
-运行时标记审计默认关闭，可在 callable 入口安全点遍历活动帧、Host pin、Ready
-demand、service 初始化输入以及待消费的诊断/debug 事件。审计不执行 sweep；
-显式 `telora_gc_collect` 则标记并回收动态对象、内容、未引用资源槽及动态来源，
-释放失活 Regex 的 Rust 资源。资源空槽可复用。执行中收集在 callable 入口及 parser/codec 数组循环安全点
-触发。默认分配间隔下限为 64 KiB；每次收集后，间隔取配置下限与当前 managed
-占用一半的较大值，并以受管预算剩余余量的四分之一封顶；压力下间隔至少为配置下限与预算十六分之一的较小值（最少 1 字节），
-使大存活图的扫描成本得到摊销。`telora_gc_interval` 配置间隔下限，0 关闭
-自动触发，1 在每个安全点强制收集。`telora_gc_heap_limit` 可设受管
-预算，预算不足时停止执行。parser/codec 上下文、Regex 捕获缓冲区和 postorder
-parser plan 使用独立根角色，按实际字段/已初始化前缀扫描。物化会消费 plan：
-packet 只保留未处理的 rows 后缀，子节点使用计数使临时值头在最后一个父节点
-复制后退出根集合；共享语言值仍由准确 mark-sweep 追踪。
-Host 使用 `Session::pin_value` 取得 Session 所有的 generation 句柄；解析 pin
-取得当前借用值，边界复制回收会更新 pin，unpin 后的句柄副本及跨 Session 使用会
-被拒绝。reset 使活动 pin 失效。延迟格式节点持有纯值参数副本，诊断事件持有
-来源范围副本，均独立于生产它们的 scratch 帧。制品静态来源索引由代码镜像
-持有，生命周期与制品一致；动态来源仍由值/来源根保活。service initializer、
-handler、已注入值和所有声明的 source 身份由服务阶段拥有。
-`Session::configure_gc` 配置间隔和受管预算，服务 snapshot 重建保留配置。
-`gc_stats` 分别报告累计分配、当前 managed 占用、对齐存储与登记容量、收集次数和
-线性内存高水位；managed 占用包含尚未清扫的临时分配，不能当作准确存活量。
-`collect_garbage` 在 Host 边界执行非移动收集；测试队列持有 pin，使用此接口
-回收已完成任务。`release_feedback` 在 Host 复制反馈后释放 Guest 历史，保留当前活动失败事件；
-Failed demand 独立拥有其错误包，即使历史已释放也能再次报告。只读反馈接口
-保留历史直到显式释放。活动失败期间仅允许非移动收集，`collect_work` 拒绝
-压缩，避免移动诊断协议持有的原始错误地址。
-Guest trap 使 Session 终止，拒绝继续执行、分配或改变根；语言失败仍按状态码
-返回。服务 reset 以初始化 snapshot 替换陷阱实例，普通 Session 通过重新 load 恢复。
-快照和数据镜像从发布根复制可达图至连续空间，修补引用并保留共享与环。导出期间
-源图保持原址和所有权；导入将镜像重定位为普通独立分配，并通过长期根保活。
-恢复后的对象参与准确 GC。服务 reset 清理调用状态、scratch、pin 和已消费反馈，
-对象回收由 GC 决定。内部 ABI 版本为 38；旧 Wasm 制品需重新生成。
-注：上述段落保留早期线性内存 Rust RT 设计说明作参考；当前 WasmGC 后端已移除 `interpreter!`、shadow frame、`frame_scratch` 及手工线性内存分配器，运行时对象生命周期完全由 Wasmtime 的 `Collector::Copying` 与 Cranelift stack map 管理。
+全零 Loc 表示无来源；其余位置直接保存实际输入中的 UTF-8 字节范围 `[start,end)`。静态源码的来源名称和行索引随 `telora.gc.manifest` 生成，CRLF、LF、CR 都计作一次换行。`with_diagnostics` 在 Host 捕获诊断并回填行号与列号。动态解析使用来源 ID 0 及输入内字节跨度；`telora build` 在输入端归一化 EOL，使相同文本的 LF/CRLF/CR 构建得到相同制品；普通源码执行仍用实际输入的字节位置，不改变原文件。详细布局见 [RFC 0300](../../rfc/0300-host-guest-abi-and-location-ids.md) 与 [crates/telora-wasm-gc/src/types.rs](../../crates/telora-wasm-gc/src/types.rs)。
 
-Loc 标记值的产生处：字面量、类型域物化、计算和构造写入对应表达式的位置；
-绑定、字段/元素读取及返回已有值转发原来源。native 计算的新值使用调用处，
-不使用库中 native 声明处。内容不变的计算仍产生新来源，可共享底层 payload，
-不能通过复用输入值头覆盖原值的位置。解析和 codec 的输入来源传播契约保持不变。
-
-普通函数返回时不重写来源，也不分配独立 Loc。可能调用 native 的封闭签名，
-在参数指针数组末尾附加一个来源指针；它指向 Wasm 静态常量，无运行时位置登记。
-native 内部调用 native 回调时传递自身的计算来源，普通回调则按其函数体产生或转发值。
-不可能指向 native 的普通调用省去这个隐藏参数；不存在全局“最近调用位置”。
-Test 构造器使用同一新值来源规则，不再对所有调用维护测试专用状态。
-Host 直接调用时没有 Telora 调用表达式，隐藏来源为 0，不伪造 native 声明处的来源。
-
-全零 Loc 表示无来源；其余位置直接保存实际输入中的 UTF-8 字节范围 `[start,end)`。
-不维护逐位置登记表。静态源码的来源名称和 BOLs 随 Wasm 生成；data-source 在 Guest
-解析时建立 BOLs，随来源记录保存和回收。CRLF、LF、CR 都计作一次换行。
-`with_diagnostics` 在 Guest 内查询普通来源行索引，生成从 1 开始的行号。
-动态解析使用来源 ID 0 及输入内字节跨度；诊断以 `<input>` 展示，展开为 `line: 0` 和整段输入内的
-`offset`，不建立 BOLs。普通字符串解析继承输入 Loc；其局部解析错误仍附带输入内
-的 start/end 字节范围。`telora build` 在输入端归一化 EOL，使相同文本的 LF/CRLF/CR 构建得到相同制品；
-普通源码执行仍用实际输入的字节位置，不改变原文件。
-原始文本片段、UTF-16 列和终端宽度的转换由 Host 负责。
-详细布局见 [RFC 0300](../../rfc/0300-host-guest-abi-and-location-ids.md)。
-
-类型元数据复用静态 TypeId，不递归重建类型描述符。语言值和闭包留在 Wasm 内存，
-Host 通过带类型的 session 句柄传递根；仅输入、输出、资源和诊断跨 Host 边界。
-
-typed equality 使用类型身份及对应值表示，来源位置不参与相等；Dyn 的投影与 codec
-通过已确定的见证检查契约。动态值检查属于运行时行为，不是重新推断表达式类型。
+类型元数据复用静态 TypeId，不递归重建类型描述符。语言值和闭包留在 WasmGC 堆中，Host 通过 `AnyRef` / `OwnedRooted<AnyRef>` 持有根；仅输入、输出、资源句柄和诊断跨 Host 边界。typed equality 使用类型身份及对应值表示（由 `Special::Equal(T)` 生成），来源位置不参与相等。
 
 ### 不可变流水线 lowering
 
-std/seq（准入模块 36）和 std/sink（37）以普通泛型 struct 保存处理图。
-compute 是唯一消费 native，构造和便捷入口是普通 .telora 函数。
-`sequence_contract.rs` 验证 nominal 准入身份、phantom 输入/结果参数、回调及
-嵌套 plan 的一致性；`sequence_plan.rs` 从封闭布局解码字段和结构。
-用户同名结构不激活该 lowering，非法手工构造在发射循环前拒绝。
-嵌套深度上限 128，不引入运行时类型推断或 Host 执行用户代码。
-
-`sequence.rs` 为具体 plan 生成一个输入循环，公共前缀执行一次，分支从左
-到右更新私有局部状态；完成标志沿组合树传播。不同 plan 类型生成各自代码，
-同类型的条件值和函数返回值使用同一 lowering，不要求源表达式在调用点可见。
-collect 的私有存储按实际输出倍增，发布已初始化前缀；标量终结状态在循环外
-分配并复用。find 复制保存答案，避免引用下一轮复用的 scratch。最终才构造
-组合结果。没有隐式 memoization，也不依赖 move/aliasing 系统。
-
-源与捕获由普通参数根追踪，当前回调值、fold 状态、已停止答案和部分输出
-显式发布准确根。零字节对象 payload 可位于 header 末尾之外，仅保活 header，
-不将无存储的 payload 作为 managed 根。普通 plan 图支持边界压缩和快照恢复。
+std/seq（准入模块 36）和 std/sink（37）以普通泛型 struct 保存处理图，compute 是唯一消费 native。`emit_seq.rs::native_sequence_compute` 为具体 plan 生成单个融合 WasmGC 循环（支持 `Map`/`Filter`/`FilterMap` 与 `Both` 扇出、`Collect`/`Count`/`Fold` 以及带 `done` 标志提前短路的 `Any`/`All`/`Find`），嵌套深度上限 128，不引入中间数组分配或运行时类型推断。
 
 ### 惰性 pipeline 与内部 builder
 
-std/pipeline 是准入模块 39，公开组合函数使用普通 HIR／闭包实现。节点闭包捕获私有
-类型化 memo 槽；每次 run 分配独立 token，以 token 存储身份判定命中。memo 槽为
-Empty／Pending／Ready，Ready 保存 token 和不可变结果。递归 Pending 报错，语言
-失败清除 Pending；trap 沿用 Session 不可继续执行的约定。显式 cache 使用独立槽及
-固定 token，不受来源在其他 run 中更新槽位的影响。所有引用沿用类型化 GC 与快照。
-
-内部 MutBuilder(Item, Result, P) 保存类型化 Array(P)，P 为普通状态 tuple 或 ArrayMut。
-代码生成检查标准库名义身份与类型一致性。MapMut 用独立 keys/values 数组及排序的 u32 index，完成
-时整理为 Map 的两列布局；ArrayMut 增长私有缓冲，关闭后经新不可变 header 转移
-缓冲区。StringMut 内含字符串块 ArrayMut，完成时一次 join。私有入口只由标准库
-实现调用，应用只持有节点与终端计划。首版每个节点完整物化，未做融合或按需前缀缓存。
+std/pipeline（准入模块 39）的公开组合函数使用普通 HIR／闭包实现。节点闭包捕获私有类型化 memo 槽；每次 run 分配独立 token，以 token 身份判定命中。memo 槽为 Empty／Pending／Ready，递归 Pending 报错，语言失败清除 Pending；显式 cache 使用独立槽及固定 token。所有引用由 WasmGC 准确 GC 追踪。
 
 ## 6. Property 与初始化/请求生命周期
 
-静态 property 记录说明某个 owner/member 是否具有特定 carrier，以及 provider 的
-签名和来源。判断 HasProperty 不需要执行 provider。property 内容则是运行时值，
-不属于类型骨架。
+静态 property 记录说明某个 owner/member 是否具有特定 carrier，以及 provider 的签名和来源。判断 HasProperty 不需要执行 provider。property 内容则是运行时值，不属于类型骨架。
 
-SealedExecutable 确定全局值、具体函数实例与 property 初始化集合。property 使用
-TypeId、carrier TypeId 和 member/site 身份建立键。同一键的 provider 按既定顺序
-fold，最终只有一个有效结果；不同成员仍是不同键。
+SealedExecutable 确定全局值、具体函数实例与 property 初始化集合。生成代码访问 Wasm 全局需求槽（`0=empty, 1=evaluating, 2=ready, 3=failed`）：读取已完成值直接复用结果；再次请求 evaluating 节点报告依赖环，failed 传播已有失败。codegen 不与运行时共用可变推导状态。
 
-类型阶段证明 `Property(P)` 只检查声明关系，不执行 provider。执行阶段的需求表虽然
-允许依赖在首次读取时求值，但当前选入制品的具体 property 都是初始化根：生成的
-`telora_initialize` 会在服务发布前主动读取这些根，并完成其依赖。因此成功发布的
-service 不会在某次请求中首次计算这批 property；运行期通过 `Type` 和 member index
-反射查询的也是已初始化结果。这不意味着未进入执行闭包的 property 也被计算。
+数据注入后主动完成初始化根，顶层值与 property 的相互依赖由需求求值处理。初始化不调用普通函数体，除非某个初始化计算实际调用它。成功后，顶层 demand、property 与 service handler 保存在 WasmGC 全局槽中作为长期根；执行阶段复用这些初始化结果。
 
-生成代码访问 Wasm 内的需求状态表：Pending、Running、Ready、Failed。读取已完成值
-直接复用结果；再次请求 Running 节点报告依赖环，Failed 传播已有失败。
-codegen 不与运行时共用可变推导状态。
-
-数据注入后主动完成初始化根，顶层值与 property 的相互依赖由需求求值处理。
-初始化不调用普通函数体，除非某个初始化计算实际调用它。成功后，顶层 demand、
-property 与 handler 作为长期根保留普通对象；执行阶段复用这些初始化结果。
-
-Guest 使用 wasm32-unknown-unknown 标准库默认分配器，不自定义全局分配器。
-mem-alloc/realloc/free 将这套分配器暴露给 Host，与 Rust Vec/String 共用。
-语言对象独立分配，登记表负责准确标记和 sweep；Regex 等 Rust 资源独立持有，
-死亡资源随准确追踪结果释放。free 允许分配器复用空间，不意味着 Wasm 线性内存缩页。
-
-镜像重整保留全部 Ready demand（包括 property 结果）及 service handler，按闭合
-类型布局遍历，更新所有移动句柄并保持共享与环。测试等显式边界也支持复制回收。
-正常服务请求结束清理调用根与反馈；允许按阈值收集。只有 trap/poisoned 状态使用
-初始化快照恢复新实例。
-
-运行期数据的来源记录也参与回收：值、内联 enum payload、闭包及 Blame 的来源
-标记决定哪些记录仍存活。静态/初始化来源固定保留；动态来源从 RT 和 Host manifest
-同步移除后，Host 才能清空并复用其专属 SourceDatabase 槽位。MIR 的源码槽不复用。
-来源注册只读取数据计划实际引用的文件，不能重新注册已释放的历史输入。
+正常完成请求后，`__telora_service_reset` 清理请求状态，Host 重置请求级诊断、blame 尾部（保留初始化 `init_blames_len`）、调试事件与 fuel；动态对象由 Wasmtime `Collector::Copying` 自动回收。只有发生 Wasm trap/poison 或重置失败时，Host 才复用已编译的 `wasmtime::Module` 创建新 `Store`/实例并重放初始化。
 
 ## 7. 诊断、失败与发布
 
-静态诊断由三个 Pass 和 seal 产生。无静态执行，所以 Unknown/Conflicted 不等于一次
-运行失败，也无需通过重建 VM 或重跑旧求解器恢复。存在静态错误时不进入初始化。
-类型统一冲突使用中立表述 `type mismatch between A and B`；两侧顺序不表示
-actual/expected，也不为统一诊断文案而调整求解器的合并方向。
+静态诊断由三个 Pass 和 seal 产生。无静态执行，所以 Unknown/Conflicted 不等于一次运行失败，也无需通过重建 VM 或重跑旧求解器恢复。存在静态错误时不进入初始化。类型统一冲突使用中立表述 `type mismatch between A and B`；两侧顺序不表示 actual/expected，也不为统一诊断文案而调整求解器的合并方向。
 
-运行时失败保留规则位置和数据来源；`raise!` 产生 Never，`warn!` 产生值为 None 的
-Option(T)。`blame!` 构造错误数据，规则归因由调用/构造边界与 VM 诊断逻辑共同保留。
-`@check` 的 Err 路径不会把失败候选发布成合法 T。
+运行时失败保留规则位置和数据来源；`raise!` 产生 Never，`warn!` 产生值为 None 的 Option(T)。`blame!` 构造错误数据，规则归因由调用/构造边界与 Host 诊断逻辑共同保留。`@check` 的 Err 路径不会把失败候选发布成合法 T。
 
-check 的初始化代码继续独立 demand，失败依赖读取缓存中的原错误，不重复诊断；
-所有 demand 完成后若 session 失败则不 freeze、不发布。运行命令的初始化代码在
-首个失败 demand 返回，函数内部始终在失败结果处立即返回。资源、取消或一致性等
-终止错误仍中止 session。没有任何 error 才能把 session 当作成功对外输出。这个保证
-针对 session 结果，不是外部 Host 已执行 effect 的事务回滚。
+`check` 的初始化代码继续独立 demand，失败依赖读取缓存中的原错误，不重复诊断；所有 demand 完成后若存在错误则不发布。运行命令（`eval`/`run`）的初始化代码在首个失败 demand 返回，函数内部始终在失败结果处立即返回。资源、取消或一致性等终止错误仍中止 session。没有任何 error 才能把 session 当作成功对外输出。这个保证针对 session 结果，不是外部 Host 已执行 effect 的事务回滚。
 
-源码名与字节范围保留在 VM debug origins 和值来源中。fixture、eval/run 输入等来源
-由 Host 注册，物理文件定位不授予语言额外文件访问权限。
-
-宿主结构化输入使用 source=0 的临时 byte range，通过版本化 TLI1 包直接进入 Value 物化器，省去业务文本解析。对象键和值独立携带来源，普通 codec 和诊断沿用已有机制。run-service-located 与普通服务共享 handler、配额和请求重置；Host 合同见 [结构化输入](../../guide/LOCATED-INPUT.md)。运行时 ABI 为 43。
+源码名与字节范围保留在 `telora.gc.manifest` 和值来源中。fixture、eval/run 输入等来源由 Host 注册，物理文件定位不授予语言额外文件访问权限。`telora service-host` 支持带 `origins` 的结构化定位输入，通过 `GcTransformSession::transform_located` 附加字节跨度；独立 `telora-run --located-input` 在当前 WasmGC 运行时中暂缓支持。
 
 ## 8. 资源与 Host 边界
 
-Wasmi 提供 fuel、内存增长与调用栈限制，Session 管理诊断和终止状态。静态类型求解不消耗
-执行 fuel；这不表示解析、求解或编辑器请求没有资源与取消约束。引擎 trap 和 fuel
-耗尽终止会话，不能伪装为可恢复语言失败，也不重置 fuel 后继续测试。
+Wasmtime（Cranelift JIT + `Collector::Copying`）提供 fuel、GC 堆/线性内存上限与调用栈限制，`GcSession` / `GcTransformSession` 管理诊断和终止状态。静态类型求解不消耗执行 fuel；这不表示解析、求解或编辑器请求没有资源与取消约束。引擎 trap 和 fuel 耗尽终止当前会话（service 下一次请求会重建 Store 并重放初始化），不能伪装为可恢复语言失败。
 
-目标是执行有边界、失控时能停机，不是精确计费或限制进程的实际资源占用。
-直接使用引擎 fuel；CLI 线性内存增长默认上限为 64 MiB，函数表上限为 100 万项，
-调用栈沿用引擎限制。增长超限直接 trap，不模拟逻辑分配量，也不核算每次复制。
-这些是私有实现阈值；Wasm 内存边界不是进程 RSS 上限。
+目标是执行有边界、失控时能停机，不是精确计费或限制进程的实际资源占用。引擎直接扣减 fuel，Host 在昂贵导入操作中也会手动 `charge_fuel`；默认内存限制为 64 MiB，超过限制直接 trap。这些是私有实现阈值；Wasm 内存边界不是进程 RSS 上限。
 
-构建期间计算独立采用 `runtime.buildtimeFuel`（默认 5000 百万 fuel）和
-`runtime.buildtimeMemoryLimit`（默认 256 MiB）。`--buildtime-fuel` 与
-`--buildtime-memory-limit` 覆盖这两个预算；它们用于构建期间求值，不写入运行期预算。
-初始化与请求共享 `runtime.memoryLimit` 总内存边界，托管堆上限采用同一个边界，
-初始化占用也计入请求可用的总量。内存 override 同时作用于初始化和请求。
-`build --report-usage` 的 `telora.build.usage/v1` 记录包含准备阶段消耗的 fuel、
-线性内存、托管堆及 GC 用量；此记录在运行期预算重置前采集。
+构建期间计算独立采用 `runtime.buildtimeFuel`（默认 5000 百万 fuel）和 `runtime.buildtimeMemoryLimit`（默认 256 MiB）。`--buildtime-fuel` 与 `--buildtime-memory-limit` 覆盖这两个预算；它们用于构建期间求值，不写入运行期预算。初始化与请求共享 `runtime.memoryLimit` 总内存边界。
 
-workspace 配置的 `runtime.initializationFuel` 与 `runtime.requestFuel` 默认分别为
-5000 和 1000（单位：百万 fuel）。`telora` CLI 的 `--initialization-fuel N` 与
-`--request-fuel N` 直接覆盖相应配置值；`telora build` 将最终预算写入制品，
-内存中的 Wasm 也采用同一规则。独立 `telora-run` 的同名参数覆盖制品预算。
-`runtime.memoryLimit` 默认 64 MiB（每 MiB 为 `1 << 20` 字节，即 16 个 Wasm 页）。
-`--with-memory-limit N` 覆盖内存边界。N 必须为正整数，超出可表示范围的
-输入在配置或参数解析时拒绝。惰性字节码翻译/验证不扣 Guest fuel。
-参数适用于所有执行命令。`check`/`test` 的批量 roots、初始化与用例在同一会话内共享
-预算，不按模块数量放大，也不在用例之间重置；`run`（含 `--serve URI`）在每次请求前 reset，每个
-请求获得独立预算，初始化不占用请求预算。`check --only-types` 不创建执行会话，因此没有执行用量报告。
-`--report-usage` 在执行会话结束时向 stderr 输出合法的 info 级 JSON 诊断
-（`schema: telora.execution/v1`、`record: diagnostic`、`code: execution-usage`）。
-`usage.fuel` 包含原始单位的 `limit`、`consumed`、`remaining`；`usage.linear_memory`
-包含字节单位的 `bytes`、`limit_bytes`。内存占用是引擎已分配的线性内存大小，
-按 Wasm 页增长，不是存活对象大小或进程 RSS。已创建的会话即使执行失败也报告用量；
-实例创建前的失败没有可报告的会话。这不是精确计费信息，也不进入命令的结果流。
+workspace 配置的 `runtime.initializationFuel` 与 `runtime.requestFuel` 默认分别为 5000 和 1000（单位：百万 fuel）。`telora` CLI 的 `--initialization-fuel N` 与 `--request-fuel N` 直接覆盖相应配置值；`telora build` 将最终预算写入 `telora.gc.build`（`PUBLICATION_VERSION = 6`），内存中的 Wasm 也采用同一规则。独立 `telora-run` 的同名参数覆盖制品预算。`runtime.memoryLimit` 默认 64 MiB（每 MiB 为 `1 << 20` 字节）。`--with-memory-limit N` 覆盖内存边界。N 必须为正整数，超出可表示范围的输入在配置或参数解析时拒绝。
+参数适用于所有执行命令。`check`/`test` 的批量 roots、初始化与用例在同一会话内共享预算，不按模块数量放大，也不在用例之间重置；`run` 在每次请求前 reset，每个请求获得独立预算，初始化不占用请求预算。`check --only-types` 不创建执行会话，因此没有执行用量报告。
+`--report-usage` 在执行会话结束时向 stderr 输出合法的 info 级 JSON 诊断（`schema: telora.execution/v1`、`record: diagnostic`、`code: execution-usage`）。`usage.fuel` 包含原始单位的 `limit`、`consumed`、`remaining`。已创建的会话即使执行失败也报告用量；实例创建前的失败没有可报告的会话。这不是精确计费信息，也不进入命令的结果流。
 
-`build --report-usage` 还报告构建阶段耗时（`schema: telora.build.timing/v1`、
-`record: diagnostic`、`code: build-phase-timing`），`phase` 标识阶段，`elapsed_seconds` 使用秒。
-`parent_phase` 标识父阶段：总阶段为 null，引擎子阶段为 `engine_load`，其余阶段为 `total`。
-`frontend` 包含源码加载、类型求解和入口闭包检查；`codegen_link` 为代码生成与链接；
-`data_bundle` 包含数据模块打包和前端资源清理；`engine_load` 为引擎加载与实例化；
-`service_prepare` 求值静态 Service 定义，准备来源与初始化入口；
-`service_initialize` 包含来源读取与服务初始化回调；`service_seal` 封存初始化状态；`snapshot` 提取并附加快照；
-`artifact_output` 完成发布封装和原子写入；`total` 覆盖整个构建调用。
-`engine_load` 的子阶段包括元数据解析 `load_metadata`、引擎创建 `load_engine`、
-模块加载与验证／翻译 `load_module`、Store 创建 `load_store`、实例化与启动函数
-`load_instance_start`、导出绑定 `load_exports`。
-子阶段包含在 `engine_load` 内，汇总时只累加同一层级；Wasmi 公开 API 将实例化与启动合并执行。
-普通构建跳过 `engine_load`、`service_prepare`、`service_initialize`、`service_seal`、`snapshot`；已进入的阶段即使失败也报告耗时，
-构建是否成功仍以退出码为准。`TELORA_WASM_TIMINGS=1` 也可开启构建阶段计时。
-引擎采用惰性翻译，因此初始化耗时可能包含首次执行函数的翻译成本。
+`TELORA_WASM_TIMINGS=1` 或 `build --report-usage` 可输出阶段耗时 JSONL 诊断，阶段与父子层级见 `crates/telora/src/wasm_cli/timing.rs`。
 
-验收用持续尾递归与持续扩大数组的语言用例，验证分别因 fuel 和内存边界终止。
-测试使用较小内存边界，避免真实耗尽默认配额；不断言精确扣费次数。
+验收用持续尾递归与持续扩大数组的语言用例，验证分别因 fuel 和内存边界终止。测试使用较小内存边界，避免真实耗尽默认配额；不断言精确扣费次数。
 
-数据入口单独使用 DataLimits 检查文件大小、节点数、深度、单容器成员数和 payload
-大小。通过 admission 后才物化 Value。Wasm 内的 codec/parse 同受引擎终止边界约束。
-fixture 仅累计已接受的源文本字节作为粗略输入边界，保留展开次数和深度限制；
-不再按“节点数 × 固定字节数”估算并重复扣除 guest 堆用量。
-错误消息和来源应保留，但配额的具体数值是 Host 配置，不是语言语法。
+数据入口单独使用 `DataLimits` 检查文件大小、节点数、深度、单容器成员数和 payload 大小。通过 admission 后才物化 `Value`。Wasm 内的 codec/parse 同受引擎终止边界约束。fixture 仅累计已接受的源文本字节作为粗略输入边界，保留展开次数和深度限制。错误消息和来源应保留，但配额的具体数值是 Host 配置，不是语言语法。
 
 包管理继续使用私有 IMOS Host。应用不再创建 EES service。
 
-内置 std/_entry/collection 与应用在同一 MIR 中求解，MainService 各字段的 init/transform
-实例由静态 trait 证据选择。Plan 是内部 (sources, initializer)；initializer 构造集合并返回
-按静态路由选择字段服务的 handler，with_diagnostics 包装每次调用。Host 不解码服务状态。
+内置 `std/_entry/collection` 与应用在同一 MIR 中求解，MainService 各字段的 init/transform 实例由静态 trait 证据选择。Plan 是内部 `(sources, initializer)`；initializer 构造集合并返回按静态路由选择字段服务的 handler，`with_diagnostics` 包装每次调用。Host 不解码服务状态。
 
-正常完成请求后，reset-service 清理 scratch、pin 和已消费反馈；GC 按可达性释放
-动态对象与资源。Host 恢复执行 globals、debug 游标和每次请求的 fuel。
-输出及 Host ABI 缓冲区必须先消费并释放。临时 parse 不登记请求来源，来源表保留
-初始化时的名称/BOLs。JSON writer 在普通语言失败路径也显式释放。
-只有 trap/poisoned 状态或清理本身失败时，才复用 Wasmtime `Module` 创建新 store/instance（当前 `--snapshot` 暂缓支持）。
-两条恢复路径都不重复 codegen、数据加载或 init；保留快照是异常恢复策略，不是旧值布局。
+正常完成请求后，`__telora_service_reset` 与 Host `reset()` 清理请求级状态，动态对象由 `Collector::Copying` 回收，Host 恢复请求级 fuel。只有 trap/poisoned 状态或清理失败时，才复用 Wasmtime `Module` 创建新 store/instance 并重放初始化。两条恢复路径都不重复 codegen 或数据模块解析。
 
 ## 9. CLI 与 LSP 的阶段边界
 
@@ -680,39 +450,10 @@ LSP 的 `mir_workspace` 把文档覆盖内容和磁盘清单送入同一静态�
 常驻 stdio JSONL 宿主由 `telora service-host --artifact app.wasm` 和 `telora sdk-host --sdk sdk.wasm` 提供。
 
 
-### 构建期双路产出
+### 构建期双路产出与 SDK 制品
 
-`std::build::stage(prepare, program)` 独立于 Service。`prepare: Fn() -> Output(P1)`
-返回 `{runtime: P1, information: Dict(Value)}`；`program: Fn(P1) -> B` 在同一个受限
-构建作用域装配运行程序 B。P1 可含类型与闭包，保持同一次编译的 TypeId 和函数表坐标，
-不通过 JSON 重导入。普通运行环境中的 `stage` 失败；作用域只能由显式构建入口打开。
+`std::build::stage(prepare, program)` 保留在标准库接口中，用于构建期计算与运行程序分离的实验性合同。在当前 WasmGC 后端中，普通 `telora build --staged` 与 `--snapshot` 暂缓支持；跨阶段预构建由 `telora build --sdk`（`crates/telora-wasm-gc/src/sdk_build.rs`）提供，输出携带 `telora.gc.*`、`telora.sdk.meta` 与 `telora.sdk.stage0` 的自包含制品，供 `telora compile-js` 与 `telora sdk-host` 复用。
 
-`telora-wasm::staged_build::StagedBuild` 支持普通函数导出。通用带类型程序根参与封存、
-运行期裁剪及两种 GC，加载 API 从同一制品恢复状态，直接读取运行根而不重跑模块初始化。
-首版普通函数 API 保留完整 tooling manifest，须使用 `staged_build::load` 加载；
-它不是 `telora-run` 的 Service 文件格式；首版普通函数 API 暂不支持数据模块，
-也尚未提供普通函数的 CLI 发布入口。
+## 有序 Map / Dict 表示
 
-Service 使用 `build --staged` 适配，默认裁剪运行代码；`--staged=full` 保留全部函数体用于
-对照。与 `--snapshot` 互斥，拒绝 `--source` 和任何 Service 运行期源声明，并检查 Guest
-无 Host imports。源码和显式编入制品的数据模块属于构建输入。旧 snapshot 保留原有来源约定，
-不会自动获得执行 `stage` 的权限。所有构建步骤成功后才原子替换输出文件。
-
-P2 使用 UTF-8 JSON 信封 `{version:1,entries:{name:value}}` 写入唯一
-`telora.build.information` custom section，名称非空且唯一。RT collector 仅持有编码后的
-Rust 字符串，不把语言信息对象当作 B 的根。旧 `telora.service.metadata` 继续兼容，
-同一制品禁止重复附加新旧信息段。当前保留不可达 trap stub 与必要的 Ready getter，
-尚不保证得到最小制品，也不意味着知识生成算法的耗时已优化。
-
-
-## 列式 Map 与私有 MapMut
-
-内置 Map(K,V) 沿用 collection element 在前的内部 MIR 参数排列 `[V,K]`，Dict(V) 透明展开为 Map(String,V)。24 字节 value header 保存来源、key 列对象、长度和 value 列对象。GC 的两条 detail 分别指向实际 K 和 V，复用普通数组追踪、固化与恢复。反射对 String 特化提供 Dict(value)，其余提供 Map(key,value)。
-
-可信 native 模块 41 经 `telora_column_map` 向 RT 传入 column_map::Request，包含封闭 key/value/pair 类型编号、宽度、偏移和比较函数。内部 MapMut 用追加的 key/value 引用列和有序 Vec<u32> 索引进行二分插入，finish 整理成紧凑两列。普通 insert/remove/merge 使用私有副本，不改动输入版本。
-
-MapMut 只存在于编译器生成的构造/更新/finish 指令及 RT 中，标准库不声明 MapMut 类型。pipeline 仅使用普通不可变 tuple `(Array(K),Array(V),Bytes,Bool)` 描述 GC 状态布局，内部指令识别受信任 MutBuilder 的封闭结果及布局合同。Bytes 独占缓冲区保存 packed u32 index，按几何级数扩容；只使用计数以内的索引。其原始容量至少 16 bytes，确保统一采用 out-of-line byte view，GC 能追踪缓冲所有权。keys/values 的初始值先复制，finish 关闭 builder 并按 index 复制发布。任何用户可观察的 Map 保持不可变。
-
-公开 collect_map 与 collect_dict 使用同一泛型 builder；ArrayMut 和 StringMut 保持独立。aliasing 优化不作为批量构造的前置条件。自定义 key 默认顺序支持标量与有限产品/newtype；Float 等无隐式全序。非 String Map 的直接 JSON codec 和 host typed input 要求应用显式转为 pairs，Host 输出支持有序 pairs。
-
-构造器 GC 根依据实际调用约定区分：canonical constructor literal 接收函数值，普通闭包及 newtype 构造器接收环境对象。共享 ABI 为 42，编译器与 runner 必须匹配。
+内置 `Map(K, V)` 在 MIR 中沿用 `[V, K]` 参数顺序，`Dict(V)` 透明展开为 `Map(String, V)`。WasmGC 后端将其表示为 `(loc: i64, keys: (ref $KeyArr), vals: (ref $ValArr), len: i32)` 的双平行有序数组，`emit_natives_coll.rs` 与 `emit_collections.rs` 直接基于有序键执行二分查找（`dict_binary_search_string` / `dict_binary_search_key`）、$O(m+n)$ 归并（`dict_merge_sorted`）及不可变插入/删除。JS 后端对 `String` 键 `Dict` 使用 `Object.defineProperty` 构造的普通对象，对非 `String` 键 `Map` 使用有序 `[key, value]` 对数组。

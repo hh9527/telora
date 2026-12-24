@@ -44,7 +44,7 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                     pos += 1;
                     modes.pop();
                 } else if bytes[pos] == b'\\' {
-                    let (tok, end, err) = scan_escape(source, pos, false);
+                    let (tok, end, err) = scan_escape(source, pos, false, cancelled)?;
                     if let Some(msg) = err {
                         errors.push(ParseError::new(pos..end, msg));
                     }
@@ -66,7 +66,7 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                     pos += 2;
                     modes.push(LexMode::Interpolation { brace_depth: 0 });
                 } else if bytes[pos] == b'\\' {
-                    let (tok, end, err) = scan_escape(source, pos, true);
+                    let (tok, end, err) = scan_escape(source, pos, true, cancelled)?;
                     if let Some(msg) = err {
                         errors.push(ParseError::new(pos..end, msg));
                     }
@@ -167,11 +167,11 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                 }
 
                 // Bytes literal `b"..."`
-                if b == b'b'
-                    && pos + 1 < bytes.len()
-                    && bytes[pos + 1] == b'"'
-                    && let Some(end) = scan_bytes_literal(bytes, pos, cancelled)?
-                {
+                if b == b'b' && pos + 1 < bytes.len() && bytes[pos + 1] == b'"' {
+                    let (end, closed) = scan_bytes_literal(bytes, pos, cancelled)?;
+                    if !closed {
+                        errors.push(ParseError::new(end..end, "unclosed bytes literal"));
+                    }
                     push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Bytes, pos..end);
                     pos = end;
                     continue;
@@ -187,7 +187,7 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                 // Numbers
                 if b.is_ascii_digit() {
                     let allow_float = prev_non_trivia != Some(Token::Dot);
-                    let (tok, end) = scan_number(bytes, pos, allow_float);
+                    let (tok, end) = scan_number(bytes, pos, allow_float, cancelled)?;
                     push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..end);
                     pos = end;
                     continue;
@@ -358,7 +358,7 @@ fn scan_bytes_literal(
     bytes: &[u8],
     pos: usize,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Option<Option<usize>> {
+) -> Option<(usize, bool)> {
     let mut i = pos + 2; // b"
     let mut n = 0usize;
     while i < bytes.len() {
@@ -370,33 +370,46 @@ fn scan_bytes_literal(
         }
         n += 1;
         match bytes[i] {
-            b'"' => return Some(Some(i + 1)),
+            b'"' => return Some((i + 1, true)),
             b'\\' => {
-                if i + 1 >= bytes.len() || bytes[i + 1] == b'\n' {
-                    return Some(None);
+                if i + 1 >= bytes.len() {
+                    return Some((bytes.len(), false));
                 }
                 i += 2;
             }
             _ => i += 1,
         }
     }
-    Some(None)
+    Some((bytes.len(), false))
 }
 
-fn scan_escape(source: &str, pos: usize, concat: bool) -> (Token, usize, Option<&'static str>) {
+fn scan_escape(
+    source: &str,
+    pos: usize,
+    concat: bool,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<(Token, usize, Option<&'static str>)> {
     let rest = &source[pos + 1..];
     let mut chars = rest.chars();
     let Some(first) = chars.next() else {
-        return (
+        return Some((
             Token::UnterminatedEscapeSequence,
             source.len(),
             Some("unterminated string escape"),
-        );
+        ));
     };
     let delim = if concat { '`' } else { '"' };
     let end = if first == 'u' && chars.as_str().starts_with('{') {
         let mut cursor = pos + 1 + 1 + 1; // \u{
+        let mut n = 0usize;
         for ch in source[cursor..].chars() {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
             if ch == '}' {
                 cursor += 1;
                 break;
@@ -417,7 +430,15 @@ fn scan_escape(source: &str, pos: usize, concat: bool) -> (Token, usize, Option<
         cursor
     } else if is_escape_whitespace(first) {
         let mut cursor = pos + 1 + first.len_utf8();
+        let mut n = 0usize;
         for ch in source[cursor..].chars() {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
             if !is_escape_whitespace(ch) {
                 break;
             }
@@ -441,7 +462,7 @@ fn scan_escape(source: &str, pos: usize, concat: bool) -> (Token, usize, Option<
             .is_some_and(|digits| {
                 (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit())
             });
-    if valid {
+    Some(if valid {
         (Token::EscapeSequence, end, None)
     } else {
         (
@@ -449,7 +470,7 @@ fn scan_escape(source: &str, pos: usize, concat: bool) -> (Token, usize, Option<
             end,
             Some("unsupported string escape"),
         )
-    }
+    })
 }
 
 #[inline]
@@ -470,19 +491,39 @@ fn is_escape_whitespace(ch: char) -> bool {
     )
 }
 
-fn scan_number(bytes: &[u8], pos: usize, allow_float: bool) -> (Token, usize) {
+fn scan_number(
+    bytes: &[u8],
+    pos: usize,
+    allow_float: bool,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<(Token, usize)> {
     let mut i = pos;
+    let mut n = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if n == 1024 {
+            if cancelled() {
+                return None;
+            }
+            n = 0;
+        }
+        n += 1;
         i += 1;
     }
     if !allow_float {
-        return (Token::Int, i);
+        return Some((Token::Int, i));
     }
     let mut is_float = false;
     if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
         is_float = true;
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
             i += 1;
         }
     }
@@ -495,11 +536,18 @@ fn scan_number(bytes: &[u8], pos: usize, allow_float: bool) -> (Token, usize) {
             is_float = true;
             i = j;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
+                if n == 1024 {
+                    if cancelled() {
+                        return None;
+                    }
+                    n = 0;
+                }
+                n += 1;
                 i += 1;
             }
         }
     }
-    (if is_float { Token::Float } else { Token::Int }, i)
+    Some((if is_float { Token::Float } else { Token::Int }, i))
 }
 
 fn scan_ident_run(

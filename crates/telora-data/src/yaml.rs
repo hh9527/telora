@@ -62,7 +62,11 @@ struct Mapping {
     waiting: Option<(Text, Location)>,
 }
 enum Task {
-    Block { indent: usize, depth: usize },
+    Block {
+        indent: usize,
+        depth: usize,
+        parent: Option<usize>,
+    },
     Sequence(Sequence),
     Mapping(Mapping),
 }
@@ -148,11 +152,16 @@ impl<'a> Parser<'a> {
             self.tasks.push(Task::Block {
                 indent: self.lines[self.position].indent,
                 depth: 1,
+                parent: None,
             });
         }
         while let Some(task) = self.tasks.pop() {
             match task {
-                Task::Block { indent, depth } => self.block(indent, depth)?,
+                Task::Block {
+                    indent,
+                    depth,
+                    parent,
+                } => self.block(indent, depth, parent)?,
                 Task::Sequence(sequence) => self.sequence(sequence)?,
                 Task::Mapping(mapping) => self.mapping(mapping)?,
             }
@@ -169,7 +178,7 @@ impl<'a> Parser<'a> {
             .set_root(self.result.expect("completed YAML root"));
         Ok(self.build.plan)
     }
-    fn block(&mut self, indent: usize, depth: usize) -> Result<(), Diagnostic> {
+    fn block(&mut self, indent: usize, depth: usize, parent: Option<usize>) -> Result<(), Diagnostic> {
         self.skip();
         let Some(line) = self.lines.get(self.position).copied() else {
             return Err(Diagnostic::error("expected YAML value", self.here()));
@@ -181,6 +190,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let content = self.content(self.position);
+        let rest = lines::uncomment(content).trim();
         if content == "-" || content.starts_with("- ") {
             self.build.reserve(depth, self.here())?;
             self.tasks.push(Task::Sequence(Sequence {
@@ -192,6 +202,9 @@ impl<'a> Parser<'a> {
             }));
         } else if lines::mapping(&content).is_some() {
             self.start_mapping(indent, depth, line.start + indent, None)?;
+        } else if rest.starts_with(['|', '>']) {
+            self.position += 1;
+            self.result = Some(self.block_scalar(rest, parent, depth, line.start + indent)?);
         } else {
             self.position += 1;
             self.result = Some(self.inline(line.start + indent..line.end, depth)?);
@@ -264,12 +277,20 @@ impl<'a> Parser<'a> {
                     .error(line.start..line.end, "YAML sequence item has no value"));
             }
             let indent = self.lines[self.position].indent;
+            let parent = Some(sequence.indent);
             self.tasks.push(Task::Sequence(sequence));
-            self.tasks.push(Task::Block { indent, depth });
+            self.tasks.push(Task::Block {
+                indent,
+                depth,
+                parent,
+            });
         } else if lines::mapping(rest).is_some() {
             let indent = sequence.indent + 2;
             self.tasks.push(Task::Sequence(sequence));
             self.start_mapping(indent, depth, start, Some(start..start + rest.len()))?;
+        } else if rest.starts_with(['|', '>']) {
+            self.result = Some(self.block_scalar(rest, Some(sequence.indent), depth, start)?);
+            self.tasks.push(Task::Sequence(sequence));
         } else {
             self.result = Some(self.inline(start..start + rest.len(), depth)?);
             self.tasks.push(Task::Sequence(sequence));
@@ -330,14 +351,19 @@ impl<'a> Parser<'a> {
             if self.position < self.lines.len() && self.lines[self.position].indent > mapping.indent
             {
                 let indent = self.lines[self.position].indent;
+                let parent = Some(mapping.indent);
                 self.tasks.push(Task::Mapping(mapping));
-                self.tasks.push(Task::Block { indent, depth });
+                self.tasks.push(Task::Block {
+                    indent,
+                    depth,
+                    parent,
+                });
                 return Ok(());
             }
             self.build.reserve(depth, key_location)?;
             self.result = Some(self.build.plan.scalar(Scalar::Null, key_location));
         } else if rest.starts_with(['|', '>']) {
-            self.result = Some(self.block_scalar(rest, mapping.indent, depth, start)?);
+            self.result = Some(self.block_scalar(rest, Some(mapping.indent), depth, start)?);
         } else {
             self.result = Some(self.inline(start..start + rest.len(), depth)?);
         }

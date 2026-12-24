@@ -104,3 +104,34 @@ fn duplicate_and_unicode_spans_are_preserved() {
     assert_eq!(fields["é"].key_location.range(), 0..4);
     assert_eq!(plan.node(fields["é"].value).location.range(), 7..13);
 }
+
+#[test]
+fn leap_seconds_are_accepted_and_out_of_range_times_rejected() {
+    use crate::json::TemporalKind;
+
+    let plan = parse(
+        "dt = 1979-05-27T07:32:60Z\nt = 23:59:60.5\n",
+        DataLimits::default(),
+    )
+    .unwrap();
+    let DataPlanNodeKind::Object(fields) = &plan.node(plan.root()).kind else {
+        panic!("expected object");
+    };
+    assert!(matches!(
+        &plan.node(fields["dt"].value).kind,
+        DataPlanNodeKind::Scalar(DataScalar::Temporal {
+            kind: TemporalKind::OffsetDateTime,
+            value,
+        }) if value == "1979-05-27T07:32:60Z"
+    ));
+    assert!(matches!(
+        &plan.node(fields["t"].value).kind,
+        DataPlanNodeKind::Scalar(DataScalar::Temporal {
+            kind: TemporalKind::LocalTime,
+            value,
+        }) if value == "23:59:60.5"
+    ));
+
+    assert!(parse("t = 23:59:61\n", DataLimits::default()).is_err());
+    assert!(parse("t = 24:00:00\n", DataLimits::default()).is_err());
+}

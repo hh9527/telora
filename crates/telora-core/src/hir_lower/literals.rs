@@ -158,6 +158,9 @@ impl Lower<'_> {
         let token = self.required_token(node, Token::Bytes)?;
         let text = normalize_newlines(&self.text(token));
         let quoted = text.strip_prefix('b').unwrap_or(&text);
+        if quoted.len() < 2 || !quoted.starts_with('"') || !quoted.ends_with('"') {
+            return Err(self.error(token, "unterminated bytes literal"));
+        }
         let mut chars = quoted[1..quoted.len() - 1].chars();
         let mut output = String::new();
         while let Some(character) = chars.next() {

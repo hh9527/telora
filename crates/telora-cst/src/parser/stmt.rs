@@ -273,7 +273,14 @@ impl Parser<'_> {
                     });
                     self.stack.push(Frame::Expr { min_bp: 0 });
                 } else {
-                    self.builder.complete_at(cp, Rule::LetBinding);
+                    self.builder.complete_at(
+                        cp,
+                        if has_simple_name {
+                            Rule::LetBinding
+                        } else {
+                            Rule::LetPatternBinding
+                        },
+                    );
                     self.expect(Token::Semicolon);
                     self.builder.finish();
                 }

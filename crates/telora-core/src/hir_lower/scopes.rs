@@ -6,7 +6,7 @@ enum Entry {
     Destructure {
         syntax: NodeRef,
         pattern: NodeRef,
-        value: NodeRef,
+        value: Option<NodeRef>,
         otherwise: Option<NodeRef>,
     },
 }
@@ -115,8 +115,7 @@ impl Lower<'_> {
                     let value = self
                         .expressions(child)
                         .into_iter()
-                        .find(|item| item.0 > equal.0)
-                        .ok_or(())?;
+                        .find(|item| item.0 > equal.0);
                     let otherwise = if self.rule(child) == Some(Rule::LetElseBinding) {
                         Some(self.child(child, Rule::Block)?)
                     } else {
@@ -146,7 +145,7 @@ impl Lower<'_> {
                     let mut continuation = reversed.drain(..).rev().collect::<Vec<_>>();
                     continuation.push(result);
                     let pattern = Input::with(Role::Pattern, pattern, Mode::Pattern);
-                    let value = Input::expr(Role::Value, value);
+                    let value = self.optional_expression(Role::Value, syntax, value);
                     result = if let Some(otherwise) = otherwise {
                         let body = self.synthetic(Role::Body, node, HirKind::Block, continuation);
                         self.synthetic(

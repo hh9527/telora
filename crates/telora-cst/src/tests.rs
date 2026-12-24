@@ -118,6 +118,7 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
 
 #[test]
 fn cancellation_latches_on_long_tokens() {
+    let long_ws_escape = format!("\"\\{}\"", " ".repeat(2 * 1024 * 1024));
     for (prefix, suffix) in [("\"", "\""), ("#", "\n1"), ("r##\"", "\"##"), ("", "")] {
         let text = format!("{prefix}{}{suffix}", "x".repeat(2 * 1024 * 1024));
         let mut calls = 0usize;
@@ -131,6 +132,20 @@ fn cancellation_latches_on_long_tokens() {
         let full = parse_cancellable(&text, &mut || false).expect("normal parse");
         assert!(full.errors.is_empty(), "errors for {prefix:?}: {:?}", full.errors);
         assert_eq!(reconstruct(&full.syntax, &text), text);
+    }
+    let long_num = "1".repeat(2 * 1024 * 1024);
+    for (label, text) in [("number", long_num.as_str()), ("ws_escape", long_ws_escape.as_str())] {
+        let mut calls = 0usize;
+        let stop_at = 2;
+        let parsed = parse_cancellable(text, &mut || {
+            calls += 1;
+            calls == stop_at
+        });
+        assert!(parsed.is_none(), "expected cancellation for {label}");
+        assert_eq!(calls, stop_at);
+        let full = parse_cancellable(text, &mut || false).expect("normal parse");
+        assert!(full.errors.is_empty(), "errors for {label}: {:?}", full.errors);
+        assert_eq!(reconstruct(&full.syntax, text), text);
     }
 }
 
@@ -264,4 +279,50 @@ fn contextual_keywords_work_as_identifiers_without_breaking_syntax() {
         }
     }
     assert!(found_fn_contract, "expected FunctionContract for Fn(Int) -> Int");
+}
+
+#[test]
+fn unclosed_bytes_and_escaped_newline_preserve_bytes_token() {
+    for src in ["b\"abc", "b\""] {
+        let parsed = parse(src);
+        assert_eq!(reconstruct(&parsed.syntax, src), src);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .any(|e| e.message.contains("unclosed bytes literal")),
+            "errors for {src:?}: {:?}",
+            parsed.errors
+        );
+        assert_eq!(non_trivia_tokens(src), vec![(Token::Bytes, src)]);
+    }
+
+    let escaped_nl = "b\"a\\\nb\"";
+    let parsed = parse(escaped_nl);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(reconstruct(&parsed.syntax, escaped_nl), escaped_nl);
+    assert_eq!(
+        non_trivia_tokens(escaped_nl),
+        vec![(Token::Bytes, escaped_nl)]
+    );
+}
+
+#[test]
+fn empty_rhs_pattern_let_completes_as_let_pattern_binding() {
+    let src = "do { let (a, b) = ; a }";
+    let parsed = parse(src);
+    assert_eq!(reconstruct(&parsed.syntax, src), src);
+    let mut found_pattern = false;
+    let mut found_plain = false;
+    for i in 0..parsed.syntax.node_count() {
+        let nr = NodeRef(i);
+        if parsed.syntax.match_rule(nr, Rule::LetPatternBinding) {
+            found_pattern = true;
+        }
+        if parsed.syntax.match_rule(nr, Rule::LetBinding) {
+            found_plain = true;
+        }
+    }
+    assert!(found_pattern, "expected Rule::LetPatternBinding");
+    assert!(!found_plain, "did not expect Rule::LetBinding");
 }

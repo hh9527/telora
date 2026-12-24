@@ -5,7 +5,7 @@ impl Parser<'_> {
     pub(super) fn block_scalar(
         &mut self,
         header: &str,
-        parent: usize,
+        parent: Option<usize>,
         depth: usize,
         start: usize,
     ) -> Result<DataNodeId, Diagnostic> {
@@ -19,7 +19,7 @@ impl Parser<'_> {
             match c {
                 '+' | '-' if chomping.is_none() => chomping = Some(c),
                 '1'..='9' if explicit.is_none() => {
-                    explicit = Some(parent + c.to_digit(10).unwrap() as usize)
+                    explicit = Some(parent.unwrap_or(0) + c.to_digit(10).unwrap() as usize)
                 }
                 _ => return Err(Diagnostic::error("invalid YAML block scalar header", loc)),
             }
@@ -32,8 +32,10 @@ impl Parser<'_> {
                     Some(self.lines[i].indent)
                 }
             })
-            .filter(|indent| *indent > parent);
-        let indent = explicit.or(inferred).unwrap_or(parent + 1);
+            .filter(|indent| parent.is_none_or(|p| *indent > p));
+        let indent = explicit
+            .or(inferred)
+            .unwrap_or_else(|| parent.map_or(0, |p| p + 1));
         let pieces_start = self.build.plan.pieces.len();
         let mut length = 0;
         let mut pending_newlines = 0usize;
@@ -44,7 +46,7 @@ impl Parser<'_> {
             if !content.trim().is_empty() && line.indent < indent {
                 break;
             }
-            let range = if line.indent <= parent && content.trim().is_empty() {
+            let range = if parent.is_some_and(|p| line.indent <= p) && content.trim().is_empty() {
                 line.end..line.end
             } else {
                 (line.start + indent).min(line.end)..line.end
