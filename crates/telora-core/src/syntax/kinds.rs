@@ -26,6 +26,7 @@ pub enum BindingKind {
     Type,
     Trait,
     Impl,
+    InherentImpl,
     Import,
     Export,
 }

@@ -136,6 +136,54 @@ impl Solver<'_> {
                 self.mir.symbol_generics[index] = self.mir.symbol_generics[target.index()].clone();
             }
         }
+        // Merge impl-level type parameters ahead of each inherent impl member's own parameters.
+        for index in 0..self.mir.symbols.len() {
+            if self.mir.symbols[index].kind != SymbolKind::Declaration(BindingKind::InherentImpl) {
+                continue;
+            }
+            let impl_params = self.mir.symbol_generics[index].clone();
+            let impl_param_names: Vec<String> = impl_params
+                .iter()
+                .map(|p| self.mir.symbols[p.index()].name.clone())
+                .collect();
+            let Some(&decl) = self.mir.symbols[index].declarations.first() else {
+                continue;
+            };
+            let Some(block) = self.child(decl, Role::Value) else {
+                continue;
+            };
+            for member_node in self.mir.hir[block.index()]
+                .children
+                .iter()
+                .filter(|e| matches!(e.role, Role::PublicMember | Role::PrivateMember))
+                .map(|e| e.node)
+                .collect::<Vec<_>>()
+            {
+                let Some(member_sym) = self.mir.hir_symbols[member_node.index()] else {
+                    continue;
+                };
+                let method_params = self.mir.symbol_generics[member_sym.index()].clone();
+                let mut merged = impl_params.clone();
+                for mp in method_params {
+                    let mp_name = self.mir.symbols[mp.index()].name.clone();
+                    if impl_param_names.iter().any(|n| n == &mp_name) {
+                        let loc = self.mir.symbols[mp.index()]
+                            .declarations
+                            .first()
+                            .map_or(self.mir.hir[member_node.index()].location, |d| {
+                                self.mir.hir[d.index()].location
+                            });
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            format!("method type parameter `{mp_name}` shadows impl type parameter"),
+                            loc,
+                        ));
+                    } else {
+                        merged.push(mp);
+                    }
+                }
+                self.mir.symbol_generics[member_sym.index()] = merged;
+            }
+        }
         // Parent relationships are syntax facts; returns never search environments.
         self.mir.propagation_boundaries = vec![None; self.mir.hir.len()];
         let mut pending = self

@@ -1,0 +1,278 @@
+use super::*;
+
+#[test]
+fn inherent_impl_supports_generics_self_alias_method_generics_and_outer_name_reuse() {
+    let types_src = r#"
+pub type Box(A) = struct { value: A };
+pub type Tag = enum { Red, Blue };
+pub type UserId = struct(Int);
+"#;
+    let main_src = r#"
+use crate::types::{ Box, Tag, UserId };
+
+def get_value: for(A) Fn(Box(A)) -> A = fn(b) { b.value };
+
+impl(A) Box(A) {
+    pub def get_value: Fn(Self) -> A = get_value;
+    def private_helper: Fn(Self) -> Int = fn(_b) { 1 };
+    pub def map_to: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) {
+        { value: f(b.value) }.ty!(Box(B))
+    };
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+};
+
+impl Tag {
+    pub def code: Fn(Self) -> Int = fn(t) {
+        match t { Tag::Red => 1, Tag::Blue => 2 }
+    };
+};
+
+impl UserId {
+    pub def raw: Fn(Self) -> Int = fn(id) { id.0 };
+};
+
+pub def ok: Int = 0;
+"#;
+    let mut mir = graph(&[("@src/main", main_src), ("@src/types", types_src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    assert_eq!(mir.inherent_implementations.len(), 3);
+
+    let box_impl = mir
+        .inherent_implementations
+        .iter()
+        .find(|imp| {
+            let TypeConstructor::Nominal(sym) = mir.types[imp.target_type.index()].constructor
+            else {
+                return false;
+            };
+            mir.symbols[sym.index()].name == "Box"
+        })
+        .expect("Box inherent impl");
+
+    let member = |name: &str| {
+        box_impl
+            .members
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("missing member {name}"))
+    };
+    assert!(member("get_value").is_pub);
+    assert!(member("get_value").is_receiver_method);
+    assert!(!member("private_helper").is_pub);
+    assert!(member("private_helper").is_receiver_method);
+    assert!(member("map_to").is_receiver_method);
+    assert_eq!(member("map_to").method_params.len(), 1);
+    assert!(!member("wrap").is_receiver_method);
+    assert_eq!(member("wrap").method_params.len(), 0);
+}
+
+#[test]
+fn inherent_impl_rejects_missing_annotation_unconstrained_param_and_non_std_native() {
+    let missing_annot = r#"
+        type Box(A) = struct { value: A };
+        impl(A) Box(A) {
+            pub def bad = fn(x) { x };
+        };
+        pub def ok: Int = 0;
+    "#;
+    let inv = vec![ModuleSpec {
+        native: None,
+        name: "@src/main".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec![],
+    }];
+    let mir = module_resolve::resolve(inv, &["@src/main".into()], |_, _| Ok(missing_annot.into()));
+    assert!(
+        mir.diagnostics
+            .iter()
+            .any(|d| d.message.contains("explicit type annotation")),
+        "{:?}",
+        mir.diagnostics
+    );
+
+    let mut native_mir = graph(&[(
+        "@src/main",
+        r#"
+        type Box(A) = struct { value: A };
+        impl(A) Box(A) {
+            native bad: Fn(Self) -> Int;
+        };
+        pub def ok: Int = 0;
+        "#,
+    )]);
+    module_resolve::validate_source_modules(&mut native_mir, |name| name.starts_with("std/"));
+    assert!(
+        native_mir
+            .diagnostics
+            .iter()
+            .any(|d| d
+                .message
+                .contains("native declarations are only allowed in built-in std modules")),
+        "{:?}",
+        native_mir.diagnostics
+    );
+
+    let mut mir = graph(&[(
+        "@src/main",
+        r#"
+        type Box(A) = struct { value: A };
+        impl(A, B) Box(A) {
+            pub def bad: Fn(Self) -> Int = fn(_x) { 0 };
+        };
+        pub def ok: Int = 0;
+        "#,
+    )]);
+    resolve(&mut mir);
+    assert!(
+        mir.diagnostics
+            .iter()
+            .any(|d| d.message.contains("unconstrained type parameter `B`")),
+        "{:?}",
+        mir.diagnostics
+    );
+}
+
+#[test]
+fn inherent_impl_enforces_package_orphan_rule_and_enum_variant_disjointness() {
+    for (source, expected) in [
+        (
+            r#"
+            impl String {
+                pub def extra: Fn(Self) -> Int = fn(_s) { 0 };
+            };
+            pub def ok: Int = 0;
+            "#,
+            "orphan inherent impl",
+        ),
+        (
+            r#"
+            impl Array(Int) {
+                pub def extra: Fn(Self) -> Int = fn(_xs) { 0 };
+            };
+            pub def ok: Int = 0;
+            "#,
+            "orphan inherent impl",
+        ),
+        (
+            r#"
+            type Color = enum { Red, Blue };
+            impl Color {
+                pub def Red: Fn() -> Int = fn() { 1 };
+            };
+            pub def ok: Int = 0;
+            "#,
+            "conflicts with enum variant `Red`",
+        ),
+    ] {
+        let mut mir = graph(&[("@src/main", source)]);
+        resolve(&mut mir);
+        assert!(
+            mir.diagnostics.iter().any(|d| d.message.contains(expected)),
+            "expected {expected:?} in {:?}",
+            mir.diagnostics
+        );
+    }
+}
+
+#[test]
+fn inherent_impl_overlap_coherence_allows_disjoint_names_and_rejects_duplicates() {
+    let ok_src = r#"
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def map_it: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) { { value: f(b.value) }.ty!(Box(B)) };
+};
+impl Box(String) {
+    pub def len_it: Fn(Self) -> Int = fn(_b) { 0 };
+};
+impl Box(Int) {
+    pub def kind: Fn(Self) -> Int = fn(_b) { 1 };
+};
+impl Box(Bool) {
+    pub def kind: Fn(Self) -> Int = fn(_b) { 2 };
+};
+pub def ok: Int = 0;
+"#;
+    let mut ok_mir = graph(&[("@src/main", ok_src)]);
+    resolve(&mut ok_mir);
+    assert!(ok_mir.diagnostics.is_empty(), "{:?}", ok_mir.diagnostics);
+
+    let bad_src = r#"
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def dup: Fn(Self) -> Int = fn(_b) { 1 };
+};
+impl Box(String) {
+    pub def dup: Fn(Self) -> Int = fn(_b) { 2 };
+};
+pub def ok: Int = 0;
+"#;
+    let mut bad_mir = graph(&[("@src/main", bad_src)]);
+    resolve(&mut bad_mir);
+    assert!(
+        bad_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("overlapping inherent impls both define member `dup`")),
+        "{:?}",
+        bad_mir.diagnostics
+    );
+}
+
+#[test]
+fn declaration_time_receiver_eligibility_rejects_pair_swap_and_non_self_trait_member() {
+    let src = r#"
+use std::codec as codec;
+use std::fmt as fmt;
+
+type Pair(A, B) = struct { left: A, right: B };
+impl(A, B) Pair(A, B) {
+    pub def first: Fn(Self) -> A = fn(p) { p.left };
+    pub def swap_arg: Fn(Pair(B, A)) -> Int = fn(_p) { 0 };
+};
+pub def ok: Int = 0;
+"#;
+    let mut mir = graph(&[("@src/main", src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+
+    let pair_impl = mir
+        .inherent_implementations
+        .iter()
+        .find(|imp| {
+            let TypeConstructor::Nominal(sym) = mir.types[imp.target_type.index()].constructor
+            else {
+                return false;
+            };
+            mir.symbols[sym.index()].name == "Pair"
+        })
+        .expect("Pair inherent impl");
+    assert!(
+        pair_impl
+            .members
+            .iter()
+            .find(|m| m.name == "first")
+            .unwrap()
+            .is_receiver_method
+    );
+    assert!(
+        !pair_impl
+            .members
+            .iter()
+            .find(|m| m.name == "swap_arg")
+            .unwrap()
+            .is_receiver_method
+    );
+
+    let find_flag = |trait_name: &str, member_name: &str| {
+        mir.trait_member_is_receiver
+            .iter()
+            .find(|((sym, name), _)| {
+                mir.symbols[sym.index()].name == trait_name && name == member_name
+            })
+            .map(|(_, flag)| *flag)
+    };
+    assert_eq!(find_flag("Display", "fmt"), Some(true));
+    assert_eq!(find_flag("Encode", "encode"), Some(true));
+    assert_eq!(find_flag("Decode", "decode"), Some(false));
+}

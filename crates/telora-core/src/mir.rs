@@ -464,6 +464,27 @@ impl BoundState {
 }
 
 #[derive(Clone, Debug)]
+pub struct InherentMember {
+    pub name: String,
+    pub symbol: SymbolId,
+    pub node: HirId,
+    pub is_pub: bool,
+    pub is_native: bool,
+    pub method_params: Vec<SymbolId>,
+    pub is_receiver_method: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct InherentImplementation {
+    pub symbol: SymbolId,
+    pub module: ModuleId,
+    pub target_type: TypeId,
+    pub impl_params: Vec<SymbolId>,
+    pub requirements: Vec<(SymbolId, TypeId)>,
+    pub members: Vec<InherentMember>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TraitImplementation {
     pub symbol: SymbolId,
     /// A trait skeleton applied to its target, possibly with rigid parameters.
@@ -603,6 +624,8 @@ pub enum Role {
     Part,
     Attribute,
     Template,
+    PublicMember,
+    PrivateMember,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Edge {
@@ -765,6 +788,8 @@ pub struct Mir {
     pub propagation_boundaries: Vec<Option<HirId>>,
     pub bound_requirements: Vec<BoundRequirement>,
     pub trait_implementations: Vec<TraitImplementation>,
+    pub inherent_implementations: Vec<InherentImplementation>,
+    pub trait_member_is_receiver: std::collections::BTreeMap<(SymbolId, String), bool>,
     pub auto_impl_traits: Vec<AutoImplTraitSpec>,
     pub auto_impl_attrs: Vec<AutoImplAttrSpec>,
     pub auto_impls: Vec<AutoImplRecord>,

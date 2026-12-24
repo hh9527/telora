@@ -950,6 +950,7 @@ impl Solver<'_> {
                         | BindingKind::Decl
                         | BindingKind::Native
                         | BindingKind::NativeType
+                        | BindingKind::InherentImpl
                 ) {
                     if let Some(value) = self.child(node, Role::Value) {
                         if *kind == BindingKind::Type {

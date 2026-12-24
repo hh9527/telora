@@ -349,6 +349,22 @@ impl Pass<'_> {
         self.mir.hir_scopes[node.index()] = Some(scope);
         let edges = self.mir.hir[node.index()].children.clone();
         for edge in &edges {
+            if matches!(edge.role, Role::PublicMember | Role::PrivateMember) {
+                let HirKind::Binding { kind, .. } = self.mir.hir[edge.node.index()].kind else {
+                    unreachable!()
+                };
+                let module = self.mir.hir[edge.node.index()].module;
+                let name = self.name(edge.node);
+                let id = self.symbol(
+                    Some(module),
+                    name,
+                    SymbolKind::Declaration(kind),
+                    Some(edge.node),
+                    Some(scope),
+                );
+                self.mir.hir_symbols[edge.node.index()] = Some(id);
+                continue;
+            }
             if edge.role != Role::Binding {
                 continue;
             }
