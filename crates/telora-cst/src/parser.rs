@@ -191,7 +191,9 @@ pub(crate) enum Frame {
     MatchArmAfterGuard,
     ReturnAfterExpr,
     StringLiteral,
-    ConcatParts,
+    ConcatParts {
+        multi: bool,
+    },
     ConcatInterpDone,
     SpliceAfterDollar,
     // Contracts / Types
@@ -313,7 +315,7 @@ impl<'a> Parser<'a> {
             | Frame::MatchArmAfterGuard
             | Frame::ReturnAfterExpr
             | Frame::StringLiteral
-            | Frame::ConcatParts
+            | Frame::ConcatParts { .. }
             | Frame::ConcatInterpDone
             | Frame::SpliceAfterDollar => self.step_expr(frame),
 
@@ -506,6 +508,10 @@ impl<'a> Parser<'a> {
                 | Token::ConcatStart
                 | Token::RawStringStart
                 | Token::BytesStart
+                | Token::MultiStringStart
+                | Token::MultiConcatStart
+                | Token::MultiRawStringStart
+                | Token::MultiBytesStart
                 | Token::Identifier
                 | Token::Interpreter
                 | Token::Do
@@ -531,7 +537,10 @@ impl<'a> Parser<'a> {
         match t1 {
             Token::RBrace | Token::Ellipsis | Token::At => true,
             tok if is_ident_token(tok) => matches!(t2, Token::Colon | Token::Comma | Token::RBrace),
-            Token::StringStart | Token::RawStringStart => self.after_string_is_colon(1),
+            Token::StringStart
+            | Token::RawStringStart
+            | Token::MultiStringStart
+            | Token::MultiRawStringStart => self.after_string_is_colon(1),
             _ => false,
         }
     }
@@ -541,6 +550,8 @@ impl<'a> Parser<'a> {
         let end_tok = match self.nth(k) {
             Token::StringStart => Token::StringEnd,
             Token::RawStringStart => Token::RawStringEnd,
+            Token::MultiStringStart => Token::MultiStringEnd,
+            Token::MultiRawStringStart => Token::MultiRawStringEnd,
             _ => return false,
         };
         k += 1;
@@ -664,6 +675,11 @@ pub(crate) fn token_label(kind: Token) -> &'static str {
         Token::ConcatStart | Token::ConcatEnd => "'`'",
         Token::RawStringStart | Token::RawStringEnd => "raw string delimiter",
         Token::BytesStart | Token::BytesEnd => "bytes literal delimiter",
+        Token::MultiStringStart | Token::MultiStringEnd => "'\"\"\"'",
+        Token::MultiConcatStart | Token::MultiConcatEnd => "'```'",
+        Token::MultiRawStringStart | Token::MultiRawStringEnd => "raw multiline string delimiter",
+        Token::MultiBytesStart | Token::MultiBytesEnd => "multiline bytes literal delimiter",
+        Token::LinePrefix => "'|'",
         Token::DoubleColon => "'::'",
         Token::For => "'for'",
         Token::Else => "'else'",

@@ -615,3 +615,123 @@ fn chunked_parse_matches_contiguous_across_every_boundary() {
         assert_eq!(fingerprint(&chunked.syntax), fingerprint(&base.syntax), "broken={broken:?}");
     }
 }
+
+#[test]
+fn multiline_block_strings_lex_parse_recover_and_reconstruct() {
+    let rebuild_via_len = |cst: &CstData, src: &str| {
+        let mut out = String::with_capacity(src.len());
+        for i in 0..cst.node_count() {
+            let nr = NodeRef(i);
+            if let Node::Token(tok, _) = cst.get(nr) {
+                let span = cst.span(nr);
+                if !tok.write_from_len(span.end - span.start, &mut out) {
+                    out.push_str(&src[span]);
+                }
+            }
+        }
+        out
+    };
+    let fingerprint = |cst: &CstData| {
+        (0..cst.node_count())
+            .map(|i| {
+                let nr = NodeRef(i);
+                match cst.get(nr) {
+                    Node::Rule(r, off) => (Some(r), None, usize::from(off), cst.span(nr)),
+                    Node::Token(t, _) => (None, Some(t), 0, cst.span(nr)),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let all_kinds = concat!(
+        "def empty = \"\"\"\n\"\"\";\n",
+        "def s = \"\"\"\n",
+        "    | line 1\n",
+        "    |\n",
+        "    |   indented   \\\r\n",
+        "    | \"quotes\" and \"\"\" and \\t\\x41\\u{1F600}\n",
+        "    \"\"\";\n",
+        "def r = r\"\"\"\n",
+        "    | \\d+ and \"\"\"\n",
+        "    \"\"\";\n",
+        "def c = ```\n",
+        "    | hi \\{name}\n",
+        "    | ```code```\n",
+        "    ```;\n",
+        "def b = b\"\"\"\n",
+        "    | hi  \\\n",
+        "    | there\\r\n",
+        "    \"\"\";\n",
+        "def singles = [\"\", ``, r\"\", b\"\"];\n",
+    );
+    let parsed = parse(all_kinds);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(rebuild_via_len(&parsed.syntax, all_kinds), all_kinds);
+
+    // 1-char chunked parse parity across all 4 multiline kinds.
+    let chars: Vec<&str> = all_kinds
+        .char_indices()
+        .map(|(i, ch)| &all_kinds[i..i + ch.len_utf8()])
+        .collect();
+    let chunked = parse_chunks_cancellable(chars.into_iter(), &mut || false).expect("chunked");
+    assert_eq!(chunked.errors, parsed.errors);
+    assert_eq!(fingerprint(&chunked.syntax), fingerprint(&parsed.syntax));
+
+    // Missing space after '|' reports diagnostic and preserves text.
+    let nospace = "def x = \"\"\"\n|nospace\n\"\"\";";
+    let ns_parsed = parse(nospace);
+    assert_eq!(rebuild_via_len(&ns_parsed.syntax, nospace), nospace);
+    assert_eq!(ns_parsed.errors.len(), 1, "{:?}", ns_parsed.errors);
+    assert!(
+        ns_parsed.errors[0]
+            .message
+            .contains("expected space or newline after '|' line prefix"),
+        "{:?}",
+        ns_parsed.errors
+    );
+
+    // Trailing text on opening line reports diagnostic and recovers body + closing delimiter.
+    let bad_open = "def x = \"\"\"oops\n| ok\n\"\"\";";
+    let bo_parsed = parse(bad_open);
+    assert_eq!(rebuild_via_len(&bo_parsed.syntax, bad_open), bad_open);
+    assert_eq!(bo_parsed.errors.len(), 1, "{:?}", bo_parsed.errors);
+    assert!(
+        bo_parsed.errors[0]
+            .message
+            .contains("expected newline after \"\"\""),
+        "{:?}",
+        bo_parsed.errors
+    );
+
+    // Line-level stop-loss recovery: missing closing delimiter terminates before next binding.
+    let unclosed = "def a = \"\"\"\n    | line 1\ndef b = 2;";
+    let uc_parsed = parse(unclosed);
+    assert_eq!(rebuild_via_len(&uc_parsed.syntax, unclosed), unclosed);
+    assert!(
+        uc_parsed
+            .errors
+            .iter()
+            .any(|e| e.message.contains("unclosed multiline string")),
+        "{:?}",
+        uc_parsed.errors
+    );
+    let toks = non_trivia_tokens(unclosed);
+    assert!(toks.contains(&(Token::MultiStringEnd, "")), "{toks:?}");
+    assert!(toks.contains(&(Token::Identifier, "b")), "{toks:?}");
+    let mut def_count = 0usize;
+    for i in 0..uc_parsed.syntax.node_count() {
+        if uc_parsed.syntax.match_rule(NodeRef(i), Rule::DefBinding) {
+            def_count += 1;
+        }
+    }
+    assert_eq!(def_count, 2, "expected both def a and def b to parse");
+
+    let uc_chars: Vec<&str> = unclosed
+        .char_indices()
+        .map(|(i, ch)| &unclosed[i..i + ch.len_utf8()])
+        .collect();
+    let uc_chunked =
+        parse_chunks_cancellable(uc_chars.into_iter(), &mut || false).expect("uc chunked");
+    assert_eq!(uc_chunked.errors, uc_parsed.errors);
+    assert_eq!(fingerprint(&uc_chunked.syntax), fingerprint(&uc_parsed.syntax));
+}

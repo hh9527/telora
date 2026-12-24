@@ -11,12 +11,68 @@ pub struct Lexed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiKind {
+    String,
+    RawString,
+    Concat,
+    Bytes,
+}
+
+impl MultiKind {
+    #[inline]
+    const fn close_byte(self) -> u8 {
+        match self {
+            MultiKind::Concat => b'`',
+            MultiKind::String | MultiKind::RawString | MultiKind::Bytes => b'"',
+        }
+    }
+
+    #[inline]
+    const fn end_token(self) -> Token {
+        match self {
+            MultiKind::String => Token::MultiStringEnd,
+            MultiKind::RawString => Token::MultiRawStringEnd,
+            MultiKind::Concat => Token::MultiConcatEnd,
+            MultiKind::Bytes => Token::MultiBytesEnd,
+        }
+    }
+
+    #[inline]
+    const fn open_error(self) -> &'static str {
+        match self {
+            MultiKind::String => "expected newline after \"\"\"",
+            MultiKind::RawString => "expected newline after r\"\"\"",
+            MultiKind::Concat => "expected newline after ```",
+            MultiKind::Bytes => "expected newline after b\"\"\"",
+        }
+    }
+
+    #[inline]
+    const fn unclosed_error(self) -> &'static str {
+        match self {
+            MultiKind::String => "unclosed multiline string, expected \"\"\"",
+            MultiKind::RawString => "unclosed raw multiline string, expected \"\"\"",
+            MultiKind::Concat => "unclosed multiline concat string, expected ```",
+            MultiKind::Bytes => "unclosed multiline bytes literal, expected \"\"\"",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiState {
+    AfterOpen,
+    LineStart,
+    LineBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LexMode {
     Normal,
     DoubleQuoted,
     ConcatString,
     RawString { hashes: u8 },
     Bytes,
+    Multi { kind: MultiKind, state: MultiState },
     Interpolation { brace_depth: usize },
 }
 
@@ -210,7 +266,7 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringEnd, start..cur.pos());
                     modes.pop();
                 } else if b == b'\\' {
-                    let (tok, err) = scan_escape(&mut cur, false, cancelled)?;
+                    let (tok, err) = scan_escape(&mut cur, false, false, cancelled)?;
                     let end = cur.pos();
                     if let Some(msg) = err {
                         errors.push(ParseError::new(start..end, msg));
@@ -237,7 +293,7 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     );
                     modes.push(LexMode::Interpolation { brace_depth: 0 });
                 } else if b == b'\\' {
-                    let (tok, err) = scan_escape(&mut cur, true, cancelled)?;
+                    let (tok, err) = scan_escape(&mut cur, true, false, cancelled)?;
                     let end = cur.pos();
                     if let Some(msg) = err {
                         errors.push(ParseError::new(start..end, msg));
@@ -275,6 +331,177 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, start..cur.pos());
                 }
             }
+            LexMode::Multi { kind, state } => match state {
+                MultiState::AfterOpen => {
+                    if b == b' ' {
+                        scan_byte_run(&mut cur, b' ', cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Spaces, start..cur.pos());
+                    } else if b == b'\t' {
+                        scan_byte_run(&mut cur, b'\t', cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Tabs, start..cur.pos());
+                    } else if b == b'\r' {
+                        if cur.peek_byte_at(1) == Some(b'\n') {
+                            cur.advance_bytes(2);
+                            push_trivia(&mut tokens, &mut spans, Token::Crlf, start..cur.pos());
+                        } else {
+                            cur.advance_bytes(1);
+                            push_trivia(&mut tokens, &mut spans, Token::Cr, start..cur.pos());
+                        }
+                        *modes.last_mut().expect("mode stack non-empty") = LexMode::Multi {
+                            kind,
+                            state: MultiState::LineStart,
+                        };
+                    } else if b == b'\n' {
+                        cur.advance_bytes(1);
+                        push_trivia(&mut tokens, &mut spans, Token::Lf, start..cur.pos());
+                        *modes.last_mut().expect("mode stack non-empty") = LexMode::Multi {
+                            kind,
+                            state: MultiState::LineStart,
+                        };
+                    } else {
+                        scan_until_newline(&mut cur, cancelled)?;
+                        let end = cur.pos();
+                        errors.push(ParseError::new(start..end, kind.open_error()));
+                        push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Error, start..end);
+                    }
+                }
+                MultiState::LineStart => {
+                    let close = kind.close_byte();
+                    if b == b' ' {
+                        scan_byte_run(&mut cur, b' ', cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Spaces, start..cur.pos());
+                    } else if b == b'\t' {
+                        scan_byte_run(&mut cur, b'\t', cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Tabs, start..cur.pos());
+                    } else if b == close
+                        && cur.peek_byte_at(1) == Some(close)
+                        && cur.peek_byte_at(2) == Some(close)
+                    {
+                        cur.advance_bytes(3);
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            kind.end_token(),
+                            start..cur.pos(),
+                        );
+                        modes.pop();
+                    } else if b == b'|' {
+                        if cur.peek_byte_at(1) == Some(b' ') {
+                            cur.advance_bytes(2);
+                        } else if matches!(cur.peek_byte_at(1), Some(b'\r' | b'\n') | None) {
+                            cur.advance_bytes(1);
+                        } else {
+                            cur.advance_bytes(1);
+                            let err_pos = cur.pos();
+                            errors.push(ParseError::new(
+                                err_pos..err_pos,
+                                "expected space or newline after '|' line prefix",
+                            ));
+                        }
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            Token::LinePrefix,
+                            start..cur.pos(),
+                        );
+                        *modes.last_mut().expect("mode stack non-empty") = LexMode::Multi {
+                            kind,
+                            state: MultiState::LineBody,
+                        };
+                    } else {
+                        errors.push(ParseError::new(start..start, kind.unclosed_error()));
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            kind.end_token(),
+                            start..start,
+                        );
+                        modes.pop();
+                    }
+                }
+                MultiState::LineBody => {
+                    if b == b'\r' {
+                        if cur.peek_byte_at(1) == Some(b'\n') {
+                            cur.advance_bytes(2);
+                            push_trivia(&mut tokens, &mut spans, Token::Crlf, start..cur.pos());
+                        } else {
+                            cur.advance_bytes(1);
+                            push_trivia(&mut tokens, &mut spans, Token::Cr, start..cur.pos());
+                        }
+                        *modes.last_mut().expect("mode stack non-empty") = LexMode::Multi {
+                            kind,
+                            state: MultiState::LineStart,
+                        };
+                    } else if b == b'\n' {
+                        cur.advance_bytes(1);
+                        push_trivia(&mut tokens, &mut spans, Token::Lf, start..cur.pos());
+                        *modes.last_mut().expect("mode stack non-empty") = LexMode::Multi {
+                            kind,
+                            state: MultiState::LineStart,
+                        };
+                    } else if kind == MultiKind::RawString {
+                        scan_until_newline(&mut cur, cancelled)?;
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            Token::StringText,
+                            start..cur.pos(),
+                        );
+                    } else if kind == MultiKind::Concat
+                        && b == b'\\'
+                        && cur.peek_byte_at(1) == Some(b'{')
+                    {
+                        cur.advance_bytes(2);
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            Token::InterpolationStart,
+                            start..cur.pos(),
+                        );
+                        modes.push(LexMode::Interpolation { brace_depth: 0 });
+                    } else if b == b'\\' {
+                        if matches!(cur.peek_byte_at(1), Some(b'\r' | b'\n')) {
+                            cur.advance_bytes(1);
+                            push(
+                                &mut tokens,
+                                &mut spans,
+                                &mut prev_non_trivia,
+                                Token::EscWhitespace,
+                                start..cur.pos(),
+                            );
+                        } else if kind == MultiKind::Bytes {
+                            let (tok, err) = scan_bytes_escape(&mut cur);
+                            let end = cur.pos();
+                            if let Some(msg) = err {
+                                errors.push(ParseError::new(start..end, msg));
+                            }
+                            push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..end);
+                        } else {
+                            let (tok, err) =
+                                scan_escape(&mut cur, kind == MultiKind::Concat, true, cancelled)?;
+                            let end = cur.pos();
+                            if let Some(msg) = err {
+                                errors.push(ParseError::new(start..end, msg));
+                            }
+                            push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..end);
+                        }
+                    } else {
+                        scan_multi_line_text(&mut cur, cancelled)?;
+                        push(
+                            &mut tokens,
+                            &mut spans,
+                            &mut prev_non_trivia,
+                            Token::StringText,
+                            start..cur.pos(),
+                        );
+                    }
+                }
+            },
             LexMode::Normal | LexMode::Interpolation { .. } => {
                 // Fine-grained length-reconstructible whitespace runs
                 if b == b' ' {
@@ -338,6 +565,82 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     }
                     cur.advance_bytes(1);
                     push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::RBrace, start..cur.pos());
+                    continue;
+                }
+
+                // Multiline block strings (`"""`, ```` ``` ````, `r"""`, `b"""`) must precede single-line checks.
+                if b == b'"'
+                    && cur.peek_byte_at(1) == Some(b'"')
+                    && cur.peek_byte_at(2) == Some(b'"')
+                {
+                    cur.advance_bytes(3);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::MultiStringStart,
+                        start..cur.pos(),
+                    );
+                    modes.push(LexMode::Multi {
+                        kind: MultiKind::String,
+                        state: MultiState::AfterOpen,
+                    });
+                    continue;
+                }
+                if b == b'`'
+                    && cur.peek_byte_at(1) == Some(b'`')
+                    && cur.peek_byte_at(2) == Some(b'`')
+                {
+                    cur.advance_bytes(3);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::MultiConcatStart,
+                        start..cur.pos(),
+                    );
+                    modes.push(LexMode::Multi {
+                        kind: MultiKind::Concat,
+                        state: MultiState::AfterOpen,
+                    });
+                    continue;
+                }
+                if b == b'r'
+                    && cur.peek_byte_at(1) == Some(b'"')
+                    && cur.peek_byte_at(2) == Some(b'"')
+                    && cur.peek_byte_at(3) == Some(b'"')
+                {
+                    cur.advance_bytes(4);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::MultiRawStringStart,
+                        start..cur.pos(),
+                    );
+                    modes.push(LexMode::Multi {
+                        kind: MultiKind::RawString,
+                        state: MultiState::AfterOpen,
+                    });
+                    continue;
+                }
+                if b == b'b'
+                    && cur.peek_byte_at(1) == Some(b'"')
+                    && cur.peek_byte_at(2) == Some(b'"')
+                    && cur.peek_byte_at(3) == Some(b'"')
+                {
+                    cur.advance_bytes(4);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::MultiBytesStart,
+                        start..cur.pos(),
+                    );
+                    modes.push(LexMode::Multi {
+                        kind: MultiKind::Bytes,
+                        state: MultiState::AfterOpen,
+                    });
                     continue;
                 }
 
@@ -473,6 +776,16 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     eof..eof,
                 );
             }
+            LexMode::Multi { kind, .. } => {
+                errors.push(ParseError::new(eof..eof, kind.unclosed_error()));
+                push(
+                    &mut tokens,
+                    &mut spans,
+                    &mut prev_non_trivia,
+                    kind.end_token(),
+                    eof..eof,
+                );
+            }
             LexMode::Normal | LexMode::Interpolation { .. } => {}
         }
     }
@@ -569,6 +882,58 @@ fn scan_comment(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) 
         let slice = cur.current_slice().as_bytes();
         let mut i = 0usize;
         while i < slice.len() && slice[i] != b'\r' && slice[i] != b'\n' {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
+            i += 1;
+        }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn scan_until_newline(
+    cur: &mut ChunkCursor<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    let mut n = 0usize;
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i] != b'\r' && slice[i] != b'\n' {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
+            i += 1;
+        }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn scan_multi_line_text(
+    cur: &mut ChunkCursor<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    let mut n = 0usize;
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i] != b'\\' && slice[i] != b'\r' && slice[i] != b'\n' {
             if n == 1024 {
                 if cancelled() {
                     return None;
@@ -690,6 +1055,7 @@ fn scan_bytes_escape(cur: &mut ChunkCursor<'_>) -> (Token, Option<&'static str>)
 fn scan_escape(
     cur: &mut ChunkCursor<'_>,
     concat: bool,
+    inline_only: bool,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<(Token, Option<&'static str>)> {
     cur.advance_bytes(1); // '\\'
@@ -724,7 +1090,7 @@ fn scan_escape(
         cur.restore(after_slash);
         return Some((Token::EscUnknown, Some("unsupported string escape")));
     }
-    if is_escape_whitespace(first) {
+    if is_allowed_escape_ws(first, inline_only) {
         let mut n = 0usize;
         while let Some(ch) = cur.peek_char() {
             if n == 1024 {
@@ -734,7 +1100,7 @@ fn scan_escape(
                 n = 0;
             }
             n += 1;
-            if !is_escape_whitespace(ch) {
+            if !is_allowed_escape_ws(ch, inline_only) {
                 break;
             }
             cur.advance_bytes(ch.len_utf8());
@@ -747,6 +1113,11 @@ fn scan_escape(
         cur.restore(after_slash);
         Some((Token::EscUnknown, Some("unsupported string escape")))
     }
+}
+
+#[inline]
+fn is_allowed_escape_ws(ch: char, inline_only: bool) -> bool {
+    is_escape_whitespace(ch) && (!inline_only || !matches!(ch, '\r' | '\n'))
 }
 
 #[inline]

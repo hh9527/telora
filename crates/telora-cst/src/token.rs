@@ -81,6 +81,15 @@ pub enum Token {
     EscUnknown,
     EscUnterminated,
     InterpolationStart,
+    MultiStringStart,
+    MultiStringEnd,
+    MultiConcatStart,
+    MultiConcatEnd,
+    MultiRawStringStart,
+    MultiRawStringEnd,
+    MultiBytesStart,
+    MultiBytesEnd,
+    LinePrefix,
     Placeholder,
     IndexedPlaceholder,
     Identifier,
@@ -227,6 +236,21 @@ impl Token {
                     out.extend(core::iter::repeat_n('#', len.saturating_sub(1)));
                 }
             }
+            Token::MultiStringStart => out.push_str("\"\"\""),
+            Token::MultiStringEnd | Token::MultiRawStringEnd | Token::MultiBytesEnd => {
+                if len > 0 {
+                    out.push_str("\"\"\"");
+                }
+            }
+            Token::MultiConcatStart => out.push_str("```"),
+            Token::MultiConcatEnd => {
+                if len > 0 {
+                    out.push_str("```");
+                }
+            }
+            Token::MultiRawStringStart => out.push_str("r\"\"\""),
+            Token::MultiBytesStart => out.push_str("b\"\"\""),
+            Token::LinePrefix => out.push_str(if len >= 2 { "| " } else { "|" }),
             Token::EscUnknown | Token::EscUnterminated => out.push('\\'),
             Token::EOF
             | Token::Int

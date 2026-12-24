@@ -19,62 +19,146 @@ impl Lower<'_> {
             ));
         }
         let mut parts = vec![];
-        for component in self.string_components(text) {
-            if self.rule(component) == Some(Rule::Interpolation) {
-                self.needs_display.set(true);
-                let expression = self.first_expression(component)?;
-                let receiver = self.synthetic(
-                    Role::Receiver,
-                    expression,
-                    HirKind::Variable("\0interpolation_display".into()),
-                    vec![],
-                );
-                let name =
-                    self.synthetic(Role::Name, expression, HirKind::Name("fmt".into()), vec![]);
-                let callee = self.synthetic(
-                    Role::Callee,
-                    expression,
-                    HirKind::Field,
-                    vec![receiver, name],
-                );
-                parts.push(self.synthetic(
-                    Role::Part,
-                    expression,
-                    HirKind::Call,
-                    vec![
-                        callee,
-                        Input::expr(Role::Argument, expression),
-                        self.synthetic(
-                            Role::Argument,
-                            expression,
-                            HirKind::Call,
-                            vec![self.synthetic(
-                                Role::Callee,
-                                expression,
-                                HirKind::Variable("\0interpolation_empty".into()),
+        if self.is_multiline_literal(text) {
+            let mut line_index = 0usize;
+            for child in self.cst.children(text) {
+                match self.cst.get(child) {
+                    Node::Token(Token::LinePrefix, _) => {
+                        if line_index > 0 {
+                            parts.push(self.synthetic(
+                                Role::Part,
+                                child,
+                                HirKind::String("\n".into()),
                                 vec![],
-                            )],
-                        ),
-                    ],
-                ));
-            } else {
-                parts.push(self.synthetic(
-                    Role::Part,
-                    component,
-                    HirKind::String(self.string_component(component)?),
-                    vec![],
-                ));
+                            ));
+                        }
+                        line_index += 1;
+                    }
+                    Node::Rule(Rule::Interpolation, _) => {
+                        parts.push(self.interpolation_part(child)?);
+                    }
+                    Node::Token(
+                        Token::StringText
+                        | Token::EscChar
+                        | Token::EscAscii
+                        | Token::EscUnicode
+                        | Token::EscWhitespace,
+                        _,
+                    ) => {
+                        parts.push(self.synthetic(
+                            Role::Part,
+                            child,
+                            HirKind::String(self.string_component(child)?),
+                            vec![],
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for component in self.string_components(text) {
+                if self.rule(component) == Some(Rule::Interpolation) {
+                    parts.push(self.interpolation_part(component)?);
+                } else {
+                    parts.push(self.synthetic(
+                        Role::Part,
+                        component,
+                        HirKind::String(self.string_component(component)?),
+                        vec![],
+                    ));
+                }
             }
         }
         Ok(Shape::Node(HirKind::InterpolatedString, parts))
     }
 
+    fn interpolation_part(&self, component: NodeRef) -> Result<Input, ()> {
+        self.needs_display.set(true);
+        let expression = self.first_expression(component)?;
+        let receiver = self.synthetic(
+            Role::Receiver,
+            expression,
+            HirKind::Variable("\0interpolation_display".into()),
+            vec![],
+        );
+        let name = self.synthetic(Role::Name, expression, HirKind::Name("fmt".into()), vec![]);
+        let callee = self.synthetic(
+            Role::Callee,
+            expression,
+            HirKind::Field,
+            vec![receiver, name],
+        );
+        Ok(self.synthetic(
+            Role::Part,
+            expression,
+            HirKind::Call,
+            vec![
+                callee,
+                Input::expr(Role::Argument, expression),
+                self.synthetic(
+                    Role::Argument,
+                    expression,
+                    HirKind::Call,
+                    vec![self.synthetic(
+                        Role::Callee,
+                        expression,
+                        HirKind::Variable("\0interpolation_empty".into()),
+                        vec![],
+                    )],
+                ),
+            ],
+        ))
+    }
+
     pub(super) fn plain_string(&self, node: NodeRef) -> Result<String, ()> {
         let mut text = String::new();
+        if self.is_multiline_literal(node) {
+            let mut line_index = 0usize;
+            for child in self.cst.children(node) {
+                match self.cst.get(child) {
+                    Node::Token(Token::LinePrefix, _) => {
+                        if line_index > 0 {
+                            text.push('\n');
+                        }
+                        line_index += 1;
+                    }
+                    Node::Token(
+                        Token::StringText
+                        | Token::EscChar
+                        | Token::EscAscii
+                        | Token::EscUnicode
+                        | Token::EscWhitespace,
+                        _,
+                    ) => {
+                        text.push_str(&self.string_component(child)?);
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(text);
+        }
         for component in self.string_components(node) {
             text.push_str(&self.string_component(component)?);
         }
         Ok(text)
+    }
+
+    fn is_multiline_literal(&self, node: NodeRef) -> bool {
+        self.cst
+            .children(node)
+            .find_map(|child| match self.cst.get(child) {
+                Node::Token(tok, _) if !tok.is_trivia() => Some(tok),
+                _ => None,
+            })
+            .is_some_and(|tok| {
+                matches!(
+                    tok,
+                    Token::MultiStringStart
+                        | Token::MultiRawStringStart
+                        | Token::MultiConcatStart
+                        | Token::MultiBytesStart
+                )
+            })
     }
 
     pub(super) fn is_closed_string(&self, node: NodeRef) -> bool {
@@ -84,7 +168,13 @@ impl Lower<'_> {
             .is_some_and(|child| {
                 matches!(
                     self.cst.get(child),
-                    Node::Token(Token::StringEnd | Token::RawStringEnd, _)
+                    Node::Token(
+                        Token::StringEnd
+                            | Token::RawStringEnd
+                            | Token::MultiStringEnd
+                            | Token::MultiRawStringEnd,
+                        _
+                    )
                 ) && !self.cst.span(child).is_empty()
             })
     }
@@ -164,11 +254,18 @@ impl Lower<'_> {
 
     pub(super) fn bytes(&self, node: NodeRef) -> Result<Shape, ()> {
         let mut saw_start = false;
+        let mut line_index = 0usize;
         let mut output = Vec::new();
         for child in self.cst.children(node) {
             match self.cst.get(child) {
-                Node::Token(Token::BytesStart, _) => saw_start = true,
-                Node::Token(Token::BytesEnd, _) => {}
+                Node::Token(Token::BytesStart | Token::MultiBytesStart, _) => saw_start = true,
+                Node::Token(Token::LinePrefix, _) => {
+                    if line_index > 0 {
+                        output.push(b'\n');
+                    }
+                    line_index += 1;
+                }
+                Node::Token(Token::BytesEnd | Token::MultiBytesEnd, _) => {}
                 Node::Token(Token::StringText, _) => {
                     output.extend_from_slice(normalize_newlines(&self.text(child)).as_bytes());
                 }
@@ -186,7 +283,7 @@ impl Lower<'_> {
                     };
                     output.push(byte);
                 }
-                Node::Token(Token::EscUnknown | Token::EscUnterminated, _) => {}
+                Node::Token(Token::EscWhitespace | Token::EscUnknown | Token::EscUnterminated, _) => {}
                 _ => {}
             }
         }

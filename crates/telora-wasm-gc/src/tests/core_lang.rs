@@ -62,6 +62,34 @@ pub def answer: Bool =
         ),
         GcValue::Bool(true)
     );
+    assert_eq!(
+        eval_val(
+            r#"
+def name: String = "Ada";
+def s: String = """
+    | hi  \
+    |   \t\x41
+    """;
+def raw: String = r"""
+    | \d+ and """
+    """;
+def tmpl: String = ```
+    | hello \{name}
+    | ```ok```
+    ```;
+def b: Bytes = b"""
+    | ab  \
+    | cd
+    """;
+pub def answer: Bool =
+    s == "hi  \n  \tA"
+    && raw == "\\d+ and \"\"\""
+    && tmpl == "hello Ada\n```ok```"
+    && b == b"ab  \ncd";
+"#
+        ),
+        GcValue::Bool(true)
+    );
 }
 
 #[test]

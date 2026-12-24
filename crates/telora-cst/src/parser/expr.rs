@@ -478,7 +478,11 @@ impl Parser<'_> {
                         // Shorthand `{ name }`
                         self.builder.finish(); // DictField
                     }
-                } else if self.at(Token::StringStart) || self.at(Token::RawStringStart) {
+                } else if self.at(Token::StringStart)
+                    || self.at(Token::RawStringStart)
+                    || self.at(Token::MultiStringStart)
+                    || self.at(Token::MultiRawStringStart)
+                {
                     self.stack.push(Frame::DictFieldAfterStringKey);
                     self.stack.push(Frame::StringLiteral);
                 } else {
@@ -672,6 +676,25 @@ impl Parser<'_> {
                     self.builder.finish();
                     return;
                 }
+                if self.eat(Token::MultiStringStart) {
+                    while is_multi_content_token(self.current()) {
+                        self.bump();
+                    }
+                    self.eat(Token::MultiStringEnd);
+                    self.builder.finish();
+                    return;
+                }
+                if self.eat(Token::MultiRawStringStart) {
+                    while matches!(
+                        self.current(),
+                        Token::LinePrefix | Token::StringText | Token::Error
+                    ) {
+                        self.bump();
+                    }
+                    self.eat(Token::MultiRawStringEnd);
+                    self.builder.finish();
+                    return;
+                }
                 self.expect(Token::StringStart);
                 while is_string_content_token(self.current()) {
                     self.bump();
@@ -679,29 +702,34 @@ impl Parser<'_> {
                 self.eat(Token::StringEnd);
                 self.builder.finish();
             }
-            Frame::ConcatParts => {
+            Frame::ConcatParts { multi } => {
+                let end_tok = if multi {
+                    Token::MultiConcatEnd
+                } else {
+                    Token::ConcatEnd
+                };
                 loop {
-                    match self.current() {
-                        tok if is_string_content_token(tok) => {
-                            self.bump();
-                        }
-                        Token::InterpolationStart => {
-                            self.builder.start(Rule::Interpolation);
-                            self.bump(); // \{
-                            self.stack.push(Frame::ConcatParts);
-                            self.stack.push(Frame::ConcatInterpDone);
-                            self.stack.push(Frame::Expr { min_bp: 0 });
-                            return;
-                        }
-                        Token::ConcatEnd => {
-                            self.bump();
-                            self.builder.finish(); // ConcatExpression
-                            return;
-                        }
-                        _ => {
-                            self.builder.finish();
-                            return;
-                        }
+                    let cur = self.current();
+                    if if multi {
+                        is_multi_content_token(cur)
+                    } else {
+                        is_string_content_token(cur)
+                    } {
+                        self.bump();
+                    } else if cur == Token::InterpolationStart {
+                        self.builder.start(Rule::Interpolation);
+                        self.bump(); // \{
+                        self.stack.push(Frame::ConcatParts { multi });
+                        self.stack.push(Frame::ConcatInterpDone);
+                        self.stack.push(Frame::Expr { min_bp: 0 });
+                        return;
+                    } else if cur == end_tok {
+                        self.bump();
+                        self.builder.finish(); // ConcatExpression
+                        return;
+                    } else {
+                        self.builder.finish();
+                        return;
                     }
                 }
             }
@@ -739,7 +767,19 @@ impl Parser<'_> {
                 self.eat(Token::BytesEnd);
                 self.builder.finish();
             }
-            Token::StringStart | Token::RawStringStart => {
+            Token::MultiBytesStart => {
+                self.builder.start(Rule::BytesExpr);
+                self.bump(); // MultiBytesStart
+                while is_multi_content_token(self.current()) {
+                    self.bump();
+                }
+                self.eat(Token::MultiBytesEnd);
+                self.builder.finish();
+            }
+            Token::StringStart
+            | Token::RawStringStart
+            | Token::MultiStringStart
+            | Token::MultiRawStringStart => {
                 self.builder.start(Rule::StringExpr);
                 self.stack.push(Frame::Finish);
                 self.stack.push(Frame::StringLiteral);
@@ -749,7 +789,14 @@ impl Parser<'_> {
                 self.builder.start(Rule::ConcatExpression);
                 self.bump(); // `
                 self.stack.push(Frame::Finish); // StringExpr
-                self.stack.push(Frame::ConcatParts);
+                self.stack.push(Frame::ConcatParts { multi: false });
+            }
+            Token::MultiConcatStart => {
+                self.builder.start(Rule::StringExpr);
+                self.builder.start(Rule::ConcatExpression);
+                self.bump(); // ```
+                self.stack.push(Frame::Finish); // StringExpr
+                self.stack.push(Frame::ConcatParts { multi: true });
             }
             tok if tok == Token::Identifier || is_non_primary_keyword(tok) => {
                 if self.nth(1) == Token::Bang && self.nth(2) == Token::LParen {
@@ -908,4 +955,9 @@ fn is_string_content_token(tok: Token) -> bool {
             | Token::EscUnknown
             | Token::EscUnterminated
     )
+}
+
+#[inline]
+fn is_multi_content_token(tok: Token) -> bool {
+    matches!(tok, Token::LinePrefix | Token::Error) || is_string_content_token(tok)
 }

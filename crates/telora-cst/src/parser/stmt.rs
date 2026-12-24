@@ -626,7 +626,11 @@ impl Parser<'_> {
                     self.builder.finish(); // DataFormat
                     self.expect(Token::RParen);
                 }
-                if self.at(Token::StringStart) || self.at(Token::RawStringStart) {
+                if self.at(Token::StringStart)
+                    || self.at(Token::RawStringStart)
+                    || self.at(Token::MultiStringStart)
+                    || self.at(Token::MultiRawStringStart)
+                {
                     self.stack.push(Frame::DeclAfterColon); // ; + finish DataBinding
                     self.stack.push(Frame::Finish); // DataImport
                     self.stack.push(Frame::StringLiteral);

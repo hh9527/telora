@@ -66,7 +66,10 @@ impl Parser<'_> {
                     self.bump();
                     self.builder.finish();
                 }
-                Token::StringStart | Token::RawStringStart => {
+                Token::StringStart
+                | Token::RawStringStart
+                | Token::MultiStringStart
+                | Token::MultiRawStringStart => {
                     self.builder.start(Rule::StringPattern);
                     self.stack.push(Frame::Finish);
                     self.stack.push(Frame::StringLiteral);

@@ -356,3 +356,123 @@ fn unterminated_bytes_and_empty_pattern_let_recover_without_panic() {
     );
     let _ = lowered;
 }
+
+#[test]
+fn multiline_block_strings_lower_expected_values() {
+    let lower_string = |expr: &str| {
+        let src = format!("def x = {expr};");
+        let mut mir = Mir::default();
+        let source = mir.sources.add("test", &src);
+        let parsed = crate::syntax::telora::parse(source, &src);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "parse diags for {expr:?}: {:?}",
+            parsed.diagnostics
+        );
+        mir.modules.push(Module {
+            native: None,
+            name: "test".into(),
+            kind: ModuleKind::Source,
+            state: ModuleState::Unloaded,
+            imports: vec![],
+        });
+        let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+        assert!(
+            lowered.diagnostics.is_empty(),
+            "lower diags for {expr:?}: {:?}",
+            lowered.diagnostics
+        );
+        mir.hir
+            .iter()
+            .find_map(|n| match &n.kind {
+                HirKind::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected HirKind::String for {expr:?}: {}", mir.dump()))
+    };
+
+    assert_eq!(lower_string("\"\"\"\n\"\"\""), "");
+    assert_eq!(lower_string("\"\"\"\n|\n\"\"\""), "");
+    assert_eq!(lower_string("\"\"\"\n| a\n|   b\n\"\"\""), "a\n  b");
+    assert_eq!(lower_string("\"\"\"\n| a\n|\n\"\"\""), "a\n");
+    assert_eq!(lower_string("\"\"\"\n| a   \\\n| b\n\"\"\""), "a   \nb");
+    assert_eq!(lower_string("\"\"\"\n|    \\\n\"\"\""), "   ");
+    assert_eq!(
+        lower_string("\"\"\"\n| a\\t\\x41\\u{1F600}\n\"\"\""),
+        "a\tA😀"
+    );
+    assert_eq!(
+        lower_string("r\"\"\"\n| \\d+\n| \"\"\"\n\"\"\""),
+        "\\d+\n\"\"\""
+    );
+
+    // Multiline bytes literal preserves trailing whitespace before EOL `\`.
+    let bytes_src = "def x = b\"\"\"\n| hi  \\\n| there\n\"\"\";";
+    let mut mir = Mir::default();
+    let source = mir.sources.add("test", bytes_src);
+    let parsed = crate::syntax::telora::parse(source, bytes_src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    mir.modules.push(Module {
+        native: None,
+        name: "test".into(),
+        kind: ModuleKind::Source,
+        state: ModuleState::Unloaded,
+        imports: vec![],
+    });
+    let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+    assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+    let bytes_val = mir
+        .hir
+        .iter()
+        .find_map(|n| match &n.kind {
+            HirKind::Bytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("expected HirKind::Bytes");
+    assert_eq!(bytes_val, b"hi  \nthere");
+
+    // Multiline interpolated concat string produces exact parts.
+    let concat_src = "def x = ```\n| hi \\{x}\n| ```code```\n```;";
+    let mut mir = Mir::default();
+    let source = mir.sources.add("test", concat_src);
+    let parsed = crate::syntax::telora::parse(source, concat_src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    mir.modules.push(Module {
+        native: None,
+        name: "test".into(),
+        kind: ModuleKind::Source,
+        state: ModuleState::Unloaded,
+        imports: vec![],
+    });
+    let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+    assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+    let interp = mir
+        .hir
+        .iter()
+        .find(|n| matches!(n.kind, HirKind::InterpolatedString))
+        .expect("expected HirKind::InterpolatedString");
+    let parts: Vec<_> = interp
+        .children
+        .iter()
+        .filter(|e| e.role == Role::Part)
+        .map(|e| &mir.hir[e.node.index()].kind)
+        .collect();
+    assert!(
+        matches!(parts.first(), Some(HirKind::String(s)) if s == "hi "),
+        "{parts:?}"
+    );
+    assert!(matches!(parts.get(1), Some(HirKind::Call)), "{parts:?}");
+    assert!(
+        matches!(parts.get(2), Some(HirKind::String(s)) if s == "\n"),
+        "{parts:?}"
+    );
+    assert!(
+        matches!(parts.get(3), Some(HirKind::String(s)) if s == "```code```"),
+        "{parts:?}"
+    );
+
+    // Formatter round-trips multiline block strings verbatim.
+    let fmt_src = "pub def s: String = \"\"\"\n    | hello   \\\n    | world\n    \"\"\";\n";
+    let formatted = crate::source_format::format(fmt_src, 100).expect("format multiline");
+    assert_eq!(formatted, fmt_src);
+}
