@@ -1,8 +1,9 @@
 //! Execution plan and MIR inspection helpers for JS codegen.
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
-    ExecutionRoot, GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ResolveState, Role,
-    SealedExecutable, SymbolId, TypeId, TypeState, ValueMaterialization,
+    EvidenceNode, ExecutionRoot, GenericInstanceId, HirId, HirKind, MemberSelection, Mir,
+    ResolveState, Role, SealedExecutable, SymbolId, TypeConstructor as T, TypeId, TypeState,
+    ValueMaterialization,
 };
 use telora_core::syntax::kinds::BindingKind;
 
@@ -112,6 +113,8 @@ pub struct JsPlan {
     pub globals: BTreeMap<SymbolId, JsKey>,
     pub instances: BTreeMap<GenericInstanceId, JsKey>,
     pub local_instances: BTreeSet<GenericInstanceId>,
+    pub regex_parsers: BTreeMap<usize, JsKey>,
+    pub parser_evidence: BTreeMap<TypeId, usize>,
     pub checks: BTreeMap<usize, JsKey>,
 }
 
@@ -126,7 +129,17 @@ impl JsPlan {
         let mut globals = BTreeMap::new();
         let mut instances = BTreeMap::new();
         let mut local_instances = BTreeSet::new();
+        let mut regex_parsers = BTreeMap::new();
+        let mut parser_evidence = BTreeMap::new();
         let mut checks = BTreeMap::new();
+
+        if let Some(sym) = find_trait_symbol(mir, "FromStr", 27) {
+            for (idx, ev) in mir.evidence.iter().enumerate() {
+                if is_trait_evidence(mir, sym, ev) {
+                    parser_evidence.insert(ev.subject, idx);
+                }
+            }
+        }
 
         for &(export_name, executable) in exports {
             if !std::ptr::eq(executable.sealed_mir().mir(), mir) {
@@ -187,6 +200,17 @@ impl JsPlan {
                 }
             }
 
+            for &index in executable.regex_parsers() {
+                let parser = &mir.regex_parsers[index];
+                regex_parsers.insert(
+                    index,
+                    JsKey {
+                        node: parser.regex_expr,
+                        instance: parser.instance,
+                    },
+                );
+            }
+
             for &index in executable.checks() {
                 let check = &mir.construction_checks[index];
                 let key = JsKey {
@@ -205,7 +229,47 @@ impl JsPlan {
             globals,
             instances,
             local_instances,
+            regex_parsers,
+            parser_evidence,
             checks,
         })
     }
+}
+
+fn find_trait_symbol(mir: &Mir, name: &str, module_id: u32) -> Option<SymbolId> {
+    mir.types.iter().find_map(|ty| {
+        let T::Nominal(sym) = ty.constructor else {
+            return None;
+        };
+        let def = &mir.symbols[sym.index()];
+        (def.name == name
+            && def.module.is_some_and(|m| {
+                mir.modules[m.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.id == module_id)
+            }))
+        .then_some(sym)
+    })
+}
+
+fn is_trait_evidence(mir: &Mir, sym: SymbolId, ev: &EvidenceNode) -> bool {
+    let bound = &mir.types[ev.bound.index()];
+    if bound.constructor != T::Meta || bound.arguments.len() != 1 {
+        return false;
+    }
+    let raw = &mir.types[bound.arguments[0].index()];
+    raw.constructor == T::Nominal(sym) && raw.arguments == [ev.subject]
+}
+
+pub fn regex_fallback(mir: &Mir, evidence: usize) -> bool {
+    let Some(sym) = mir.evidence[evidence].implementation else {
+        return false;
+    };
+    mir.symbols[sym.index()].module.is_some_and(|m| {
+        mir.modules[m.index()]
+            .native
+            .as_ref()
+            .is_some_and(|n| n.id == 19)
+    })
 }

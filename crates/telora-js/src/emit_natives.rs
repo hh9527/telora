@@ -36,8 +36,28 @@ impl Emitter<'_> {
             (17, "parse_raw") => Ok(
                 "(_t, _s) => { try { return { tag: \"Ok\", value: __jsonToValue(JSON.parse(_s)) }; } catch (_e) { return { tag: \"Err\", value: { __blame: \"<json string>: \" + String(_e && _e.message || _e) } }; } }".into()
             ),
-            (19, "compile") => Ok("(_p) => { try { return new RegExp(_p); } catch (_e) { __fail(_e && _e.message || _e); } }".into()),
+            (19, "compile") => {
+                self.needs_regex = true;
+                Ok("(_p) => __compileRegex(_p)".into())
+            }
             (19, "is_match") => Ok("(_r, _s) => _r.test(_s)".into()),
+            (27, "parse_with") => {
+                let target = self.mir.types[param_tys[0].index()].arguments[0];
+                let err_ty = self.layout.info(output).variant_payloads[0];
+                let parse_fn = self.ensure_parser(target)?;
+                let err_expr = match err_ty {
+                    Some(t)
+                        if self.mir.types[t.index()].constructor
+                            != telora_core::mir::TypeConstructor::String =>
+                    {
+                        "{ message: _r.error }"
+                    }
+                    _ => "_r.error",
+                };
+                Ok(format!(
+                    "(_t, _s) => {{ const _r = {parse_fn}(_s, \"$\"); return _r.ok ? {{ tag: \"Ok\", value: _r.value }} : {{ tag: \"Err\", value: {err_expr} }}; }}"
+                ))
+            }
             (20, _) => self.native_fmt(name),
             (26, "build_time_active") => Ok("() => false".into()),
             (26, "publish_service_metadata" | "publish_build_information") => Ok("(_a, _b) => true".into()),

@@ -1437,8 +1437,9 @@ pub def answer: Value = {
     let r2 = Array(String)::empty().is_empty() && ["a", "b"].join("-") == "a-b";
     let r3 = [[1, 2], [3]].concat() == [1, 2, 3];
     let r4 = "a,b,c".split(",").join("|") == "a|b|c";
-    # Note: native (27, "parse_with") is not yet implemented in telora-js; covered in telora-core & WasmGC.
-    let r5 = "hello".starts_with("he") && "hello".replace("l", "x") == "hexxo";
+    let r5 = "42".parse@[Int]().unwrap_or(0) == 42
+        && "hello".starts_with("he")
+        && "hello".replace("l", "x") == "hexxo";
     let r6 = Some(20).map(fn(x) { x + 1 }).unwrap_or(0) == 21 && None.ty!(Option(Int)).is_none();
     let r7 = Ok(10).ty!(Result(Int, String)).map(fn(x) { x * 2 }).unwrap_or(0) == 20
         && Err("e").ty!(Result(Int, String)).is_err();
@@ -1446,6 +1447,103 @@ pub def answer: Value = {
     let r9 = Dict(Int)::empty().insert("k", 9).length() == 1;
     let r10 = fmt::Fmt::empty().write_str("n=").write_int(7).render() == "n=7";
     if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 {
+        Value::True
+    } else {
+        Value::False
+    }
+};
+"#;
+    let out = eval_single_pure(src, "answer", None);
+    assert_eq!(out, serde_json::json!({ "tag": "True" }));
+}
+
+#[test]
+fn string_parse_from_str_regex_parse_by_and_checks_work_in_js() {
+    let src = r#"
+use std::codec as codec;
+use std::regex as regex;
+use std::string as string;
+use std::value::{ Value };
+
+@string::decode_by_parse
+@regex::parse_by(regex::compile(r"^(?P<host>[^:#]+):(?P<port>-?\d+)(?:#(?P<label>.*))?$"))
+@check(fn(value) {
+    if value.port > 0 { Ok(()) } else { Err(blame!("positive port required", value.port)) }
+})
+type Endpoint = struct {
+    host: String,
+    port: Int,
+    label: Option(String),
+};
+
+type Tag = struct { name: String };
+impl string::FromStr for Tag {
+    def from_str = fn(input) {
+        if input.starts_with("t:") {
+            Ok({ name: input.replace("t:", "") }.ty!(Self))
+        } else {
+            Err({ message: "must start with t:", value: input })
+        }
+    };
+};
+
+@regex::parse_by(regex::compile(r"^(?P<tag>[^@]+)@(?P<endpoint>.+)$"))
+type TaggedEndpoint = struct {
+    tag: Tag,
+    endpoint: Endpoint,
+};
+
+pub def answer: Value = {
+    let p_int_ok = string::parse@[Int]("42").unwrap_or(0) == 42
+        && "-7".parse@[Int]().unwrap_or(0) == -7
+        && " 42 ".parse@[Int]().is_err()
+        && "12x".parse@[Int]().is_err()
+        && "".parse@[Int]().is_err();
+    let p_float_ok = "3.5".parse@[Float]().unwrap_or(0.0) == 3.5
+        && "1e2".parse@[Float]().unwrap_or(0.0) == 100.0
+        && "NaN".parse@[Float]().is_err()
+        && "Infinity".parse@[Float]().is_err()
+        && " 1.0 ".parse@[Float]().is_err();
+    let p_str_ok = "abc".parse@[String]().unwrap_or("") == "abc";
+    let p_opt_ok = match "9".parse@[Option(Int)]() {
+        Ok(Some(9)) => True,
+        _ => False,
+    };
+
+    let ep_full = match "example.com:8080#main".parse@[Endpoint]() {
+        Ok(ep) => ep.host == "example.com" && ep.port == 8080 && ep.label == Some("main"),
+        Err(_) => False,
+    };
+    let ep_no_label = match "localhost:443".parse@[Endpoint]() {
+        Ok(ep) => ep.host == "localhost" && ep.port == 443 && ep.label.is_none(),
+        Err(_) => False,
+    };
+    let ep_bad_regex = "not-an-endpoint".parse@[Endpoint]().is_err();
+    let ep_bad_check = "localhost:0".parse@[Endpoint]().is_err();
+
+    let tag_ok = match "t:prod".parse@[Tag]() {
+        Ok(t) => t.name == "prod",
+        Err(_) => False,
+    };
+    let tag_err = "prod".parse@[Tag]().is_err();
+
+    let nested_ok = match "t:api@db:5432#ro".parse@[TaggedEndpoint]() {
+        Ok(te) => te.tag.name == "api" && te.endpoint.host == "db" && te.endpoint.port == 5432 && te.endpoint.label == Some("ro"),
+        Err(_) => False,
+    };
+    let nested_err = "api@db:5432".parse@[TaggedEndpoint]().is_err();
+
+    let codec_ok = match codec::decode@[Endpoint](Value::String("a.test:9000")) {
+        Ok(ep) => ep.host == "a.test" && ep.port == 9000 && ep.label.is_none(),
+        Err(_) => False,
+    };
+    let codec_err = codec::decode@[Endpoint](Value::String("a.test:-1")).is_err();
+
+    if p_int_ok && p_float_ok && p_str_ok && p_opt_ok
+        && ep_full && ep_no_label && ep_bad_regex && ep_bad_check
+        && tag_ok && tag_err && nested_ok && nested_err
+        && codec_ok && codec_err
+    {
         Value::True
     } else {
         Value::False
