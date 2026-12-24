@@ -1,6 +1,6 @@
 # RFC 0327：Rust 风格固有 impl、方法调用语法与统一 Trait/Impl 声明语法
 
-- 状态：Implemented on branch（Phases 1–5 已在 `feat/rfc-0327-inherent-impl-methods` 完成并验证；待外部 `lab-ontology` 迁移验收与合入 `main`）
+- 状态：Implemented（已合入 `main`）
 - 日期：2026-12-24
 - 分支：`feat/rfc-0327-inherent-impl-methods`
 - 基线与依赖：`docs/design/LANGUAGE.md`（§6.4）、`docs/design/IMPLEMENTATION.md`、RFC 0017、RFC 0307、RFC 0323
