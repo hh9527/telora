@@ -159,9 +159,9 @@ AutoImplOutput = {
 
 得益于 Stage 0 与 Stage 1 彻底切断堆共享与函数表绑定：
 - **输入摘要缓存**：同一 `(plugin_digest, input_digest)` 直接复用已生成的 `AutoImplOutput`，避免全量重复展开；
-- **消除热路径冗余 `ROOTS_SET`**：在 [emit.rs](file:///opt/userhome/h00629578/ws2/telora/crates/telora-wasm/src/emit.rs) 追踪真正发布过 root 的局部槽位，跳过纯标量/`i64` 局部槽复用时的 `root_clear` 与无 GC 引用类型的 `ROOTS_SET`；
+- **消除热路径冗余 `ROOTS_SET`**：在 `crates/telora-wasm/src/emit.rs` 追踪真正发布过 root 的局部槽位，跳过纯标量/`i64` 局部槽复用时的 `root_clear` 与无 GC 引用类型的 `ROOTS_SET`；
 - **Stage 0 独立 GC 阈值**：构建期/Stage 0 会话以较大初始阈值（如 `4~16 MiB`）启动，大幅减少冷启动频繁全扫；
-- **替换 GC 标记数据结构**：将 [gc_mark.rs](file:///opt/userhome/h00629578/ws2/telora/crates/telora-wasm/rt/gc_mark.rs) 的 4 棵 `BTreeSet` 与 [direct_heap.rs](file:///opt/userhome/h00629578/ws2/telora/crates/telora-wasm-shared/src/direct_heap.rs) 的全量 `sort_unstable_by_key` + `partition_point` 改造为前置对象头 $O(1)$ mark bit，显著压低单次 GC 停顿；
+- **替换 GC 标记数据结构**：将 `crates/telora-wasm/rt/gc_mark.rs` 的 4 棵 `BTreeSet` 与 `crates/telora-wasm-shared/src/direct_heap.rs` 的全量 `sort_unstable_by_key` + `partition_point` 改造为前置对象头 $O(1)$ mark bit，显著压低单次 GC 停顿；
 - 长期架构上，纯数据边界允许编译器 Host 侧为 Stage 0 插件独立切换更高速的执行后端，同时保持 `telora-run` 仅依赖纯 `wasmi`。
 
 ## 放弃或延后的备选方案

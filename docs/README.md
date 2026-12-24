@@ -43,10 +43,10 @@ Host 和 tooling。专题文档细化 `LANGUAGE.md` 或 `IMPLEMENTATION.md`，�
 
 - 类型由 MIR 静态求解；.type 只把已确定类型投影为值，不反向推导类型。
 - 类型族和泛型函数模板是静态声明；执行图中的实例必须具体化。
-- Value 是明确的 enum，Dyn 是显式存在封装，二者都不是 Unknown。
-- property 的存在关系在静态阶段确定，payload 与顶层值在执行阶段计算。
+- `Value` 是明确的 enum，不是 Unknown；运行时反射已移除，元编程由编译期 Stage 0 `std/meta` 完成。
+- `@meta::auto_impl`、`@meta::type_fn`、`@meta::staged_fn` 在编译期 Stage 0 执行；顶层值在初始化阶段计算。
 - 来源指向值产生处或转发的原值；报告规则位置属于实际报告宏。
-- 当前执行后端为 Wasm/wasmi，堆生命周期与源码类型语义分别描述。
+- 当前主执行后端为 WasmGC + Wasmtime（`Collector::Copying`），并支持通过 `telora-js` 编译为 ES Module；运行期堆生命周期与源码类型语义分别描述。
 
 “SSOT”不表示一份文件包含所有细节，而是每类事实只有一个明确的权威入口。总览与
 专题文档可以形成层次，但不能互相给出不兼容的定义。

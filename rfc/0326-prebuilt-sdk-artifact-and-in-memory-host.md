@@ -1,7 +1,7 @@
 # RFC 0326: 预构建 SDK 制品 (`sdk.wasm`) 与纯内存 `SdkHost`
 
 - **状态**: 草案与 Phase C 实现
-- **关联**: [RFC 0325](file:///opt/userhome/h00629578/ws2/telora/rfc/0325-staged-type-computation-abi.md)
+- **关联**: [RFC 0325](0325-staged-type-computation-abi.md)
 
 ## 背景与目标
 
@@ -42,7 +42,7 @@ pub type from = meta::StagedFn;
 ```
 
 - **本地绑定（`StagedRuntimeTarget::Local(SymbolId)`）**：同包编译或构建 `--sdk` 时绑定至本地 `def` 闭包。
-- **外部绑定（`StagedRuntimeTarget::External(String)`）**：下游脚本检查与编译期无需本地实现函数，类型求解与冻结 `plan` 后，WasmGC 代码生成发出 `telora_host::sdk_staged_call(op_name, plan, args, loc)` 宿主导入调用，随后对返回值执行 `Special::Decode(Value, result_type)`。
+- **外部绑定（`StagedRuntimeTarget::External(String)`）**：下游脚本检查与编译期无需本地实现函数，类型求解与冻结 `plan` 后，WasmGC 代码生成在编译期将 `plan` 预序列化为 UTF-8 JSON 字节常量，并把实参直接流式写入 `TY_JSON_BUF`（跳过中间 `Value` 构造与宿主 `stringify_value_ref`），发出 `telora_host::sdk_staged_call(op_arr, op_start, op_len, plan_arr, plan_start, plan_len, args_arr, args_start, args_len, loc)` 宿主导入调用（常驻热 SDK 实例仍通过 `__telora_sdk_call` 接收解码后的 `Value`），随后对返回字节解析出的 `Value` 执行 `Special::Decode(Value, result_type)`。
 
 ---
 

@@ -20,7 +20,7 @@
 
 ## Step 0 PoC 实测结论
 
-已新增最小验证 crate [telora-wasm-gc](file:///opt/userhome/h00629578/ws2/telora/crates/telora-wasm-gc/Cargo.toml)（基于 `wasmtime 51.0.1`，开启 `cranelift`, `gc`, `gc-copying`, `runtime`, `std`；`wasm-encoder 0.259`），同时开启：
+已新增最小验证 crate [telora-wasm-gc](../crates/telora-wasm-gc/Cargo.toml)（基于 `wasmtime 51.0.1`，开启 `cranelift`, `gc`, `gc-copying`, `runtime`, `std`；`wasm-encoder 0.259`），同时开启：
 - `Config::wasm_gc(true)`、`Config::wasm_function_references(true)`、`Config::wasm_tail_call(true)`
 - `Config::consume_fuel(true)`
 - `Config::collector(Collector::Copying)`

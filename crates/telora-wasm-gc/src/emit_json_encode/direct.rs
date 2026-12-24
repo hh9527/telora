@@ -1,5 +1,5 @@
-//! Direct typed JSON encoder `Special::JsonEncodeDirect(TypeId)` (L2),
-//! call-site fusion matcher, and `Special::JsonSink` exit specialization (L3).
+//! Direct typed JSON encoder `Special::JsonEncodeDirect(TypeId)` (L2)
+//! and call-site fusion matcher for `json::stringify(codec::encode(..))`.
 use super::buffer::{INITIAL_JSON_BUF_CAP, extract_value_json_encode_types};
 use crate::{
     codegen::GLOBAL_CALL_DEPTH,

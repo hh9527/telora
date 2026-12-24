@@ -465,20 +465,16 @@ let value = some(7);
 身份。已经产生的 Dict 或另一个声明类型的值，不能只因结构相同而在后续标注、
 参数或返回值边界被重新标记；应在字面量的产生点给出声明契约。
 
-静态标注、Dyn 投影与 codec 解码是不同边界：
+静态标注与 codec 解码是不同边界（早期运行期 `std::dyn` 已移除）：
 
 ```telora
 let empty = [].ty!(Array(Int));
 let truth = True::ty!(Bool);
-
-use std::dyn as dyn;
-let package = dyn::pack(Int.type, 42);
-let projected: Option(Int) = dyn::project@[Int](package);
 ```
 
 `ty!` 为表达式提供静态目标类型，无法证明时编译失败。它不是运行时转换。
-Dyn 投影比较打包类型与目标的精确 TypeId，相同才返回 Some，不按结构重标记值。
-外部 Value 到业务类型使用 `codec::decode@[Target](value)`；数值和文本转换
+外部 `Value` 到业务类型使用 `codec::decode@[Target](value)`（文本使用 `json::decode@[Target](text)`）；
+正向编码使用 `codec::encode(value)` 或直接输出 JSON 文本的 `json::encode(value)`；数值和文本转换
 使用各自的显式库函数。语言不提供 `cast!`。
 
 ```telora
@@ -706,14 +702,16 @@ let raw = json::parse("{\"subject\":\"orders\",\"limit\":20}").unwrap!();
 let query: Query = codec::decode@[Query](raw).unwrap!();
 let encoded: Value = codec::encode(query);
 let compact: String = json::stringify(encoded);
+let direct: String = json::encode(query);
 let pretty: String = encoded |> json::stringify_pretty(2);
 ```
 
-也可以用 `json::decode@[Query](text)` 直接把 JSON 文本解码成 `Query`。两条路径的
-区别是边界位置：`json::parse` 只解析文本并返回 Value；`codec::decode` 对已经存在的
+也可以用 `json::decode@[Query](text)` 直接把 JSON 文本解码成 `Query`，或用
+`json::encode(query)` 直接把有类型值编码为紧凑 JSON 文本（跳过中间 `Value` 构造）。
+`json::stringify(codec::encode(query))` 在 WasmGC 与 JS 后端也会自动融合直写。
+`json::parse` 只解析文本并返回 Value；`codec::decode` 对已经存在的
 Value 施加类型契约。`codec::encode` 从实参的静态类型选择 `Encode` 实现并返回 Value；
-只有需要 JSON 文本边界时才调用 `json::stringify` 或
-`json::stringify_pretty`。`yaml.parse` 和 `toml.parse` 同样返回
+`yaml::parse` 和 `toml::parse` 同样返回
 `Result(Value, codec::BlameError)`。`codec::decode` 和 `json::decode` 返回
 `Result(A, codec::BlameError)`；错误为不可观察的 native 对象，保留消息和失败值的来源。
 解码试探失败可以作为普通 Result 继续处理。需要产生诊断时使用
@@ -763,96 +761,17 @@ property TypeId 查询同一份已初始化数据。字段和 variant property �
 canonical member index 和 property TypeId 安全存取。当前 JSON API 在类型层提供
 `rename_all` 和 `untagged`；member 表示定制在领域模型或显式 codec 层表达。
 
-### 自定义 typed property 与静态能力
+### 编译期元编程（`std::meta`）
 
-Property carrier 必须是无类型参数的具名 Struct/Enum，并用 `@property` 声明允许的
-owner。参数是内建具名枚举 `PropertyTarget` 的值，支持成员引用、别名和工具阶段
-可求值的表达式。其成员 `Type`、`StructType`、`EnumType`、`Member`、`Field` 和
-`Variant` 可以通过多个 `@property` 标记组合；
-provider 接收 owner context 与同 key 的前一个值。多个同类型 decorator 按源码顺序
-fold，因此一个 property 可以由多个局部标注逐步构成：
+早期运行期反射接口 `std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`
+以及 `interpreter!` 已从语言中移除。当前的扩展与类型派生统一在编译期 Stage 0 通过 `std::meta` 完成：
 
-```telora
-use std::array as array;
-use std::string as string;
-use std::type_desc::{ TypeDesc };
-use std::type_property as type_property;
-use std::type_property::{ FieldPropertyCtx };
+- `@meta::auto_impl("crate/mod:fn")`：为具名类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
+- `@meta::type_fn("crate/mod:fn"[, vocab])`：在编译期接收 `TypeData` 与常量值并返回结果类型（可包含内核匿名 `Record`）。
+- `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：在编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（支持本地函数与预构建 `sdk.wasm` 的外部 `sdk_staged_call`）。
+- `@meta::indexed`：允许为名义类型附加零运行期开销的规范化数据索引。
 
-@property(PropertyTarget::Field)
-type Labels = struct { values: Array(String) };
-
-@property(PropertyTarget::Type)
-type Summary = struct { first_field_labels: Array(String) };
-
-def label: Fn(String) -> Fn(FieldPropertyCtx, Option(Labels)) -> Labels = fn(value) {
-    fn(ctx, previous) {
-        let values = match previous {
-            Some(labels) => array::push(labels.values, value),
-            None => [value],
-        };
-        let result: Labels = { values };
-        result
-    }
-};
-
-def summarize: Fn(TypeDesc, Option(Summary)) -> Summary = fn(target, previous) {
-    let values = match type_property::get_field_prop(target, 0, Labels.type) {
-        Some(labels) => labels.values,
-        None => [],
-    };
-    let result: Summary = { first_field_labels: values };
-    result
-};
-
-@summarize
-type User = struct {
-    @label("identity")
-    @label("public")
-    id: Int,
-    name: String,
-};
-```
-
-Field/Variant provider 分别接收 `FieldPropertyCtx` / `VariantPropertyCtx`，其中包含
-owner Type、canonical member index、name 和 member type/payload。所有 member
-property 完成后才执行 type provider，所以 `summarize` 可以读取封闭的 member
-结果。同一 property 链只在完整计算成功后就绪；初始化失败阻止对外发布。
-
-`Property(P)` 的静态证明不会执行 provider。当前进入执行制品的具体 property 会作为
-初始化根，在 service 发布前求值；查询时复用结果，而不是在请求中首次运行 provider。
-初始化后的回收保守保留所有已就绪的 property 结果，并未按后续查询范围精确裁剪。
-
-显式反射使用 `get_type_prop`、`get_field_prop` 和 `get_variant_prop`，返回
-`Option(P)`。当 API 要求 imported property 必须存在时，使用静态 `Property(P)`
-bound；MIR 证明声明关系，运行时读取对应的 property 结果，不重新选择 impl：
-
-```telora
-use std::fmt as fmt;
-
-trait Describe {
-    describe: Fn(Self) -> String,
-};
-
-impl(T: Property(fmt::DisplayBy)) Describe for T {
-    describe: fn(value) {
-        fmt::render(fmt::display(T.type, value))
-    },
-};
-
-def describe: for(T: Describe) Fn(T) -> String = fn(value) {
-    Describe::describe(value)
-};
-```
-
-`impl(T: Bound) Trait for Target` 中的参数属于 impl 声明；具名泛型函数的契约仍写作
-`for(T) Fn(T) -> ...`。Trait 的实现选择在 MIR 中完成，生成代码直接消费封闭证据，不产生 trait object，
-也不做运行期 implementation search。精确 impl 优先于满足约束的 property blanket impl；重复或
-无优先级的重叠 impl 会被 coherence 检查拒绝。
-
-Property payload 是普通有类型值，也可以包含普通 closure。closure 随 property root
-在初始化与回收时作为根保留，保持函数身份、封闭代码引用和完整捕获图。适合把 TypeDesc/member property 的一次性解释结果准备为运行期 closure；
-不要在每次业务调用中重新枚举 metadata 或 property registry。
+Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325` 和 `RFC 0326`。
 
 JSON/TOML/YAML 文件可以由 `data` 声明挂载。静态阶段只建立 `Value` 接口；类型闭合后、
 初始化前才读取并解析内容。它们不授予程序文件 IO 能力：
@@ -1087,7 +1006,7 @@ SQL；仍应保持 `{ sql, bindings }` 的参数绑定边界。
 ```telora
 use std::fmt as fmt;
 
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 type Endpoint = struct { host: String, port: Int };
 
 def endpoint_text: Fn(Endpoint) -> String = fn(endpoint) {
@@ -1269,7 +1188,7 @@ my-crate/model   -> <crate>/src/model.telora
 plan-lib/types     -> <plan-lib>/src/types.telora
 ```
 
-模块公开带 `@service::collection` 的 MainService struct，其字段类型实现
+模块公开带 `@service::ServiceCollection` 的 MainService struct，其字段类型实现
 `std::transform_service::TransformService` 的 init 与 transform。MIR 封闭所有方法实例；
 Host 准备声明的来源并初始化各字段服务，run 处理一个带 method/input 的 stdin JSON，
 `run --serve URI` 通过 JSONL 或 HTTP 处理请求。每次调用从同一初始化状态开始，服务间隙 reset；fuel/memory 配额只
@@ -1317,23 +1236,7 @@ pub def answer: Fn(Int) -> Int = build::stage(
 
 两段函数都在构建期间执行，返回的查询函数才是运行期入口。`runtime` 可包含类型、
 闭包和对象关系；`information` 必须能编码为 JSON，供外部工具从 Wasm 字节直接读取。
-普通运行环境不允许执行 `stage`。目前普通函数通过 Rust `StagedBuild`／
-`staged_build::load` API 发布和加载；Service 模型使用 `telora build <module> --staged -o model.wasm`。
-后者不接受运行期源声明或 `--source`，不能与 `--snapshot` 混用。声明的数据模块须先打包为构建输入。
-
-### 类型信息缓存
-
-`std::type_memorizer` 提供以精确类型身份索引的 `TypeMemorizer(R)`。构造时固定计算函数，使用 `computed_with_type` 查询：
-
-```telora
-use std::type_memorizer as memo;
-use std::type_desc as td;
-
-def names: memo::TypeMemorizer(Option(String)) = memo::type_memorizer(td::name);
-def inspect: Fn(Type) -> Option(String) = fn(ty) { memo::computed_with_type(names, ty) };
-```
-
-每个实例独立缓存成功结果，内部槽位、命中和数量没有公开接口。查询闭包只暴露 Type → R 的行为，计算函数应只依赖类型及不可变捕获值。同一 key 的递归计算报告循环依赖；语言失败不缓存。缓存由闭包可达性管理，可用于构建期，也可显式保留在运行程序中。实现首版为封闭类型空间分配稠密槽位，查询成本固定，存储成本随类型空间和结果槽宽增长。
+普通运行环境不允许执行 `stage`。当前 WasmGC 构建中 `--staged` 与 `--snapshot` 暂缓支持；预构建 SDK 制品请使用 `telora build --sdk <module> -o sdk.wasm`。
 
 ### 惰性共享 pipeline
 

@@ -112,7 +112,7 @@ binary64 值的最短十进制文本，不受 locale 影响。该表示保留负
 ```telora
 use std::fmt as fmt;
 
-@fmt::display_by("{host}:{port}")
+@fmt::Display::by("{host}:{port}")
 type Endpoint = struct { host: String, port: Int };
 
 def endpoint_text: Fn(Endpoint) -> String = fn(endpoint) {
@@ -683,12 +683,9 @@ impl Display for Endpoint {
     },
 };
 
-impl(T: Property(DisplayBy)) Display for T {
-    fmt: fn(value, f) {
-        let property = type_property::evidence(T.type, DisplayBy.type);
-        property.fmt(dyn::pack(T.type, value), f)
-    },
-};
+# 当前通过 Stage 0 `@meta::auto_impl` 生成 Display 实现，或使用 `@fmt::Display::by` 模板：
+@fmt::Display::by("{host}:{port}")
+type Endpoint = struct { host: String, port: Int };
 
 def render: for(T: Display) Fn(T) -> String = fn(value) {
     fmt::render(Display::fmt(value, fmt::empty()))
@@ -726,13 +723,11 @@ type。
 ```text
 Type       任意有效 TypeMetadata 值的静态类型
 TypeOf(A)  精确证明某个元数据描述 A
-TypeDesc   用户态解释器观察的擦除后 descriptor 视图
 ```
 
-`TypeDesc` 在这里表示公开观察模型，不是与 `Type` 并列的可构造静态类型。当前
-`std/type_desc` observer 接受 `Type` 值，并通过 kind、children 和 resolve 等操作
-暴露规范 descriptor 视图。声明类型以 `TypeDescKind::Ref` 暴露，通过 `resolve` 获得其结构 descriptor；
-property 由独立的 property registry 按目标与 property 类型查询。
+早期设计中的运行期反射模块 `std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`
+以及 `interpreter!` 均已移除。当前的编译期类型观察与代码生成由 Stage 0 `std/meta` 协议承担：
+`@meta::auto_impl`、`@meta::type_fn`、`@meta::staged_fn` 和 `@meta::indexed`。
 
 类型构造及其显式元数据投影：
 
@@ -742,9 +737,7 @@ Array(String).type
 Option(String).type
 ```
 
-函数类型的 descriptor kind 是 `TypeDescKind::Func`。当前运行时反射把它视为叶节点，
-`type-desc.children` 返回空数组；完整签名在 MIR 中存在，但此 API 不公开参数和返回类型。`dyn::kind` 对函数值返回 `ValueKind::Func`；
-对装箱的元数据值返回 Type 分类，不能把“函数值”与“描述函数的元数据”混为一谈。`Function` 不具有语言保留意义，可以作为普通领域标识符使用。
+`Function` 不具有语言保留意义，可以作为普通领域标识符使用。
 
 `let` / `def` 绑定数据，`type` 绑定类型。类型角色由解析后的声明身份和模块接口决定，
 不依赖大小写或运行时 `TypeOf` 内容。`pub use self::{T};` 保留类型身份；公开 `T.type`
@@ -797,9 +790,7 @@ def next: Window = first <~ { offset: 10 };
 需要外部授权、关系图或最终排序信息的规则仍由掌握这些信息的函数检查，不能仅凭
 局部对象的字段完成。校验器返回 `Err(blame!(...))` 可保留具体字段的输入来源。
 
-装饰器名称也遵循普通 resolve 规则。例如 `use std::type_property as property;`
-会遮蔽 prelude 的 `property` 函数；需要同时使用时可显式导入
-`use std::prelude as prelude;`，并写 `@prelude::property(...)`。
+装饰器名称遵循普通 resolve 规则。早期 `std::type_property` 模块已移除；需要自定义编译期展开时使用 `std::meta`（`@meta::auto_impl` / `@meta::attr`）。
 
 `type A = struct(B);` 声明单元素具名 tuple（newtype），具有独立的 nominal
 identity。`a.0` 返回 B，并保留载荷的类型身份和来源；其他位置索引不成立。
@@ -850,63 +841,15 @@ type Status = enum {
 `@struct` 和 `@enum` 也不是兼容语法。
 
 每个直接声明拥有由 provider module 与声明位置确定的私有身份。不同声明即使字段或
-variant 完全相同，也不是同一个类型；alias、`use` 和 `pub use` 则保留原身份。普通
-TypeMetadata 值、codec、`Dyn`、TypeDesc 和工具从同一份权威元数据图工作。
+variant 完全相同，也不是同一个类型；alias、`use` 和 `pub use` 则保留原身份。
 
-Decorator 只适用于没有类型参数的具名 Struct/Enum 声明及其直接字段/variant。
-Property carrier 本身也必须是具名 Struct/Enum，并用内建 capability 标记：
+当前元编程装饰器通过 `std::meta` 在 Stage 0 执行：
+- `@meta::auto_impl("crate/mod:fn")`：为目标类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
+- `@meta::type_fn("crate/mod:fn"[, vocab])`：把静态类型与常量数据交给 Stage 0，返回结果类型（支持内核匿名 `Record`）。
+- `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（本地函数或预构建 `sdk.wasm` 外部 `sdk_staged_call`）。
+- `@meta::indexed`：允许名义类型携带零运行期开销的规范化数据索引。
 
-```telora
-@property(PropertyTarget::Type)
-type DisplayBy = struct { template: String };
-
-def display_by: Fn(String) -> Fn(TypeDesc, Option(DisplayBy)) -> DisplayBy = fn(template) {
-    fn(target, previous) {
-        let property: DisplayBy = {template};
-        property
-    }
-};
-
-@display_by("{host}:{port}")
-type Endpoint = struct { host: String, port: Int };
-```
-
-`@property` 接收 `PropertyTarget` 表达式。其签名和类型由 MIR 检查；
-表达式的值在初始化执行时计算，不用于反向推导类型骨架。
-这个内建具名枚举包括 `Type`、`StructType`、`EnumType`、`Member`、`Field` 和 `Variant`；
-`Type`/`Member` 分别覆盖两类 type/member owner，多个标记按位合并。系统先封闭
-`Endpoint` 的 TypeId、TypeMetadata 和 canonical member index，再执行 provider，并以
-`Ty(Endpoint, DisplayBy)` 发布结果。provider 从只读 context 计算 property value，
-property registry 与目标 descriptor 独立；这个执行模型保持目标结构与身份稳定。
-Field/Variant 使用 owner
-TypeId、按 member name 排序得到的
-零基 canonical index 和 property TypeId 作为键。Decorator 的当前适用范围是具名
-Struct/Enum 及其直接 member。
-
-同 key 的多个 provider 接受 `Option(previous)` 并按词法顺序 fold，provider 可自行
-合并、替换或拒绝前值。字段/variant decorator 全部完成后才运行 type decorator；后者
-可读取完整 member-property snapshot。失败不会发布声明的部分 property。
-
-当前反射接口显式传递两个类型 witness：
-
-```telora
-use std::type_property as type_property;
-let property: Option(DisplayBy) = type_property::get_type_prop(Endpoint.type, DisplayBy.type);
-```
-
-member 查询分别是 `get_field_prop(Owner.type, index, P.type)` 和
-`get_variant_prop(Owner.type, index, P.type)`，其中 Owner 和 P 是类型声明。
-查询使用已确定的键读取 property 需求结果，不深复制 payload。
-在 `T: Property(P)` 约束范围内，编译器证明对应声明存在，生成代码读取同一结果；
-约束外的显式查询仍保持上述 `Option(P)` API。
-
-`std::type_desc::fields/variants` 使用相同 canonical index 枚举 member；
-`std/dyn::get_field_value/get_variant_index/get_variant_payload` 根据 `Dyn` 携带的权威
-descriptor 安全投影。错误 kind、越界和 variant mismatch 是有来源的运行错误；合法
-unit variant 的 payload 是 `None`。
-
-Interpreter、静态 trait implementation 和codegen 可以读取同一封闭
-骨架和 property registry，并基于这两个稳定输入赋予 property 行为意义。
+早期 `std/type_property`、`std/type_desc`、`std/dyn` 运行期属性/反射接口已移除。
 
 ### 7.2 参数化类型族
 
@@ -955,74 +898,20 @@ type Right(B) = struct {next: Left(Int)};
 纯 alias 环缺少可建立的类型骨架，不能 seal。符号、类型和执行闭包的封闭条件
 见 IMPLEMENTATION.md；不完整图可以供 query/LSP 观察，但不能成为执行输入。
 
-TypeDesc 是这些已确定类型的运行时视图。反射可以读取成员和解析名义 Ref，
-不能创建新的静态类型或改变已有骨架。遍历类型图的普通函数必须处理循环，
-或者借助有限运行时值的结构提供递归进度。
-
-### 7.4 Dyn 和 `interpreter!`
-
-`Dyn` 是 existential package：它把一个值、权威 descriptor 和来源绑定在一起。
-普通代码可以用匹配的 `TypeOf(A)` 与 A 安全打包，但不能从 Dyn 未经检查地恢复任意 A。
-结构 observer 同时派生子 descriptor 和子值，避免把不相关的类型和值拼在一起。
-
-`interpreter!` 将擦除的消费型函数提升为带静态 witness 的 API：
-
-```telora
-def show_dyn: Fn(Dyn) -> Result(String, String) = ...;
-
-def show:
-    for(A) Fn(TypeOf(A)) -> Fn(A) -> Result(String, String) =
-    interpreter!(show_dyn);
-```
-
-提升要求显式的 `for` 契约和每个类型参数的 `TypeOf` witness。只有直接出现为内层
-参数的 A 会被打包成 Dyn；包含 A 的 `Array(A)`、`Fn(A) -> B` 等位置不会被递归适配。
-结果不得包含被解释的 A，因此该机制不能制造 `A`、`Option(A)` 或类似值。
-
-该 lifting 的可观察语义等价于构造普通 closure，并使用相应 witness 将直接 A 参数
-安全打包为 Dyn。它不是 macro system、代码生成器、trait derivation 或动态 cast。
-
-`interpreter!(operand)` 在构造时求值 operand 并捕获所得函数；即使适配后的函数未被
-调用，operand 的诊断或失败也在构造时发生。每次调用外层工厂产生普通的新闭包，
-捕获同一个输入函数；调用内层闭包不会重新求值 operand，也不会修改外层环境。
-不缓存 wrapper，不保证相同工厂和 witness 的重复调用产生相等的函数。
-同一个已生成函数值的赋值、传递和引用保持普通闭包身份。
-
-类型参数在 MIR 中封闭，codegen 机械生成参数包装；捕获输入函数不会深复制其环境。
-需要延迟执行的准备逻辑应显式放在输入函数体内。语义修订见 RFC 0301。
-
-### 7.5 静态约束与 Dyn 投影
-
-以下边界具有不同语义，不能互相替代：
+### 7.4 静态约束与已移除的 Dyn / `interpreter!`
 
 ```telora
 let empty = [].ty!(Array(Int));
 let truth = ty!(True, Bool);
-
-use std::dyn as dyn;
-let exact = dyn::project_with(User.type, package); // Option(User)
-let exact_sugar = dyn::project@[User](package);
 ```
 
 `ty!(expr, T)` 与 `expr.ty!(T)` 是零运行时的静态 ascription。`T` 作为 expected type
-向 `expr` 内部传递；无法证明时前端报错。它不改变 payload、名义 witness 或来源，
-Dyn 中的值需要显式投影为具体类型。
+向 `expr` 内部传递；无法证明时前端报错。它不改变 payload、名义 witness 或来源。
 
-
-`Dyn` 精确投影比较打包 descriptor 与目标的 canonical type identity，不走结构比较或
-assignability。`dyn::project` 是标准库中的普通泛型函数；`project@[T](package)`
-按其 for(A) 签名实例化，函数体调用 `project_with(A.type, package)`。它不依赖
-namespace 拼写魔法，重命名导入遵循普通名称绑定和泛型实例化规则。
-
-对具体的具名字段 struct 和单载荷 newtype，内置 `std::dyn::FromDynFields` 提供
-从 `Array(Dyn)` 受检查地构造 `Self` 的能力。`dyn::construct@[T](items)`
-通过该 trait 调用：先检查输入数量，再按 `type_desc::fields(T.type)` 的规范索引
-逐项核对 Dyn 的精确类型身份；newtype 固定只有索引 0 的载荷。具名 struct 的
-索引按字段名排序，不是源码声明顺序。数量错误返回 `StructFieldError::Count`，
-类型错误返回携带索引、预期类型和实际类型的 `StructFieldError::Field`。
-全部通过后才构造 `T`，并执行普通构造的 `@check`；检查失败遵循原有诊断语义。
-enum、非名义结构和未封闭类型不能获得该 trait 证据，用户不能覆盖内置实现。
-该位置数组是内部结构接口，不作为跨版本的外部数据格式。
+早期的 `std::dyn`、`Dyn` 存在封装以及 `interpreter!` 高阶适配器已从语言中移除。
+外部 `Value` 到强类型业务值的转换统一使用 `codec::decode@[Target](value)` 或
+`json::decode@[Target](text)`；反向编码使用 `codec::encode(value)` 或直接输出 JSON 文本的
+`json::encode(value)`（跳过中间 `Value` 构造）。
 
 ## 8. 模块和封闭世界
 
@@ -1635,23 +1524,15 @@ property 等其他需求根用 node/module 标识且 symbol/name 为 null。ID �
 
 ### 服务传输与制品
 
-`telora run MODULE --serve URI` 与 `telora-run app.wasm --serve URI` 共用传输层：
-`stdio+jsonl://`、`http://IP:PORT`、`http+unix:///absolute/path.sock`。
-HTTP 使用集合字段声明的 `@http::get/post` 路由，响应为 `telora.service/v1` envelope；
-语言错误及资源陷阱仍通过 `error` 和诊断表达（HTTP 200）。
-请求之间恢复初始化基线，执行串行。Unix socket 不会覆盖既有路径，
-停机后由部署方清理。不传 `--serve` 时执行单次请求。
-
-`telora build MODULE -o FILE` 在输入端归一化源码与静态数据的 EOL 为 LF，
-编译并原子发布普通 Wasm，不执行初始化。`telora build MODULE --snapshot
---source NAME=FILE -o FILE` 还会初始化、压缩 service，并把状态嵌入
-`telora.snapshot` custom section；原始初始化代码与数据 bundle 继续保留。
-`telora-run FILE` 使用 wasmi，不依赖源码与编译器：无显式 source 时优先恢复快照，
-提供 source 时忽略快照并重新初始化。制品格式为实验版本；不提供 Wasmtime 后端。
+`telora run MODULE` 与 `telora-run app.wasm` 当前执行单次 stdin JSON 请求，使用 WasmGC + Wasmtime（Cranelift JIT + `Collector::Copying`）。
+`telora build MODULE -o FILE` 在输入端归一化源码与静态数据的 EOL 为 LF，编译并原子发布携带 `telora.gc.manifest`、`telora.gc.data`、`telora.gc.build` 自定义段的 WasmGC 制品，不执行初始化。
+`telora build --sdk MODULE -o sdk.wasm` 构建自包含预构建 SDK 制品（额外携带 `telora.sdk.meta` 与 `telora.sdk.stage0`，不包含上游 `.telora` 源码或函数体）。
+常驻 stdio JSONL 托管由 `telora service-host --artifact app.wasm` 与 `telora sdk-host --sdk sdk.wasm` 提供。
+`--snapshot`、`--staged`、`--serve` 和 `--located-input` 在当前 WasmGC 运行时中暂缓支持。制品格式为实验版本。
 
 ### TransformService 入口
 
-服务入口是模块公开的 `@service::collection` MainService struct；每个字段的具体类型实现
+服务入口是模块公开的 `@service::ServiceCollection` MainService struct；每个字段的具体类型实现
 `std::transform_service::TransformService`：
 
 ```telora
@@ -1661,9 +1542,9 @@ trait TransformService {
 };
 ```
 
-字段使用 `@service::slot("name")` 绑定静态适配器和请求方法，
-可附加 `@http::get/post("/path")` 声明 HTTP 路由。Context 为 {sources: Dict(Value)}。
-字段服务的 `@service::source("name")` 归并为稳定来源清单；Host 来源必须与清单一致。
+字段使用 `@service::ServiceCollection::slot("name")` 绑定静态适配器和请求方法，
+可附加 `@http::Routes::get/post("/path")` 声明 HTTP 路由。Context 为 `{sources: Dict(Value)}`。
+字段服务的 `@service::ServiceSources::source("name")` 归并为稳定来源清单；Host 来源必须与清单一致。
 所有类型参数和方法实例都在 MIR 中确定。内置 entry 包装调用，无运行时 trait 派发。
 
 模块顶层值与 property 初始化完成后，Host 准备来源并初始化各字段；随后按路由调用 transform。
@@ -1780,8 +1661,8 @@ Ontology、analytics、build、deployment 或 Agent workflow 目前都不是语�
 
 此外，下列能力具有明确的当前限制：
 
-- `interpreter!` 只提升直接 A 参数的消费型解释器，不能适配高阶或返回 A 的位置；
-- 反射只观察封闭类型，不能在运行时产生新的泛型实例；Func 描述符当前不公开子类型；
+- 运行时反射（`std/type_desc`、`std/type_property`、`std/dyn`、`interpreter!`）已移除；编译期 Stage 0 `std/meta` 只能消费 ground 类型与平凡数据，不能在运行时产生新的泛型实例；
+- `--snapshot`、`--staged`、`--serve`、`--located-input` 在当前 WasmGC 运行时暂缓支持；
 - 普通 CLI 严格失败输出不保证一次展示 recovery 已收集的全部独立诊断；
 - Host-observed diagnostic 具有 severity/message/locs，但还没有稳定的领域
   category、cause graph 或 repair schema；

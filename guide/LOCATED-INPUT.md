@@ -1,5 +1,7 @@
 # 带 offset 来源的结构化输入
 
+> **状态说明**：本文描述的旧 `telora_wasm::located_input` / TLI1 `--located-input` / `stdio+located://` 路径在当前 WasmGC 运行时中暂缓支持（`telora-wasm` 与 `telora-wasm-shared` crate 已移除）。当前 WasmGC 路径下，带字节范围来源的结构化 JSON 输入由 `telora service-host --artifact app.wasm`（请求 JSON 中的可选 `origins` 字段）以及 `telora_wasm_gc::host_json::LocatedOrigin` 承载。
+
 宿主已经完成自身语言的解析时，可以直接提供业务值及其来源范围。Telora 不再解析业务 JSON 文本，导入后使用现有 Value、codec、检查及诊断机制。
 
 ## Rust 接口
@@ -66,9 +68,8 @@ Guest 显式入口为 `run-service-located(input, length, output, capacity, resu
 
 ## 验证
 
-```sh
-cargo test -p telora-wasm-shared located_input
-cargo test -p telora-wasm located_input
-cargo test -p telora-run --lib
-cargo test -p telora --test cli standalone_runner_accepts_located
+```bash
+cargo test --release -p telora-wasm-gc --lib
+cargo test --release -p telora-run --lib
+cargo test --release -p telora --test cli -- --skip language_acceptance_fixtures_pass
 ```

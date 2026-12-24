@@ -58,9 +58,9 @@ impl service::TransformService for Greeting {
     init: fn(ctx) { {}.ty!(Self) },
     transform: fn(self, input) { Value::String("hello, telora") },
 };
-@service::collection
+@service::ServiceCollection
 pub type MainService = struct {
-    @service::slot("greet") greet: Greeting,
+    @service::ServiceCollection::slot("greet") greet: Greeting,
 };
 
 ```
@@ -77,18 +77,16 @@ printf '{"method":"greet","input":null}\n' | target/release/telora -C hello run 
 target/release/telora -C hello query exports @src/lib
 ```
 
-模块公开带 `@service::collection` 的 MainService struct，其字段分别实现
-`std::transform_service::TransformService`。MIR 封闭所有方法实例；Host 准备声明的来源并初始化各字段服务，run 处理一个带 method/input 的 stdin JSON，
-serve 通过 JSONL 或 HTTP 处理请求。每次调用从同一初始化状态开始，服务间隙 reset；fuel/memory 配额只
-约束单次调用。来源与诊断细节见 [执行模式](guide/EXEC-MODE.md)。
+模块公开带 `@service::ServiceCollection` 的 MainService struct，其字段分别实现
+`std::transform_service::TransformService`。MIR 封闭所有方法实例；Host 准备声明的来源并初始化各字段服务，`run` 从 stdin 读取一个带 `method`/`input` 的 JSON 并输出结果。每次调用从同一初始化状态开始，请求间 reset；fuel/memory 配额约束初始化和单次调用。`--serve` 在当前 WasmGC 运行时暂缓，常驻 stdio JSONL 宿主可通过 `telora service-host --artifact app.wasm` 与 `telora sdk-host --sdk sdk.wasm` 启动。来源与诊断细节见 [执行模式](guide/EXEC-MODE.md)。
 
-`check --only-types` 和 `query` 已接入新的三个静态 Pass，直接消费 MIR，
-不执行 property、`@check` 或模块值。JSON/TOML/YAML 模块不读取或解析内容；
+`check --only-types` 和 `query` 已接入三个静态 Pass，直接消费 MIR，
+不执行 `@meta` 插件、`@check` 或模块值。JSON/TOML/YAML 模块不读取或解析内容；
 内容语法及数据限制由后续加载阶段检查。
 所有编译入口共用 module-resolve、symbol-resolve、type-resolve 三个 Pass。
-执行前由 SealedMir 确认类型、泛型实例和必要证据已经闭合，codegen 和 VM 直接消费
+执行前由 SealedMir 确认类型、泛型实例和必要证据已经闭合，codegen 和运行时直接消费
 这些结果。查询可以保留错误图中的已确定信息，不回退到旧求解器。
-执行命令统一从源码生成内存中的 Wasm，再由 Wasmi 执行；无需先生成 `.wasm`
+执行命令统一从源码生成内存中的 WasmGC 模块，由 Wasmtime（Cranelift JIT + `Collector::Copying`）编译并执行；无需先生成 `.wasm`
 文件，也无需在用户执行时安装或调用外部 linker。
 普通 `check` 保持完整检查行为。两种模式的 JSON summary
 均包含 `catalog_seconds` 和 `check_seconds`，分别记录清单准备及所选检查路径耗时。
@@ -217,13 +215,16 @@ type Request = struct { subject: String, limit: Int };
 def raw_text: String = "{\"subject\":\"orders\",\"limit\":20}";
 def request: Request = json::decode@[Request](raw_text).unwrap!();
 pub def encoded: Value = codec::encode(request);
+pub def json_text: String = json::encode(request);
 ```
 
-`std/codec` 在 `Value` 与有类型值之间转换；`std/json` 负责 JSON 文本。
-Decorator provider 计算 typed property，codec 消费对应的类型元数据和 property。
+`std/codec` 在 `Value` 与有类型值之间转换；`std/json` 负责 JSON 文本（`json::encode`
+可直接从有类型值编码为 JSON 字符串并跳过中间 `Value` 构造，`json::stringify(codec::encode(..))`
+在 WasmGC 与 JS 后端也会自动融合直写）。
+`@meta::auto_impl` / `@meta::type_fn` / `@meta::staged_fn` 在编译期 Stage 0 完成元编程。
 
 字符串插值要求每个表达式具有静态选定的 `std::fmt::Display` 实现。
-String、Int、Float 有标准实现；具名类型可以实现 Display 或使用 `fmt::display_by`。稳定的数据交换使用 codec；临时观察使用
+String、Int、Float、Bool 有标准实现；具名类型可以实现 Display 或使用 `@fmt::Display::by`。稳定的数据交换使用 codec；临时观察使用
 `dbg!`；显式的面向人展示可以使用 `std/fmt`。
 
 ## 诊断与 best-effort
@@ -260,30 +261,33 @@ value.dbg!("message")     # 返回原值，向 Host 发送 JSONL 观察
 
 ## Host 与 Entry
 
-模块公开带 `@service::collection` 的 MainService struct，其字段分别实现
-`std::transform_service::TransformService`。MIR 封闭所有方法实例；Host 准备声明的来源并初始化各字段服务，run 处理一个带 method/input 的 stdin JSON，
-serve 处理 JSONL。每次调用从同一初始化状态开始，服务间隙 reset；fuel/memory 配额只
-约束单次调用。来源与诊断细节见 [执行模式](guide/EXEC-MODE.md)。
+模块公开带 `@service::ServiceCollection` 的 MainService struct，其字段分别实现
+`std::transform_service::TransformService`。MIR 封闭所有方法实例；Host 准备声明的来源并初始化各字段服务，`run` 处理一个带 `method`/`input` 的 stdin JSON。每次调用从同一初始化状态开始，请求间 reset；fuel/memory 配额约束初始化和单次调用。常驻 stdio JSONL 宿主使用 `telora service-host --artifact app.wasm`。来源与诊断细节见 [执行模式](guide/EXEC-MODE.md)。
 
 ## 命令行
 
 当前命令面包括：
 
 ```text
-telora eval <module:name>  求值 module 的一个 Value 导出
-telora run <module>        读取一个 stdin JSON，输出 transform 的结果
-telora run <module> --serve <URI>  通过 JSONL 或 HTTP 持续处理独立请求
-telora build <module> -o app.wasm   编译为普通 Wasm 制品
-telora build <module> --snapshot --source name=file.json -o app.wasm
-                                  编译并嵌入可选的初始化快照
-telora-run app.wasm [--serve <URI>]  独立执行制品，不需要源码和编译器
-telora lock                物化 package source 并原子刷新 workspace lock
-telora check <module-id>   类型闭合后完成可达模块图初始化
+telora eval <module:name>          求值 module 的一个 Value 导出
+telora run <module>                读取一个 stdin JSON，输出 transform 的结果（--serve 暂缓）
+telora build <module> -o app.wasm  编译为 WasmGC MainService 制品（--snapshot/--staged 暂缓）
+telora build --sdk <module> -o sdk.wasm
+                                   编译自包含的预构建 SDK 制品（不含上游源码）
+telora-run app.wasm                独立执行 WasmGC 制品，不需要源码和编译器（--serve/--located-input 暂缓）
+telora compile-js --sdk sdk.wasm <file.telora> [-o plan.mjs]
+                                   使用预构建 SDK 将瞬态脚本编译为 ES Module
+telora sdk-host --sdk sdk.wasm     通过 stdio JSONL 常驻托管 SDK 制品
+telora service-host --artifact app.wasm
+                                   通过 stdio JSONL 常驻托管 WasmGC MainService 制品
+telora lock                        物化 package source 并原子刷新 workspace lock
+telora check <module-id>           类型闭合后完成可达模块图初始化
 telora check --lib [--tests] [--only-types]  批量检查当前 crate
-telora check --tests [--only-types]         批量检查当前 crate 的测试模块
-telora test <name>         初始化 tests/<name>.telora，执行其直接导出的 Test
-telora query ...           以 JSONL 查询模块和语义事实；别名 q
-telora lsp                 启动语言服务器
+telora check --tests [--only-types]          批量检查当前 crate 的测试模块
+telora test <name> [-p <substring>] 初始化 tests/<name>.telora，执行其直接导出的 Test
+telora query ...                   以 JSONL 查询模块和语义事实；别名 q
+telora fmt ...                     格式化 .telora 源码文件
+telora lsp                         启动语言服务器
 ```
 
 LSP 的 hover 展示值的推导类型；类型声明和类型引用展示原始 `type` 定义，
@@ -293,17 +297,13 @@ LSP 的 hover 展示值的推导类型；类型声明和类型引用展示原始
 包管理在私有 Host 内使用 IMOS 物化依赖，不向程序开放外部 I/O。
 `eval` 读取普通 Value 导出；`run` 执行 MainService。
 
-`--serve` 支持 `stdio+jsonl://`、`http://127.0.0.1:8080` 和
-`http+unix:///tmp/telora.sock`。HTTP 路由由字段上的 `@http::get/post` 声明。
-`telora-run` 不传 `--serve` 时从 stdin 读取一个完整 JSON，输出一个结果；
-传入时持续服务。`--source name=file.json` 提供初始化数据，与请求输入分开。
-普通 Wasm 制品将数据模块保存为编译后的二进制数据段，每次启动 runner 都进行初始化。
-`build --snapshot` 固化外部来源和 ready service，移除被覆盖的数据模块镜像；
-runner 直接恢复快照，更换来源需要重新构建。发布制品不携带源文件原文或完整宿主类型表。
+`telora-run` 从 stdin 读取一个完整 JSON，输出一个结果；`--source name=file.json` 提供初始化数据，与请求输入分开。
+普通 WasmGC 制品携带 `telora.gc.manifest`、`telora.gc.data` 和 `telora.gc.build` 自定义段，每次启动 runner 都进行初始化。
+SDK 制品额外携带 `telora.sdk.meta` 和 `telora.sdk.stage0`，不暴露上游 `.telora` 源码或函数体。
+当前主执行后端为 WasmGC + Wasmtime（Cranelift JIT + `Collector::Copying`）。
 `telora build --report-usage` 向 stderr 输出 JSONL 阶段耗时诊断，覆盖前端类型检查、
-代码生成与链接、数据模块打包、引擎加载、Service 准备、服务初始化与封存、快照封装、文件输出及总耗时。
-引擎加载、Service 准备、初始化和快照阶段只在 `--snapshot` 构建中出现。
-当前不提供 Wasmtime 后端。
+代码生成与链接、数据模块打包、文件输出及总耗时。
+`--snapshot`、`--staged`、`--serve` 与 `--located-input` 在当前 WasmGC 运行时中暂缓支持。
 详细示例见 [执行模式](guide/EXEC-MODE.md)。
 
 `query` 包含：
@@ -345,12 +345,14 @@ fuel 当作正常终止条件。
 - [docs/design/IMPLEMENTATION.md](docs/design/IMPLEMENTATION.md)：当前实现架构与源码证据地图。
 - [docs/MOTIVATION.md](docs/MOTIVATION.md)：问题域、动机与能力准入原则。
 - [rfc/](rfc/)：设计决策的历史、方案与验收证据。
-- [tree-sitter-telora/](tree-sitter-telora/)：Tree-sitter grammar。
+- [tree-sitter-telora/](tree-sitter-telora/)：编辑器用 Tree-sitter grammar（编译器与格式化已切换至纯 Rust `crates/telora-cst/`）。
 
 ## 验证
 
 ```bash
-cargo test --workspace
+cargo test --release --workspace
+# 慢速压测/基准用例默认标记为 #[ignore]，可按需单独运行：
+cargo test --release --workspace -- --ignored
 cd tree-sitter-telora
 npx tree-sitter test
 ```

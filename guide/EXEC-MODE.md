@@ -6,10 +6,13 @@ Telora 从源码建立封闭 MIR，生成内存中的 Wasm，初始化后执行�
 | --- | --- | --- |
 | `eval MODULE:NAME` | 一个 Value 导出 | 输出初始化后的值 |
 | `run MODULE` | 类型导出 MainService | 读取一个 stdin JSON，返回一个 JSON |
-| `run MODULE --serve URI` | 同一个 MainService | 通过 JSONL 或 HTTP 连续处理独立请求 |
-| `build MODULE -o app.wasm` | 同一个 MainService | 编译并保存普通 Wasm，不初始化服务 |
-| `build MODULE --snapshot --source NAME=FILE -o app.wasm` | 同一个 MainService | 额外嵌入 ready service 快照 |
-| `telora-run app.wasm` | 制品中的 MainService | 独立执行；指定 `--serve URI` 时持续服务 |
+| `build MODULE -o app.wasm` | 同一个 MainService | 编译并保存 WasmGC 制品（`telora.gc.*`） |
+| `build --sdk MODULE -o sdk.wasm` | SDK 模块 | 编译自包含预构建 SDK 制品（不含上游源码） |
+| `telora-run app.wasm` | 制品中的 MainService | 独立执行单次 stdin JSON 请求 |
+| `telora service-host --artifact app.wasm` | 制品中的 MainService | 常驻 stdio JSONL 服务宿主（支持可选 `origins`） |
+| `telora sdk-host --sdk sdk.wasm` | 预构建 SDK 制品 | 常驻 stdio JSONL SDK 宿主 |
+
+注：`run --serve`、`telora-run --serve`、`build --snapshot`、`build --staged` 和 `telora-run --located-input` 在当前 WasmGC 运行时暂缓支持。
 
 集合中的每个字段类型实现 `std::transform_service::TransformService`：
 
@@ -18,7 +21,7 @@ use std::transform_service as service;
 use std::http as http;
 use std::value::{Value};
 
-@service::source("knowledge")
+@service::ServiceSources::source("knowledge")
 type MyService = struct {knowledge: Value};
 
 impl service::TransformService for MyService {
@@ -30,20 +33,21 @@ impl service::TransformService for MyService {
     },
 };
 
-@service::collection
+@service::ServiceCollection
 pub type MainService = struct {
-    @service::slot("lookup") @http::post("/lookup") lookup: MyService,
+    @service::ServiceCollection::slot("lookup")
+    @http::Routes::post("/lookup")
+    lookup: MyService,
 };
 ```
 
 `Self` 是具体实现类型，不是运行时 trait object。MIR 在执行前确定 init 与 transform
-的方法实例。入口必须导出带 `@service::collection` 的具体 MainService struct；
-`@service::slot("lookup")` 同时绑定字段的静态服务实现和 JSONL 方法名。
-HTTP 路由可用 `@http::get/post` 单独声明。
+的方法实例。入口必须导出带 `@service::ServiceCollection` 的具体 MainService struct；
+`@service::ServiceCollection::slot("lookup")` 同时绑定字段的静态服务实现和 JSONL 方法名。
+HTTP 路由可用 `@http::Routes::get/post` 单独声明。
 
 ```sh
 printf '{"method":"lookup","input":{"question":42}}\n' | telora run @src/lib --source knowledge=model.json
-printf '{"method":"lookup","input":1}\n{"method":"lookup","input":2}\n' | telora run @src/lib --source knowledge=model.json --serve stdio+jsonl://
 ```
 
 `init: Fn(Context) -> Self` 消费固定来源，返回初始化实例。
@@ -52,7 +56,7 @@ printf '{"method":"lookup","input":1}\n{"method":"lookup","input":2}\n' | telora
 
 ## 来源与生命周期
 
-`@service::source("name")` 声明逻辑来源。可以声明多个不同名称，重复声明报错。
+`@service::ServiceSources::source("name")` 声明逻辑来源。可以声明多个不同名称，重复声明报错。
 CLI 提供的来源集合必须与声明相同，缺失、多余和重复绑定均失败。
 `--source name=path.json` 按扩展名识别 JSON/YAML/TOML；`file+json://path`
 等形式可显式指定格式。stdin 留给请求，两种服务命令都不接受 stdin 初始化来源。
@@ -96,42 +100,27 @@ JSONL 服务每条请求恰好输出一行；HTTP 使用相同响应封装：
 run 成功只向 stdout 输出结果；失败非零退出，诊断走 stderr JSONL。`run --serve` 使用上面的
 响应封装。dbg! 和 usage 观察仍输出到 stderr，不混入结果。
 
-## Wasm 制品
+## WasmGC 制品
 
 ```sh
 cargo build --release -p telora -p telora-run
 telora build @src/lib -o app.wasm
 telora-run app.wasm --source knowledge=model.json < request.json
-telora-run app.wasm --source knowledge=model.json --serve stdio+jsonl:// < requests.jsonl
-
-telora build @src/lib --snapshot --source knowledge=model.json -o app.wasm
-telora-run app.wasm < request.json
-# 更换固化来源需要重新构建快照
-telora build @src/lib --snapshot --source knowledge=replacement.json -o app.wasm
+telora service-host --artifact app.wasm
 ```
 
-build 需要已更新的 workspace lock；从输入端将源码和静态数据模块中的 CRLF/CR
+`build` 需要已更新的 workspace lock；从输入端将源码和静态数据模块中的 CRLF/CR
 归一化为 LF，不修改原文件。编译成功后原子发布制品，失败不会覆盖旧文件。
-普通制品包含编译后的程序、运行时和数据模块，不执行服务初始化，也不固化外部 --source。
-数据模块在构建时解析并物化，经回收后以二进制语言值镜像进入 Wasm 数据段；启动时
-装载镜像，不再解析源文件。源码和数据文件原文均不进入发布制品。
-`--snapshot` 要求构建时完整提供服务声明的来源，完成初始化并将发布根可达对象重整为连续镜像，
-把 ready service 状态作为 `telora.snapshot` custom section 嵌入同一个制品。
-快照覆盖的数据模块镜像被移除，不重复保存。发布 manifest 仅保留 ABI 版本；
-完整类型、布局和诊断描述仅供编译器工具使用，发布时移除，语言反射继续读取 Guest 类型镜像。
+WasmGC 制品携带 `telora.gc.manifest`、`telora.gc.data` 和 `telora.gc.build` 自定义段，不执行服务初始化，也不固化外部 `--source`。
+`telora build --sdk @src/lib -o sdk.wasm` 额外携带脱源码纯接口清单 `telora.sdk.meta` 与可选独立 Stage 0 插件段 `telora.sdk.stage0`。
 
-telora-run 使用 wasmi，不需要源码、workspace 或编译器。普通制品装载数据模块镜像，
-接受完整外部来源集合后初始化；snapshot 制品直接恢复 ready service，拒绝新的 `--source`。
-更换固化来源需要重新构建。因此文件名不参与识别，
-普通和 snapshot 制品均可使用 `.wasm` 后缀。
-不传 --serve 则读完 stdin 的一个 JSON（直到 EOF），执行一次并退出。
-制品保留构建时的初始化及请求预算；runner 的
---initialization-fuel 和 --request-fuel 分别覆盖两个阶段，
---with-memory-limit 覆盖请求内存边界。--report-usage 输出使用量诊断，
---report-timings 输出加载、初始化、reset 和请求等分阶段耗时。
+`telora-run` 基于 `telora-wasm-gc`（Wasmtime Cranelift JIT + `Collector::Copying`），不需要源码、workspace 或编译器。
+它装载打包数据模块，接受完整外部来源集合后初始化，读完 stdin 的一个 JSON（直到 EOF），执行一次并退出。
+制品保留构建时的初始化及请求预算；runner 的 `--initialization-fuel`、`--request-fuel` 和 `--with-memory-limit` 可覆盖对应上限。
+`--report-usage` 输出使用量诊断，`--report-timings` 输出加载、初始化、reset 和请求等分阶段耗时。
 
-当前不提供 Wasmtime。制品与 snapshot 格式仍是实验版本，跨版本使用时
-可能需要重新 build。独立 runner 暂不渲染 dbg! 事件，普通语言诊断正常保留。
+`--snapshot`、`--staged`、`--serve` 与 `--located-input` 在当前 WasmGC 运行时中暂缓支持。
+制品格式仍是实验版本，跨版本使用时可能需要重新 `build`。
 
 ## HTTP 与 Unix socket
 
@@ -153,7 +142,7 @@ curl --unix-socket /tmp/telora.sock -H 'Content-Type: application/json' \
   -d '{"question":42}' http://localhost/lookup
 ```
 
-HTTP 按字段上的 `@http::get/post` 路由；POST 接收 JSON，GET 输入包含 path、query、body。
+HTTP 按字段上的 `@http::Routes::get/post` 路由；POST 接收 JSON，GET 输入包含 path、query、body。
 响应使用 telora.service/v1。成功、语言失败和执行
 陷阱都返回 HTTP 200，通过 error 区分；未知路径 404、错误方法 405、过大请求体
 413。协议错误由 HTTP 层处理。服务初始化失败时不开始监听。

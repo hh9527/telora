@@ -38,7 +38,7 @@ Type(Stage 1) -> Plain Data(Stage 0) -> Pure Calc(Stage 0) -> Plain Data(Stage 0
 
 ## `std::meta` ABI 协议
 
-在 [meta.telora](file:///opt/userhome/h00629578/ws2/telora/crates/telora-core/modules/std/meta.telora) 中新增以下纯数据契约：
+在 [meta.telora](../crates/telora-core/modules/std/meta.telora) 中新增以下纯数据契约：
 
 ```telora
 type TypeFn = struct { _tag: Int };

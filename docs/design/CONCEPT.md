@@ -156,12 +156,12 @@ Host 是权限边界，不只是 foreign-function interface。
 ### 应用入口
 
 应用入口来自封闭模块图中的显式导出。普通 eval 选择 Value 导出；服务选择
-标记 `@service::collection` 的具体 MainService struct。没有名为 @main 的特权模块，
+标记 `@service::ServiceCollection` 的具体 MainService struct。没有名为 @main 的特权模块，
 应用只能消费 Host 显式提供的数据。
 
 ### Entry 与 TransformService
 
-服务入口是模块公开的 `@service::collection` MainService struct；每个字段的具体类型实现
+服务入口是模块公开的 `@service::ServiceCollection` MainService struct；每个字段的具体类型实现
 `std::transform_service::TransformService`：
 
 ```telora
@@ -171,21 +171,19 @@ trait TransformService {
 };
 ```
 
-集合字段使用 `@service::slot("name")` 声明静态服务适配器和请求方法，
-可附加 `@http::get/post("/path")` 声明 HTTP 路由。Context 为 {sources: Dict(Value)}。
-字段服务的 `@service::source("name")` 声明归并为稳定来源清单；Host 来源必须与清单一致。
+集合字段使用 `@service::ServiceCollection::slot("name")` 声明静态服务适配器和请求方法，
+可附加 `@http::Routes::get/post("/path")` 声明 HTTP 路由。Context 为 `{sources: Dict(Value)}`。
+字段服务的 `@service::ServiceSources::source("name")` 声明归并为稳定来源清单；Host 来源必须与清单一致。
 所有类型参数和方法实例都在 MIR 中确定。内置 entry 包装方法调用，无运行时 trait 派发。
 
-模块顶层值与 property 初始化完成后，Host 准备来源并初始化各字段；随后按路由调用 transform。
-来源只读取一次，服务间隙 reset 到初始化后的确定基线。transform 不产生跨请求状态更新。
-init 失败不发布实例。内置 with_diagnostics 捕获普通语言 failure 并保留完整诊断；
+模块顶层值初始化完成后，Host 准备来源并初始化各字段；随后按路由调用 transform。
+来源只读取一次，请求间 reset 执行环境。transform 不产生跨请求状态更新。
+init 失败不发布实例。内置 `with_diagnostics` 捕获普通语言 failure 并保留完整诊断；
 fuel/memory 耗尽由执行器结束当前请求，下一个请求仍从同一基线获得独立预算。
 配额用于可停机，不是精确计费，reset 和页级计量方式不构成语言契约。
 
-run 从 stdin 读取一个 JSON，成功输出一个 JSON Value；`run --serve stdio+jsonl://` 读取 JSONL，
-每条输入对应 {ok, error, diagnostics} 响应，按输入顺序处理。diagnostics 包含 severity、
-message、locs；已捕获诊断不重复输出。服务不接受 stdin 初始化 source；单次 run/JSONL 使用 stdin，HTTP 使用请求体。--source name=path.json 或 file+FORMAT://path 使用已有格式验证和来源管线。
-初始化来源使用 @service/name；逐次请求输入不注册规范来源路径，物理路径不进入来源身份。
+`run` 从 stdin 读取一个 JSON，成功输出一个 JSON Value；`--serve` 在当前 WasmGC 运行时暂缓，常驻 stdio JSONL 服务宿主通过 `telora service-host --artifact app.wasm` 提供。diagnostics 包含 severity、message、locs；已捕获诊断不重复输出。服务不接受 stdin 初始化 source；单次 `run` 使用 stdin。`--source name=path.json` 或 `file+FORMAT://path` 使用已有格式验证和来源管线。
+初始化来源使用 `@service/name`；逐次请求输入不注册规范来源路径，物理路径不进入来源身份。
 
 服务不获得环境、进程、网络或任意文件能力；需要的业务输入由 Host 显式转成 Value。
 旧 eval-with、entry.Eval/Run/Serve、应用 EES 与 reducer 协议均已删除。
@@ -356,36 +354,26 @@ Interpreter、静态 trait implementation 和 codegen 都可以把封闭类型
 `Property(P)` 静态证明 `Ty(T, P)` 的声明关系，不要求先执行 provider。普通反射仍返回
 `Option(P)`；约束只证明 property 存在，不根据 payload 内容选择 implementation。
 
-### Interpreter
+### 编译期元编程与已移除的运行期反射
 
-**Interpreter** 是消费 `TypeDesc` 和 typed property 并实现类型导向操作的普通代码。
-受控的 typed bridge 可以把它连接到 `TypeOf(A)`，但不能允许它任意构造或提取 `A`。
-工具阶段的 interpreter 可以产生捕获 canonical member index、静态 evidence 和普通常量
-的普通 closure，并把 closure 作为 typed property payload 发布。运行期消费该 payload
-不需要重新查询 property registry。
+早期设计的运行期反射模块（`std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`）及 `interpreter!` 高阶适配器已从语言中移除。当前的元编程与类型导向代码生成统一通过编译期 Stage 0 `std/meta` 协议完成：
 
-`interpreter!` 是受信任的高阶适配器：构造时求值并捕获输入函数，以封闭类型生成参数
-包装。工厂每次调用产生普通闭包，不缓存 wrapper、不回写原环境；函数身份及环境共享
-遵循普通闭包规则。见 RFC 0301。
+- `@meta::auto_impl`：在编译期为目标类型展开静态 `trait impl`（如 `Display`、`ServiceSources`、`ServiceCollection`、`Routes`）；
+- `@meta::type_fn`：把已知类型实参和常量数据投影为 `TypeData` 交给 Stage 0 纯计算，返回结果类型（可包含内核匿名 `Record`）；
+- `@meta::staged_fn`：在编译期计算结果类型并冻结 `plan: Value`，运行期仅执行对应 `runtime_fn`（本地或预构建 `sdk.wasm` 的外部 `sdk_staged_call`）；
+- `@meta::indexed`：允许为类型附加零运行期开销的规范化数据索引。
 
-## Stage 与 Execution
-
-### Static Stage
-
-**静态阶段**建立模块图、符号绑定、类型槽、泛型实例和静态证据。
-三个 Pass 不持有 VM，也不执行 Telora 代码。Unknown 与 Conflicted 是分析结果，
-不是执行异常。Query/LSP 可读取不完整图；执行只能消费封闭的 SealedExecutable。
+Stage 0 只看到平凡数据（`std::meta` 中的 `TypeData`、`OpaqueTypeDecl`、`Value` 等），不直接持有 Stage 1 运行时对象或堆引用。
 
 ### Tool Stage
 
-**工具阶段**在静态闭合后执行 property provider 和顶层值初始化。
-这里执行的是普通 Telora 函数，不是另一门类型语言；结果不能反向改变静态类型。
-check 可以在多个独立初始化根之间继续收集错误，但类型检查本身不依赖这些求值。
+**工具阶段**包含编译期 Stage 0 插件执行（`@meta::auto_impl`、`@meta::type_fn`、`@meta::staged_fn`）以及静态闭合后的顶层值初始化。
+Stage 0 只处理平凡数据，结果在进入 Stage 1 codegen 前已完成校验与物化；运行期不再查询动态类型描述符或属性注册表。
 
 ### Program Stage
 
 **程序阶段**调用服务 init/transform 或其他选定入口，消费显式 Host 输入。
-工具阶段和程序阶段共用 Wasm、值模型与失败语义；二者均不补做类型推断。
+执行阶段统一使用 WasmGC + Wasmtime（Cranelift JIT + `Collector::Copying`），或通过 `telora-js` 编译为 ES Module；均不补做类型推断。
 
 ### Fuel 与 Quota
 
@@ -399,17 +387,9 @@ Fuel 的定位是对抗执行能否收敛的不确定性，防止递归和重复
 
 ### 初始化实例与请求对象
 
-初始化计算产生普通对象；成功发布后，静态数据实例、property 与 actor 通过长期根
-保活整个可达图。请求使用这些已完成的初始化结果，并拥有各自的调用根和临时对象。
-对象生命周期由准确 GC 决定，动态存储通过 Guest 默认分配器独立分配和释放。
+初始化计算产生普通 WasmGC 对象；成功后由实例状态和持久槽位保留。请求使用这些已完成的初始化结果，对象生命周期由 Wasmtime 的 `Collector::Copying`（半空间复制追踪收集器）自动管理，不再维护手工线性内存分配器、`frame_scratch` 或 shadow root frame。
 
-制品生成从发布根遍历可达图，复制到连续镜像，修补引用并保留共享与环；初始化时
-普通的数据由此作为静态结果保留在制品中。恢复后的对象通过长期根保活，并参与
-普通 GC。静态图免扫描属于性能优化，保活才是正确性要求。
-
-请求结束清理调用根、反馈及执行状态。类型描述位于永久代码镜像；来源记录、Rust
-资源和需求表按各自的所有权保留，细节见 IMPLEMENTATION.md。失败不能发布不完整
-的外部结果；内部分析图和初始化需求表可以保留各自的诊断状态。
+请求结束清理调用状态与反馈；失败不能发布不完整的外部结果。`--snapshot` / `--staged` 快照压缩嵌入在当前 WasmGC 运行时中暂缓支持。
 
 ## Feedback
 

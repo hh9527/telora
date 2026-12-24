@@ -26,9 +26,9 @@ telora -C examples/my-crate eval @src/model:answer
 telora -C examples/my-crate run @src/model < request.json
 telora -C examples/my-crate run @src/lib < request.json
 telora -C examples/my-crate run @src/lib --source knowledge=model.json < request.json
-telora -C examples/my-crate run @src/lib --serve stdio+jsonl://
 telora -C examples/my-crate check @test/compiler
 telora -C examples/my-crate test compiler
+telora -C examples/my-crate test compiler -p accepts
 telora -C examples/my-crate test parser/expressions
 telora -C examples/my-crate query modules
 telora -C examples/my-crate query at @src/lib
@@ -130,11 +130,9 @@ stdout 使用 `telora.test/v2`：diagnostic 保留原有字段，并为用例增
 `query at/exports @test/NAME` 同样支持嵌套测试与测试依赖。
 
 - `eval module:name` 读取 Value 导出。
-- `run module` 选择 MainService，读取 stdin JSON，输出一个 JSON Value。
-- `run module --serve stdio+jsonl://` 持续处理 JSONL，响应含 ok/error/diagnostics；诊断保留
-  severity、message、locs。语言失败和请求配额耗尽不影响下一条请求。
-- `@service::source("name")` 声明初始化来源，--source 的名称集合须精确匹配。
-  来源使用文件 JSON/YAML/TOML，stdin 保留给请求。逻辑来源为 @service/name。
+- `run module` 选择 MainService，读取 stdin JSON，输出一个 JSON Value（`--serve` 在当前 WasmGC 运行时暂缓；常驻 stdio JSONL 托管使用 `telora service-host --artifact app.wasm`）。
+- `@service::ServiceSources::source("name")` 声明初始化来源，`--source` 的名称集合须精确匹配。
+  来源使用文件 JSON/YAML/TOML，stdin 保留给请求。逻辑来源为 `@service/name`。
   参见 [执行模式](EXEC-MODE.md)。
 - `telora -C context run module` 从 `context` 开始向上发现 workspace config，并以包含
   `context` 的 member crate 解析 module selector。
@@ -142,7 +140,7 @@ stdout 使用 `telora.test/v2`：diagnostic 保留原有字段，并为用例增
   `--best-effort`，初始化失败不启动 Entry，不为诊断额外预执行用户代码。
 - `run`、`check` 和 `query` 的 `-C context` 都从 `context` 开始向上发现 workspace；
   `check` 和 `query` 接受完整稳定模块 ID，`check @test/...` 检查测试入口；`run` 和
-  `run` 接受 `MODULE`。
+  `build` 接受 `MODULE`。
 - `check` 先完成全图模块、符号和类型求解及 seal，再编译并初始化；静态阶段不执行
   Telora 代码。静态错误阻止整图初始化。初始化可继续独立任务以收集诊断，但最终判定
   仍然严格。stdout 使用 `telora.check/v1` JSONL，先输出诊断，最后输出一份 summary；
@@ -190,49 +188,20 @@ Telora 程序不可感知。Float 的 `repr` 使用 Debug 表示，例如 `3.0` 
 没有输出。记录中的 `authority` 区分 `authoritative`、`recovery` 与 `debug` 事实。
 表达式级记录属于 `debug`；错误恢复记录的 authority 服从其事实和模块状态。
 
-## 构建制品与独立服务
+## 构建制品、SDK 与常驻宿主
 
 ```sh
 telora build @src/lib -o app.wasm
 telora-run app.wasm --source knowledge=model.json < request.json
-telora run @src/lib --source knowledge=model.json --serve http://127.0.0.1:8080
-telora-run app.wasm --source knowledge=model.json --serve http+unix:///tmp/telora.sock
+telora service-host --artifact app.wasm
+
+telora build --sdk @src/lib -o sdk.wasm
+telora compile-js --sdk sdk.wasm plan.telora -o plan.mjs
+telora sdk-host --sdk sdk.wasm
 ```
 
-build 选择导出 `@service::collection` MainService struct 的模块，输出普通 Wasm；运行时初始化数据通过
---source 提供。telora-run 不需要 workspace 和编译器，不传 --serve 时处理一个
-stdin JSON。--serve 支持 stdio+jsonl://、http://IP:PORT 和
-http+unix:///absolute/path.sock；HTTP 路由由集合字段的 `@http::get/post` 声明。
-完整生命周期、响应和配额说明见 [执行模式](EXEC-MODE.md)。
+`build` 选择导出 `@service::ServiceCollection` MainService struct 的模块，输出 WasmGC 制品（`telora.gc.*`）；运行时初始化数据通过 `--source` 提供。`telora-run` 不需要 workspace 和编译器，执行单次 stdin JSON 请求。
 
-快照构建在发布前完成初始化，默认按初始化结果专门化运行期代码：
+`build --sdk` 构建自包含预构建 SDK 制品（额外携带 `telora.sdk.meta` 与 `telora.sdk.stage0`，不暴露上游源码）；`compile-js` 将瞬态脚本编译为 ES Module；`sdk-host` 与 `service-host` 通过 stdio JSONL 常驻托管对应制品。
 
-```sh
-telora build @src/lib --snapshot -o runtime.wasm
-telora build @src/lib --snapshot=full -o full.wasm
-```
-
-构建在同一进程内保守生成并执行初始化 A，再以本次 A.result 专门化 B。没有单独导入可修改的准备结果文件。B 通过 snapshot 恢复类型化状态，并保留运行期输入校验。初始化失败不会发布 B。
-
-`--snapshot` 与 `--snapshot=runtime` 等价；`--snapshot=full` 保留完整生成代码作为对照。不传 `--snapshot` 时，初始化留给运行时。
-
-当前实现将 Ready 全局读取替换为 getter，将不可达生成函数体替换为 trap stub，保留原函数表和类型编号；完整 RT 和静态镜像仍保留。快照专门化主要减少制品代码及加载成本，尚不避免保守生成或 A 的执行成本。实现说明见 [运行期专门化](../discuss/snapshot-runtime-specialization.md)。
-
-
-### 封闭构建期计算
-
-```sh
-telora build @src/lib --staged -o runtime.wasm
-telora build @src/lib --staged=full -o full.wasm
-```
-
-源码中的 `std::build::stage(prepare, program)` 在构建期间执行 A；A 返回
-`std::build::Output(P1) { runtime: P1, information: Dict(Value) }`。
-P1 用于装配运行期程序 B，保留同次构建的类型编号与对象关系；information 作为 P2
-写入 `telora.build.information` custom section，形状为 `{version:1,entries:{...}}`。
-该能力独立于 Service，Service 是可选适配器。
-
-`--staged` 等价于 `--staged=runtime`，专门化运行期代码；`full` 保留完整代码作对照。
-它与 `--snapshot` 互斥，拒绝 `--source`、运行期 Service sources 和 Host imports。
-构建期不导入可变的外部准备结果；普通运行期调用 stage 失败。B 恢复构建状态，不重跑 A。
-旧 `--snapshot` 配置源机制保持兼容，与封闭构建期计算是不同入口。
+`--snapshot`、`--staged`、`--serve` 与 `--located-input` 在当前 WasmGC 运行时/构建中暂缓支持。完整生命周期、响应和配额说明见 [执行模式](EXEC-MODE.md)。

@@ -219,7 +219,7 @@ override 不创建新的 package 身份。移除 override 后，同一个 crate/
 
 每个 crate 必须提供 `src/lib.telora`。它是唯一固定入口，使用 `mod` 或 `pub mod` 挂载
 其他源码模块；未从根可达的文件不属于模块图。manifest 中不存在 `modules` 字段。
-服务 crate 通常从根模块公开实现 TransformService 的具体类型 MainService。
+服务 crate 通常从根模块公开标记 `@service::ServiceCollection` 的具体类型 MainService。
 
 ### `dependencies`
 
@@ -318,8 +318,7 @@ Host 在构造封闭模块图时加载数据并保留字段 provenance；这不�
 访问边界中的文件不会自动执行。Host 只从选中根发现完整可达图，再严格初始化。
 被导入测试的错误会使本次测试失败；未引用测试的语法或求值错误不会影响本次
 结果。入口必须是非 private 的 Telora 模块，名称不带 `.telora`，可以包含子目录。
-当前必须显式指定一个名称，不提供无参数批量发现。初始化无错误后，`test` 按公开
-公开名称执行入口直接公开的 `std::test::Test`；普通 `use` 不执行依赖模块的 Test。
+当前必须显式指定一个名称，不提供无参数批量发现。初始化无错误后，`test` 按公开名称执行入口直接公开的 `std::test::Test`；普通 `use` 不执行依赖模块的 Test。
 `check` 和 query 不执行 Test。fixture 由 Host 作为数据源准备，不形成模块边；
 其路径相对构造 `with_fixtures` 的模块，并限制在该模块所属 crate 内。
 API、失败规则和输出协议见 [CLI 指南](TELORA-CLI.md)。
@@ -405,7 +404,6 @@ telora -C app query at @src/main
 
 ```bash
 telora -C app eval @src/model:schema
-telora -C app run @src/compiler < request.json
-telora -C app run @src/service:run
-telora -C app run @src/service --serve stdio+jsonl://
+telora -C app run @src/service < request.json
+telora service-host --artifact app.wasm
 ```

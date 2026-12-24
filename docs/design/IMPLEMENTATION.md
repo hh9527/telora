@@ -3,8 +3,9 @@
 [LANGUAGE.md](LANGUAGE.md) 为准，术语以 [CONCEPT.md](CONCEPT.md) 为准。
 Rust 类型名、文件名和内存布局是实现事实，不构成公开 ABI 承诺。
 
-整图 MIR 流水线延续 RFC 0280；RFC 0292 将执行统一为 Wasm。历史迁移过程和
-测量保留在 RFC 中；本文只描述当前路径，最终验收状态见 RFC 0292。
+整图 MIR 流水线延续 RFC 0280；RFC 0324 将主执行后端迁移至 WasmGC + Wasmtime
+（Cranelift JIT + `Collector::Copying`）；RFC 0325/0326 引入两阶段 `@meta::type_fn` /
+`@meta::staged_fn` 与预构建 SDK 制品。历史迁移过程保留在 RFC 中；本文描述当前实现路径。
 
 ## 1. 总体管线
 
@@ -12,17 +13,17 @@ Rust 类型名、文件名和内存布局是实现事实，不构成公开 ABI �
 
 ```text
 workspace/package 清单 + 所选根模块
-  -> module-resolve：模块图、可达 CST、扁平 HIR
+  -> module-resolve：模块图、可达 CST（纯 Rust telora-cst）、扁平 HIR
   -> symbol-resolve：符号与引用槽闭合
-  -> type-resolve：全图类型槽、泛型实例与静态证据闭合
+  -> type-resolve：全图类型槽、泛型实例、静态证据与 Stage 0（@meta::auto_impl / type_fn / staged_fn）闭合
   -> SealedMir / SealedExecutable：类型镜像与所选执行闭包
-  -> Wasm codegen：在预链接 Rust RT 模板上纯内存追加代码和数据
-  -> Wasmi Session：加载内存模块、注入已验证的数据
-  -> 求值初始化根，注册长期保活根
-  -> eval 调用、Test 或 Entry 调度，安全边界准确回收
+  -> WasmGC codegen（telora-wasm-gc）或 JS codegen（telora-js）
+  -> Wasmtime Session（Cranelift JIT + Collector::Copying）：加载模块、注入数据
+  -> 求值初始化根
+  -> eval 调用、Test 或单次 MainService transform 调度
 ```
 
-前三个 Pass 不持有 VM 或运行时 heap，不执行 Telora 代码。Query/LSP 可以读取未成功
+前三个 Pass 不持有 VM 或运行时 heap，不执行 Stage 1 Telora 代码（仅在显式 `@meta` 边界通过 Stage 0 插件执行纯数据计算）。Query/LSP 可以读取未成功
 seal 的 MIR；执行入口必须通过 seal。后续阶段直接使用静态结果，不重新 resolve 名称、
 推断类型或通过求值补全类型骨架。
 
@@ -30,35 +31,29 @@ seal 的 MIR；执行入口必须通过 seal。后续阶段直接使用静态结
 
 | 层次 | 当前实现 |
 | --- | --- |
-| grammar、CST、parser、借用语法视图 | `syntax/telora/` |
+| 纯 Rust 语法 parser 与 CST | `crates/telora-cst/src/`、`syntax/telora/{cst,ast,token}.rs` |
 | 共享数据 parser、source 与 document | `crates/telora-data/src/` |
 | session 图与 HIR lowering | `mir.rs`、`hir_lower/`、`module_resolve.rs` |
 | 符号、类型求解 | `symbol_resolve.rs`、`type_resolve.rs` 及其子目录 |
 | 封闭与只读查询 | `mir/seal.rs`、`mir_query.rs` |
 | 静态执行闭包与类型镜像 | `mir/executable.rs`、`type_image.rs` |
-| Wasm 生成与内存组装 | `crates/telora-wasm/src/{codegen,compose,template}.rs` |
-| 初始化、需求求值 | `crates/telora-wasm/src/{transform_service,properties,session}.rs` |
-| Rust RT、值与复制回收 | `crates/telora-wasm/rt/`、`rt/collect.rs`、`rt/collect_trace.rs` |
-| RT 共享 ABI、JSON 文本原语 | `crates/telora-wasm-shared/src/` |
+| WasmGC 代码生成与类型表 | `crates/telora-wasm-gc/src/{codegen,plan,types,emit,emit_expr,emit_pat,emit_ops,emit_opt,emit_collections,emit_codec,emit_codec_decode,emit_natives,emit_natives_coll,emit_unboxed,emit_regex_dfa,emit_json_parse,emit_json_decode,emit_staged,emit_seq}.rs` |
+| WasmGC JSON 编码子模块 | `crates/telora-wasm-gc/src/emit_json_encode/{mod,buffer,direct,sink}.rs` |
+| WasmGC Host ABI、运行时与会话 | `crates/telora-wasm-gc/src/{host,host_abi,host_json,host_json_fast,host_encode,output,session,transform,testing,artifact}.rs` |
+| Stage 0 / SDK 制品与内存宿主 | `crates/telora-wasm-gc/src/{auto_impl,type_fn,sdk,sdk_build,sdk_host}.rs` |
+| 共享 Host 抽象与 Wasm 辅助 | `crates/telora-host-core/src/`、`crates/telora-host-wasm/src/` |
+| JS (ES Module) 后端 | `crates/telora-js/src/` |
+| 独立 runner 与传输层 | `crates/telora-run/src/` |
 | package 与 Host 契约 | `package.rs`、`runtime_host.rs` |
 | CLI 静态输入与编辑器快照 | `crates/telora/src/static_input.rs`、`crates/telora/src/mir_workspace.rs` |
-| CLI 命令消费者 | `crates/telora/src/{static_cli,eval_cli,test_cli,main}.rs` |
+| CLI 命令消费者 | `crates/telora/src/{static_cli,eval_cli,test_cli,build_cli,js_cli,service_host_cli,fmt_cli,main}.rs` |
 
-codegen 消费 SealedExecutable，生成 Wasm 指令和类型确定的胶水。Rust RT 在 Cargo
-构建期间预编译、预链接并嵌入 Telora；用户执行期间无需外部 linker，不写临时代码文件。
-链接阶段用固定宽度的 LEB 字段填入重定位结果，完成全部编号和地址分配后，将最终代码段
-重新编码为最短 LEB 形式。压紧保持函数索引、指令语义和其他段的内容，适用于所有编译入口。
-执行统一为 Wasm/wasmi；`telora build` 可保存普通 Wasm，也可嵌入初始化 snapshot，
-`telora-run` 独立执行制品。没有运行后端选择开关。
+codegen 消费 SealedExecutable，直接生成 WasmGC 字节码，无预链接 Guest RT 模板（原 1.42 MiB `telora-rt.wasm` 与线性内存分配器已移除）。
+主执行后端为 WasmGC + Wasmtime（Cranelift JIT + `Collector::Copying`）；`telora build` 输出 `telora.gc.*` 制品，`telora build --sdk` 输出自包含 SDK 制品，`telora-run` 独立执行制品。`--snapshot`、`--staged`、`--serve` 和 `--located-input` 在当前 WasmGC 运行时暂缓支持。
 
 ## 2. Frontend 与静态诊断
 
-`.telora` 使用 Tree-sitter 单一路径。语法位于 `tree-sitter-telora/grammar.js`，
-生成的 C parser 与手写 external scanner 一同编译；修改语法后在子模块运行
-`tree-sitter generate` 并提交生成结果，不手工修改生成代码。
-core 的 `syntax/telora/tree_sitter/` 负责分块输入、token 分类与验证；
-`tree_sitter.rs` 迭代投影到独立的 `cst.rs` 平坦语义 CST。节点分类使用数值 ID 映射，
-遍历携带父上下文，避免反复从根查找父节点。补全直接消费已保存的 CST token。
+`.telora` 编译器与格式化器已切换至纯 Rust 的 `crates/telora-cst/`（完整对齐 Tree-sitter 语法语义，零 C/Tree-sitter 构建依赖），`syntax/telora/{cst,ast,token}.rs` 负责复用平坦 CST 与借用语法视图。`tree-sitter-telora/` 仅保留供编辑器语法高亮/外部工具使用。
 
 JSON 使用 `telora-data/src/json/` 中的 Logos 局部词法识别与显式状态栈，分为
 parse-0 / parse-1：前者建立只有原文范围的扁平结构并检查资源配额，后者验证数字、
@@ -88,7 +83,7 @@ parse-1 将转换文本写入同一缓冲区，冻结文本后以借用的键建
 记录源码有效性，并分配扁平 HIR 节点及相应 resolve/type 槽。源码不完整也能产生可查询图，
 但不能因此获得执行资格。
 
-解析支持合作式取消：源码分块读取、Tree-sitter 进度回调、token/CST 遍历和结构诊断
+解析支持合作式取消：源码分块读取、token/CST 遍历和结构诊断
 均检查取消。取消后不发布部分 CST/MIR，也不回退旧解析器。编辑器的 QueryContext
 将取消及版本过期传入模块构图；单次节点操作和后续静态 Pass 仍有各自的检查粒度，
 这一机制不等同于资源总量配额或抢占式调度。
@@ -209,8 +204,9 @@ JSON/YAML 节点天然子节点优先；TOML 在 parse-1 完成后序整理。�
 不创建临时 Rope 或逐字符串的 owned-plan。
 
 Host 的 workspace/package 配置经共享 JSON 解析及 `json_serde` 适配取得 Rust 结构。
-编译器侧完整宿主描述属于 `telora.tooling`，使用类型固定的 serde 协议读取；发布时移除。
-发布 `telora.manifest` 仅保留 ABI 版本，类型反射与回收使用 Guest 内的编译后镜像。
+发布制品使用 `telora.gc.manifest`、`telora.gc.data` 与 `telora.gc.build` 自定义段；
+`telora build --sdk` 额外携带脱源码纯接口清单 `telora.sdk.meta` 与可选独立插件段 `telora.sdk.stage0`。
+旧的 `telora.tooling`、`telora.manifest` 和 `telora.snapshot` 段已随旧线性内存后端移除。
 Guest 中的数据解析使用 telora-data。独立 runner 的制品 envelope、服务响应与 LSP
 协议使用 serde_json；这些 Host 协议与 Telora 的 JSON 数据解析不是同一入口。
 数据字节先传入 Guest，再接受格式与 DataLimits 检查；只有成功解析才安装为语言值。
@@ -343,7 +339,28 @@ filter 和 Seq/Sink collect 从零容量开始，第一个结果分配单槽，�
 内部 push 仅在可写 RawArray 的 view.end 等于 raw.len 时复用尾部；历史视图和
 代码静态对象均分叉。非零 start 的视图保持自身计数与 raw end 分开计算。
 字段操作与构造胶水消费已闭合的布局证据。
-具体尺寸与表示以 `telora-wasm-shared/src/abi.rs` 和生成器为准，不构成发布 ABI。
+具体尺寸与表示以 `crates/telora-wasm-gc/src/types.rs` 和 `host_abi.rs` 为准，不构成发布 ABI。
+
+### WasmGC 统一表示与 Host ABI（当前后端）
+
+`crates/telora-wasm-gc` 将封闭类型表映射为强类型 WasmGC 类型，固定预留索引如下：
+`TY_BYTES` (0)、`TY_INT` (1)、`TY_FLOAT` (2)、`TY_BOOL` (3)、`TY_UNIT` (4)、
+`TY_STR` (5)、`TY_BYTES_VAL` (6)、`TY_META` (7)、`TY_HANDLE` (8)、`TY_ANY_ARR` (9)、
+`TY_TEST` (10)、`TY_JSON_BUF` (11)，用户复合类型从 `REC_BASE` (12) 起分配。
+普通值首字段为 `loc: i64`；枚举通过 `sub` / `sub final` + `br_table` + `ref.cast` 派发；
+尾调用直接使用 Wasm 原生 `return_call` / `return_call_ref`；语言失败通过返回 `(ref null $Ret)` 传播。
+
+`host_abi.rs` 固定 `telora_host` 导入表（当前 `HOST_IMPORT_COUNT = 66`，slot 65 为 `sdk_staged_call`）。
+已落地的纯 WasmGC 热路径包括：
+- 标量拆箱与拆箱函数特化（`emit_unboxed.rs`）；
+- Regex 字节 DFA 快路径（`emit_regex_dfa.rs`）；
+- 纯 WasmGC UTF-8 `string::length` 码点计数（`emit_natives.rs`）；
+- 单遍流式 JSON 解析与解码融合（`emit_json_parse.rs`、`emit_json_decode.rs`）；
+- 模块化 JSON 编码子模块 `emit_json_encode/`：
+  - `buffer.rs`（L1）：`TY_JSON_BUF` 可增长字节缓冲与紧凑 `json::stringify(Value)`（有限 `Float` 复用 `IMP_FLOAT_TO_STR`，零 Host ABI 变更）；
+  - `direct.rs`（L2）：`std::json::encode` / `Special::JsonEncodeDirect(TypeId)` 直写编码，以及 `json::stringify(codec::encode(..))` 调用点融合（WasmGC 与 `telora-js` 均已支持）；
+  - `sink.rs`（L3）：`Special::JsonSink` 出口特化，穿透 `TransformService` / `ServiceCollection`、`if`/`match`/`block` 与内联 `Value::Object`/`Value::Array` 直写字节缓冲（未按字典序书写的对象字段先按源码顺序求值到局部暂存变量，再按 canonical key 顺序写出以保留副作用顺序）；
+- 外部 `sdk_staged_call` 直传 JSON 字节（`emit_staged.rs`、`sdk_host.rs`）：编译期将 `record.plan` 预序列化为 JSON 字节常量，参数直接流式写入 `TY_JSON_BUF`（跳过中间 `Value` 构造与宿主侧 `stringify_value_ref`），热 SDK 实例仍通过 `__telora_sdk_call` 消费解码后的 `Value`。
 
 MIR 的 value_materializations 按表达式记录 enum/Bool 与 newtype 构造事实，类型
 来自该节点或封闭泛型实例，Loc 来自该节点。seal 检查身份别名边界、variant 与签名；
@@ -406,8 +423,7 @@ Guest trap 使 Session 终止，拒绝继续执行、分配或改变根；语言
 源图保持原址和所有权；导入将镜像重定位为普通独立分配，并通过长期根保活。
 恢复后的对象参与准确 GC。服务 reset 清理调用状态、scratch、pin 和已消费反馈，
 对象回收由 GC 决定。内部 ABI 版本为 38；旧 Wasm 制品需重新生成。
-`interpreter!` 在构造时捕获输入函数，工厂和适配器使用普通值引用环境；
-没有适配器 memo 槽或 raw-parent 环境，回收按实际闭包环境布局追踪。
+注：上述段落保留早期线性内存 Rust RT 设计说明作参考；当前 WasmGC 后端已移除 `interpreter!`、shadow frame、`frame_scratch` 及手工线性内存分配器，运行时对象生命周期完全由 Wasmtime 的 `Collector::Copying` 与 Cranelift stack map 管理。
 
 Loc 标记值的产生处：字面量、类型域物化、计算和构造写入对应表达式的位置；
 绑定、字段/元素读取及返回已有值转发原来源。native 计算的新值使用调用处，
@@ -604,8 +620,7 @@ fixture 仅累计已接受的源文本字节作为粗略输入边界，保留展
 动态对象与资源。Host 恢复执行 globals、debug 游标和每次请求的 fuel。
 输出及 Host ABI 缓冲区必须先消费并释放。临时 parse 不登记请求来源，来源表保留
 初始化时的名称/BOLs。JSON writer 在普通语言失败路径也显式释放。
-只有 trap/poisoned 状态或清理本身失败时，才复用 wasmi Module 创建新 store/instance，
-恢复初始化快照及全部 mutable globals（包括 Rust stack pointer）。函数表固定。
+只有 trap/poisoned 状态或清理本身失败时，才复用 Wasmtime `Module` 创建新 store/instance（当前 `--snapshot` 暂缓支持）。
 两条恢复路径都不重复 codegen、数据加载或 init；保留快照是异常恢复策略，不是旧值布局。
 
 ## 9. CLI 与 LSP 的阶段边界
@@ -653,18 +668,16 @@ LSP 的 `mir_workspace` 把文档覆盖内容和磁盘清单送入同一静态�
 - 构造校验覆盖新的合法值边界，不能用跳过检查换取性能。
 - query/LSP 可观察失败图，执行入口只能接受成功 seal 的图。
 
-验证入口包括三个 resolve 模块的单元测试、`crates/telora-wasm/src/tests/` 的
-执行与回收测试，以及 `crates/telora/tests/cli/`、`tests/runtime/` 和
-`tests/language/`。语言规则与诊断回归优先使用 Telora 用例，检查成功、拒绝、来源、
-泛型实例以及构造/解码/更新边界。
+验证入口包括三个 resolve 模块的单元测试、`crates/telora-wasm-gc/src/tests/` 与
+`crates/telora-js/src/tests.rs` 的执行与编码测试，以及 `crates/telora/tests/cli/`、`tests/runtime/` 和
+`tests/language/`。慢速压测/基准用例已标记为 `#[ignore]`，建议使用 `cargo test --release --workspace` 运行。
 
-完整构建的确定性覆盖静态身份与所选执行闭包；Wasm 测试覆盖生成代码、初始化、
-数据来源和长期服务根。Wasm 制品由 `telora build` 发布；`--snapshot` 可在 custom
-section 中携带 ready service 状态，移除被其覆盖的数据模块镜像。`telora-run`
-使用 wasmi 独立加载；普通制品接收外部来源并初始化，快照制品恢复固化状态，拒绝来源覆盖。
-两个 CLI 共用 `telora-run::transport` 的 JSONL/TCP HTTP/Unix socket HTTP 传输层，
-执行回调保持串行，各自执行入口负责 reset 和资源配额。HTTP 分帧由 Hyper 处理。
-引擎替换与进一步减少复制不属于当前路径。
+完整构建的确定性覆盖静态身份与所选执行闭包；WasmGC 测试覆盖生成代码、初始化、
+数据来源、JSON 编解码与长期服务根。WasmGC 制品由 `telora build`（`telora.gc.*`）和
+`telora build --sdk`（额外携带 `telora.sdk.meta` / `telora.sdk.stage0`）发布；
+`telora-run` 使用 Wasmtime 独立加载并执行单次 stdin JSON 请求。
+`--snapshot`、`--staged`、`--serve` 与 `--located-input` 在当前 WasmGC 运行时中暂缓支持；
+常驻 stdio JSONL 宿主由 `telora service-host --artifact app.wasm` 和 `telora sdk-host --sdk sdk.wasm` 提供。
 
 
 ### 构建期双路产出
