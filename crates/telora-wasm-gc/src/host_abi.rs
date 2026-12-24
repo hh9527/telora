@@ -158,7 +158,7 @@ pub fn append_host_imports(types: &mut TypeRegistry, imports: &mut ImportSection
         ("global_leave", vec![], vec![]),
         ("regex_check_fields", vec![ValType::I64, ValType::I32, any_arr_r], vec![ValType::I32]),
         ("fmt_concat", vec![abs_arr, ValType::I32, ValType::I32, abs_arr, ValType::I32, ValType::I32], vec![ValType::I32]),
-        ("sdk_staged_call", vec![arr_r, ValType::I32, ValType::I32, abs_struct, abs_struct, ValType::I64], vec![abs_struct_opt]),
+        ("sdk_staged_call", vec![arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32, arr_r, ValType::I32, ValType::I32, ValType::I64], vec![abs_struct_opt]),
     ];
 
     for (name, params, results) in specs {

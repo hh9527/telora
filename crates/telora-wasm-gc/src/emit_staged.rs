@@ -2,9 +2,10 @@
 use crate::{
     codegen::{GLOBAL_DECODE_BLAME, GLOBAL_DECODE_MSG, GLOBAL_DECODE_SUBJ},
     emit::Emitter,
+    emit_json_encode::INITIAL_JSON_BUF_CAP,
     host_abi::*,
     plan::{Key, Special},
-    types::{TY_STR, ref_abstract, ref_concrete},
+    types::{TY_BYTES, TY_JSON_BUF, TY_STR, ref_abstract, ref_concrete},
 };
 use serde_json::Value as JsonValue;
 use telora_core::mir::{HirId, Role, StagedRuntimeTarget, TypeId};
@@ -37,42 +38,41 @@ impl Emitter<'_> {
             return Err("WasmGC: staged call argument count mismatch".into());
         }
 
-        let mut encoded_args = Vec::with_capacity(arg_nodes.len());
-        for (i, &arg_node) in arg_nodes.iter().enumerate() {
-            if record.arg_is_type[i] {
-                encoded_args.push(self.staged_value_variant(node, value_ty, "None", None)?);
-                continue;
-            }
-            let arg_ty = record.arg_types[i];
-            let arg_val = self.expression(arg_node)?;
-            if arg_ty == value_ty {
-                encoded_args.push(arg_val);
-            } else {
-                let key = Key {
-                    special: Special::Encode(arg_ty, value_ty),
-                    callable: true,
-                    ..self.plan.root
-                };
-                let fn_idx = *self
-                    .plan
-                    .functions
-                    .get(&key)
-                    .ok_or("WasmGC: staged call encoder not planned")?;
-                self.push_local(arg_val);
-                self.push_node_loc(arg_node)?;
-                self.emit(I::Call(fn_idx));
-                let encoded = self.unwrap_or_return_null(
-                    self.types.valtype(value_ty, true),
-                    self.current_return_valtype()?,
-                );
-                encoded_args.push(encoded);
-            }
-        }
-
-        let args_arr = self.build_gc_array(node, args_arr_ty, &encoded_args)?;
-        let plan_val = self.emit_json_as_gc_value(node, value_ty, &record.plan)?;
         let raw_ret = match &record.runtime_target {
             StagedRuntimeTarget::Local(runtime_symbol) => {
+                let mut encoded_args = Vec::with_capacity(arg_nodes.len());
+                for (i, &arg_node) in arg_nodes.iter().enumerate() {
+                    if record.arg_is_type[i] {
+                        encoded_args.push(self.staged_value_variant(node, value_ty, "None", None)?);
+                        continue;
+                    }
+                    let arg_ty = record.arg_types[i];
+                    let arg_val = self.expression(arg_node)?;
+                    if arg_ty == value_ty {
+                        encoded_args.push(arg_val);
+                    } else {
+                        let key = Key {
+                            special: Special::Encode(arg_ty, value_ty),
+                            callable: true,
+                            ..self.plan.root
+                        };
+                        let fn_idx = *self
+                            .plan
+                            .functions
+                            .get(&key)
+                            .ok_or("WasmGC: staged call encoder not planned")?;
+                        self.push_local(arg_val);
+                        self.push_node_loc(arg_node)?;
+                        self.emit(I::Call(fn_idx));
+                        let encoded = self.unwrap_or_return_null(
+                            self.types.valtype(value_ty, true),
+                            self.current_return_valtype()?,
+                        );
+                        encoded_args.push(encoded);
+                    }
+                }
+                let args_arr = self.build_gc_array(node, args_arr_ty, &encoded_args)?;
+                let plan_val = self.emit_json_as_gc_value(node, value_ty, &record.plan)?;
                 let rt_key = *self
                     .plan
                     .globals
@@ -83,15 +83,77 @@ impl Emitter<'_> {
                 self.invoke_closure(node, rt_cb, &[plan_val, args_arr], rt_fn_ty)?
             }
             StagedRuntimeTarget::External(op_name) => {
-                let args_val = self.staged_value_variant(node, value_ty, "Array", Some(args_arr))?;
+                let plan_bytes = serde_json::to_vec(&record.plan)
+                    .map_err(|e| format!("WasmGC: staged plan JSON encode: {e}"))?;
+                let buf_l = self.local(ref_concrete(true, TY_JSON_BUF));
+                self.extend([
+                    I::I32Const(INITIAL_JSON_BUF_CAP),
+                    I::ArrayNewDefault(TY_BYTES),
+                    I::I32Const(0),
+                    I::StructNew(TY_JSON_BUF),
+                    I::LocalSet(buf_l),
+                ]);
+                self.emit_json_write_static_bytes(buf_l, b"[");
+                for (i, &arg_node) in arg_nodes.iter().enumerate() {
+                    if i > 0 {
+                        self.emit_json_write_static_bytes(buf_l, b",");
+                    }
+                    if record.arg_is_type[i] {
+                        self.emit_json_write_static_bytes(buf_l, b"null");
+                        continue;
+                    }
+                    let arg_ty = record.arg_types[i];
+                    let arg_val = self.expression(arg_node)?;
+                    let is_scalar = matches!(
+                        self.mir.types[arg_ty.index()].constructor,
+                        telora_core::mir::TypeConstructor::Int
+                            | telora_core::mir::TypeConstructor::Float
+                            | telora_core::mir::TypeConstructor::Bool
+                            | telora_core::mir::TypeConstructor::String
+                    );
+                    if arg_ty == value_ty
+                        || is_scalar
+                        || self.plan.json_direct_encoders.contains_key(&arg_ty)
+                    {
+                        self.emit_json_encode_child(buf_l, arg_ty, arg_val)?;
+                    } else {
+                        let key = Key {
+                            special: Special::Encode(arg_ty, value_ty),
+                            callable: true,
+                            ..self.plan.root
+                        };
+                        let fn_idx = *self
+                            .plan
+                            .functions
+                            .get(&key)
+                            .ok_or("WasmGC: staged call fallback encoder not planned")?;
+                        self.push_local(arg_val);
+                        self.push_node_loc(arg_node)?;
+                        self.emit(I::Call(fn_idx));
+                        let encoded = self.unwrap_or_return_null(
+                            self.types.valtype(value_ty, true),
+                            self.current_return_valtype()?,
+                        );
+                        self.emit_json_encode_child(buf_l, value_ty, encoded)?;
+                    }
+                }
+                self.emit_json_write_static_bytes(buf_l, b"]");
+
                 let value_wasm_ty = self
                     .types
                     .wasm_type(value_ty)
                     .ok_or("WasmGC: Value has no wasm type")?;
                 self.emit_bytes_array(op_name.as_bytes());
                 self.extend([I::I32Const(0), I::I32Const(op_name.len() as i32)]);
-                self.push_local(plan_val);
-                self.push_local(args_val);
+                self.emit_bytes_array(&plan_bytes);
+                self.extend([I::I32Const(0), I::I32Const(plan_bytes.len() as i32)]);
+                self.extend([
+                    I::LocalGet(buf_l),
+                    I::StructGet { struct_type_index: TY_JSON_BUF, field_index: 0 },
+                    I::I32Const(0),
+                    I::LocalGet(buf_l),
+                    I::StructGet { struct_type_index: TY_JSON_BUF, field_index: 1 },
+                ]);
                 self.push_node_loc(node)?;
                 self.emit(I::Call(IMP_SDK_STAGED_CALL));
                 let raw_struct = self.unwrap_or_return_null(

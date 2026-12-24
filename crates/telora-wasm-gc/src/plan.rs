@@ -36,6 +36,7 @@ pub enum Special {
     Unboxed,
     JsonDecodeDirect(TypeId),
     JsonEncodeDirect(TypeId),
+    JsonSink,
     RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
@@ -91,6 +92,7 @@ impl Key {
         Ok(match self.special {
             Special::Equal(_) => unreachable!("Equal returns i32"),
             Special::JsonEncodeDirect(_) => unreachable!("JsonEncodeDirect returns i32"),
+            Special::JsonSink => unreachable!("JsonSink returns i32"),
             Special::Parse(target)
             | Special::Encode(_, target)
             | Special::Decode(_, target)
@@ -212,6 +214,7 @@ pub struct Plan {
     pub custom_encode_types: BTreeSet<TypeId>,
     pub json_direct_encoders: BTreeMap<TypeId, u32>,
     pub json_encode_closures: BTreeMap<Key, (TypeId, u32)>,
+    pub json_sink_fns: BTreeMap<Key, u32>,
 }
 
 impl Plan {
@@ -269,6 +272,7 @@ impl Plan {
             custom_encode_types: BTreeSet::new(),
             json_direct_encoders: BTreeMap::new(),
             json_encode_closures: BTreeMap::new(),
+            json_sink_fns: BTreeMap::new(),
         };
 
         for &sym in executable.globals() {
@@ -693,7 +697,41 @@ impl Plan {
                 json_encode_entries.push((clo_key, src_ty));
             }
         }
+        let mut has_external_staged_call = false;
+        let mut fallback_encode_pairs: Vec<(TypeId, TypeId)> = Vec::new();
         for r in executable.closure().nodes() {
+            if let Some(record) = mir.staged_calls.get(&r.node)
+                && matches!(
+                    record.runtime_target,
+                    telora_core::mir::StagedRuntimeTarget::External(_)
+                )
+            {
+                has_external_staged_call = true;
+                let value_ty = record.value_type;
+                for (&arg_ty, &is_type) in record.arg_types.iter().zip(&record.arg_is_type) {
+                    if is_type || arg_ty == value_ty {
+                        continue;
+                    }
+                    if crate::emit_json_encode::is_direct_json_encode_target(
+                        mir,
+                        &plan,
+                        types,
+                        arg_ty,
+                        &mut BTreeSet::new(),
+                    ) {
+                        crate::emit_json_encode::collect_direct_json_encode_types(
+                            mir,
+                            &plan,
+                            types,
+                            arg_ty,
+                            false,
+                            &mut json_direct_encode_types,
+                        );
+                    } else {
+                        fallback_encode_pairs.push((arg_ty, value_ty));
+                    }
+                }
+            }
             let rkey = Key {
                 node: r.node,
                 instance: r.instance,
@@ -722,9 +760,76 @@ impl Plan {
                 );
             }
         }
+        while let Some((src, dst)) = fallback_encode_pairs.pop() {
+            let ek = Key {
+                special: Special::Encode(src, dst),
+                callable: true,
+                ..plan.root
+            };
+            if plan.functions.contains_key(&ek) {
+                continue;
+            }
+            plan.functions.insert(ek, 0);
+            if src == dst {
+                continue;
+            }
+            if matches!(
+                mir.types[src.index()].constructor,
+                T::Array | T::Dict | T::Tuple | T::Option
+            ) {
+                fallback_encode_pairs
+                    .extend(mir.types[src.index()].arguments.iter().map(|&c| (c, dst)));
+            }
+            let lay = &types.layouts[src.index()];
+            fallback_encode_pairs.extend(lay.field_types.iter().map(|&t| (t, dst)));
+            fallback_encode_pairs.extend(lay.variant_payloads.iter().flatten().map(|&t| (t, dst)));
+        }
+
+        // Fixed-point JsonSink specialization seeded from every `json::stringify(arg)`.
+        let mut sink_seen: BTreeSet<Key> = BTreeSet::new();
+        let mut sink_worklist: Vec<Key> = Vec::new();
+        for r in executable.closure().nodes() {
+            let rkey = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: false,
+                special: Special::Normal,
+            };
+            if let Some(arg) = crate::emit_json_encode::is_json_stringify_call(mir, rkey, r.node) {
+                crate::emit_json_encode::collect_json_sink_expr(
+                    mir,
+                    &plan,
+                    types,
+                    rkey,
+                    arg,
+                    &mut json_direct_encode_types,
+                    &mut sink_worklist,
+                    &mut sink_seen,
+                );
+            }
+        }
+        let mut sink_processed = 0usize;
+        while sink_processed < sink_worklist.len() {
+            let ck = sink_worklist[sink_processed];
+            sink_processed += 1;
+            if let Ok(body) = child(mir, ck.node, Role::Body) {
+                crate::emit_json_encode::collect_json_sink_expr(
+                    mir,
+                    &plan,
+                    types,
+                    ck,
+                    body,
+                    &mut json_direct_encode_types,
+                    &mut sink_worklist,
+                    &mut sink_seen,
+                );
+            }
+        }
+
         if !unboxed_candidates.is_empty()
             || !json_direct_types.is_empty()
             || !json_direct_encode_types.is_empty()
+            || !sink_worklist.is_empty()
         {
             for &(_, uk, _) in &unboxed_candidates {
                 plan.functions.insert(uk, 0);
@@ -745,6 +850,15 @@ impl Plan {
                         special: Special::JsonEncodeDirect(et),
                         callable: true,
                         ..plan.root
+                    },
+                    0,
+                );
+            }
+            for &ck in &sink_worklist {
+                plan.functions.insert(
+                    Key {
+                        special: Special::JsonSink,
+                        ..ck
                     },
                     0,
                 );
@@ -781,12 +895,22 @@ impl Plan {
                 let fn_idx = plan.json_direct_encoders[&src_ty];
                 plan.json_encode_closures.insert(clo_key, (src_ty, fn_idx));
             }
+            for ck in sink_worklist {
+                let sk = Key {
+                    special: Special::JsonSink,
+                    ..ck
+                };
+                plan.json_sink_fns.insert(ck, plan.functions[&sk]);
+            }
         }
         for (&key, &fidx) in &plan.functions {
             if key.callable
                 && !matches!(
                     key.special,
-                    Special::Unboxed | Special::JsonDecodeDirect(_) | Special::JsonEncodeDirect(_)
+                    Special::Unboxed
+                        | Special::JsonDecodeDirect(_)
+                        | Special::JsonEncodeDirect(_)
+                        | Special::JsonSink
                 )
             {
                 plan.declared_funcs.insert(fidx);
@@ -883,7 +1007,11 @@ impl Plan {
             plan.fn_regex_dfa_match = Some(next_helper);
             next_helper += 1;
         }
-        if has_json_stringify || !plan.json_direct_encoders.is_empty() {
+        if has_json_stringify
+            || has_external_staged_call
+            || !plan.json_direct_encoders.is_empty()
+            || !plan.json_sink_fns.is_empty()
+        {
             plan.fn_json_buf_ensure = Some(next_helper);
             plan.fn_json_buf_write_raw = Some(next_helper + 1);
             plan.fn_json_buf_write_int = Some(next_helper + 2);
@@ -1088,7 +1216,12 @@ impl Plan {
         }
         let mut pending = Vec::new();
         for r in executable.closure().nodes() {
-            if let Some(record) = mir.staged_calls.get(&r.node) {
+            if let Some(record) = mir.staged_calls.get(&r.node)
+                && matches!(
+                    record.runtime_target,
+                    telora_core::mir::StagedRuntimeTarget::Local(_)
+                )
+            {
                 let value_ty = self.staged_call_value_ty(mir, record)?;
                 for (&arg_ty, &is_type) in record.arg_types.iter().zip(&record.arg_is_type) {
                     if !is_type && arg_ty != value_ty {

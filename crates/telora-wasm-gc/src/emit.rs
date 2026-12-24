@@ -96,6 +96,21 @@ impl<'a> Emitter<'a> {
                 ],
                 Some(2),
             ),
+            Special::JsonSink => {
+                let fn_ty = key.effective_ty(mir, key.node)?;
+                let (&_, args) = mir.types[fn_ty.index()]
+                    .arguments
+                    .split_last()
+                    .ok_or("WasmGC: JsonSink callable lacks return type")?;
+                let mut params = Vec::with_capacity(args.len() + 2);
+                for &arg in args {
+                    params.push(types.valtype(arg, false));
+                }
+                params.push(ref_concrete(false, crate::types::TY_JSON_BUF));
+                params.push(ValType::I64);
+                let loc_idx = params.len() as u32 - 1;
+                (params, Some(loc_idx))
+            }
             Special::Equal(ty) => {
                 let vt = types.valtype(ty, false);
                 (vec![vt, vt], None)
@@ -249,7 +264,10 @@ impl<'a> Emitter<'a> {
         (self.key.callable
             && matches!(self.key.special, Special::Normal | Special::Unboxed)
             && matches!(self.mir.hir[self.key.node.index()].kind, HirKind::Closure))
-            || matches!(self.key.special, Special::JsonEncodeDirect(_))
+            || matches!(
+                self.key.special,
+                Special::JsonEncodeDirect(_) | Special::JsonSink
+            )
     }
 
     pub fn dec_call_depth(&mut self) {
@@ -317,7 +335,7 @@ impl<'a> Emitter<'a> {
 
     pub fn current_return_valtype(&self) -> Result<ValType, String> {
         match self.key.special {
-            Special::Equal(_) | Special::JsonEncodeDirect(_) => Ok(ValType::I32),
+            Special::Equal(_) | Special::JsonEncodeDirect(_) | Special::JsonSink => Ok(ValType::I32),
             Special::Parse(t)
             | Special::Encode(_, t)
             | Special::Decode(_, t)
@@ -719,6 +737,7 @@ pub fn compile_function(
         Special::Unboxed => emit.emit_unboxed_closure()?,
         Special::JsonDecodeDirect(target) => emit.emit_json_decode_direct(target)?,
         Special::JsonEncodeDirect(src) => emit.emit_json_encode_direct(src)?,
+        Special::JsonSink => emit.emit_json_sink_closure()?,
         Special::Equal(ty) => emit.emit_compare_type(ty)?,
         Special::Parse(ty) => {
             let v = emit.emit_parse_type(ty)?;

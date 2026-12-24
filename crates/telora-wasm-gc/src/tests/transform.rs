@@ -336,3 +336,127 @@ pub type MainService = struct {
     assert_eq!(r2["error"], false);
     assert_eq!(r2["ok"], 53);
 }
+
+#[test]
+fn transform_service_and_collection_json_sink_skip_value() {
+    let src = r#"use std::codec as codec;
+use std::transform_service as service;
+use std::value::{Value};
+
+type Item = struct { label: String, count: Int };
+
+def handle_req: Fn(Value) -> Value = fn(req) {
+    match req {
+        Value::String("encoded") => {
+            let it: Item = { label: "ok", count: 7 };
+            codec::encode(it)
+        },
+        Value::String("unsorted") => {
+            let arr: Array(Item) = [{ label: "x", count: 1 }];
+            Value::Object({
+                z: Value::Int(1.dbg!("first")),
+                a: codec::encode(arr.dbg!("second")),
+                m: Value::String("mid".dbg!("third")),
+            })
+        },
+        Value::String("opaque") => req,
+        Value::String("fail_order") => Value::Object({
+            z: Value::Int(if True { fail!("z-first") } else { 0 }),
+            a: Value::Int(if True { fail!("a-second") } else { 1 }),
+        }),
+        _ => if req == Value::Int(1) { Value::True } else { Value::None },
+    }
+};
+
+type Api = struct {};
+impl service::TransformService for Api {
+    init: fn(ctx) { {}.ty!(Self) },
+    transform: fn(self, input) { handle_req(input) },
+};
+
+@service::ServiceCollection
+pub type MainService = struct {
+    @service::ServiceCollection::slot("api")
+    api: Api,
+};
+"#;
+    let full_src = format!(
+        "{src}\nuse std::_entry::collection as __entry;\n#[allow(unused)]\npub def __entry_main: __entry::Plan = __entry::prepare((MainService).type);"
+    );
+    let mut host = ServiceTestHost {
+        app_src: full_src,
+        data_name: None,
+    };
+    let resolver = PluginResolver::InMemory(BTreeMap::new());
+    let mut cache = AutoImplCache::default();
+    let mir = expand_auto_impls(&resolver, &mut cache, &mut host)
+        .unwrap_or_else(|(m, e)| panic!("expand failed: {e}\n{}", m.map(|x| x.dump()).unwrap_or_default()));
+    let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("unbound root");
+    };
+    let sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "__entry_main")
+        .unwrap();
+    let sealed = mir.seal().expect("seal");
+    let exe = sealed.seal_export(sym).expect("seal_export");
+
+    // Verify Plan::new specialized dispatch_slot -> transform -> handle_req into JsonSink!
+    let mut types = crate::types::TypeRegistry::build_for_executable(&exe).expect("types");
+    let plan = crate::plan::Plan::new(&exe, &mut types).expect("plan");
+    assert!(
+        plan.json_sink_fns.len() >= 3,
+        "expected >= 3 JsonSink functions (dispatch_slot, transform, handle_req), got {}",
+        plan.json_sink_fns.len()
+    );
+
+    let wasm = compile_service(&exe).expect("compile_service").wasm_bytes;
+    let mut session = GcTransformSession::load(&wasm, 20_000_000, 500_000, 8 << 20).unwrap();
+    assert!(session.initialize(&[]).unwrap().success);
+
+    let r1: serde_json::Value =
+        serde_json::from_slice(&session.transform(br#"{"method":"api","input":"encoded"}"#).unwrap())
+            .unwrap();
+    assert_eq!(r1["error"], false);
+    assert_eq!(r1["ok"], serde_json::json!({"count": 7, "label": "ok"}));
+
+    let raw2 = String::from_utf8(
+        session
+            .transform(br#"{"method":"api","input":"unsorted"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let r2: serde_json::Value = serde_json::from_str(&raw2).unwrap();
+    assert_eq!(r2["error"], false);
+    assert_eq!(
+        r2["ok"],
+        serde_json::json!({"a": [{"count": 1, "label": "x"}], "m": "mid", "z": 1})
+    );
+    // Keys must appear in canonical sorted order on the wire: "a", "m", "z".
+    let pos_a = raw2.find("\"a\":").unwrap();
+    let pos_m = raw2.find("\"m\":").unwrap();
+    let pos_z = raw2.find("\"z\":").unwrap();
+    assert!(pos_a < pos_m && pos_m < pos_z, "keys not sorted in {raw2}");
+
+    // Source evaluation order must remain z ("first") -> a ("second") -> m ("third").
+    let r3: serde_json::Value = serde_json::from_slice(
+        &session
+            .transform(br#"{"method":"api","input":"fail_order"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r3["error"], true);
+    assert_eq!(r3["diagnostics"][0]["message"], "z-first");
+
+    let r4: serde_json::Value =
+        serde_json::from_slice(&session.transform(br#"{"method":"api","input":"opaque"}"#).unwrap())
+            .unwrap();
+    assert_eq!(r4["error"], false);
+    assert_eq!(r4["ok"], "opaque");
+
+    let r5: serde_json::Value =
+        serde_json::from_slice(&session.transform(br#"{"method":"api","input":1}"#).unwrap())
+            .unwrap();
+    assert_eq!(r5["error"], false);
+    assert_eq!(r5["ok"], true);
+}

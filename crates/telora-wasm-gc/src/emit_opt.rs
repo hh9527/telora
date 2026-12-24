@@ -27,22 +27,33 @@ impl Emitter<'_> {
     }
 
     fn try_emit_fused_json_stringify(&mut self, call_node: HirId) -> Result<Option<u32>, String> {
-        let Some((val_arg, src_ty)) = crate::emit_json_encode::match_fused_stringify_encode_arg(
+        if let Some((val_arg, src_ty)) = crate::emit_json_encode::match_fused_stringify_encode_arg(
             self.mir,
             self.key,
             &self.plan.custom_encode_types,
             call_node,
-        ) else {
-            return Ok(None);
-        };
-        let Some(&direct_fn) = self.plan.json_direct_encoders.get(&src_ty) else {
-            return Ok(None);
-        };
-        let val_l = self.expression(val_arg)?;
-        let actual_ty = self.effective_ty(val_arg)?;
-        let adapted = self.adapt(val_arg, actual_ty, src_ty, val_l)?;
-        self.emit_json_encode_buf_call(call_node, adapted, direct_fn)
-            .map(Some)
+        ) && let Some(&direct_fn) = self.plan.json_direct_encoders.get(&src_ty)
+        {
+            let val_l = self.expression(val_arg)?;
+            let actual_ty = self.effective_ty(val_arg)?;
+            let adapted = self.adapt(val_arg, actual_ty, src_ty, val_l)?;
+            return self
+                .emit_json_encode_buf_call(call_node, adapted, direct_fn)
+                .map(Some);
+        }
+        if let Some(arg) = crate::emit_json_encode::is_json_stringify_call(self.mir, self.key, call_node)
+            && self.plan.fn_json_stringify_val.is_some()
+            && crate::emit_json_encode::expr_benefits_from_json_sink(
+                self.mir,
+                self.plan,
+                self.types,
+                self.key,
+                arg,
+            )
+        {
+            return self.emit_json_sink_call_node(call_node, arg).map(Some);
+        }
+        Ok(None)
     }
 
     fn unwrap_type_apply(&self, mut node: HirId) -> Option<HirId> {

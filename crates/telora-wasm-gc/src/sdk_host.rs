@@ -4,7 +4,7 @@ use crate::{
     auto_impl::runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes, sha256_hex},
     host::{GcRuntimeConfig, StoreState, read_bytes_slice},
     host_encode::{TypePres, encode_json_to_anyref},
-    host_json::{parse_json_bytes_to_value_ref, stringify_value_ref},
+    host_json::parse_json_bytes_to_value_ref,
     output::{decode_anyref, decode_diagnostics, gc_value_to_serde_json},
     sdk::{SdkMetadata, read_sdk_artifact},
     session::{GcCompiled, GcDataInput, GcEngine, GcEvalOutcome, GcJsonCallOutcome, GcSession, inject_data_inputs, instantiate_store},
@@ -52,8 +52,12 @@ pub fn bind_sdk_host_import(linker: &mut wasmtime::Linker<StoreState>) -> wasmti
          op_arr: Rooted<wasmtime::ArrayRef>,
          op_start: i32,
          op_len: i32,
-         plan: Rooted<StructRef>,
-         args: Rooted<StructRef>,
+         plan_arr: Rooted<wasmtime::ArrayRef>,
+         plan_start: i32,
+         plan_len: i32,
+         args_arr: Rooted<wasmtime::ArrayRef>,
+         args_start: i32,
+         args_len: i32,
          loc_val: i64|
          -> wasmtime::Result<Option<Rooted<StructRef>>> {
             let op_bytes = read_bytes_slice(&mut caller, &op_arr, op_start, op_start + op_len)?;
@@ -63,24 +67,10 @@ pub fn bind_sdk_host_import(linker: &mut wasmtime::Linker<StoreState>) -> wasmti
                     .push_error("sdk_staged_call: invalid UTF-8 op name", loc_val);
                 return Ok(None);
             };
-            let plan_json = match stringify_value_ref(&mut caller, &plan) {
-                Ok(b) => b,
-                Err(msg) => {
-                    caller
-                        .data_mut()
-                        .push_error(format!("sdk_staged_call encode plan: {msg}"), loc_val);
-                    return Ok(None);
-                }
-            };
-            let args_json = match stringify_value_ref(&mut caller, &args) {
-                Ok(b) => b,
-                Err(msg) => {
-                    caller
-                        .data_mut()
-                        .push_error(format!("sdk_staged_call encode args: {msg}"), loc_val);
-                    return Ok(None);
-                }
-            };
+            let plan_json =
+                read_bytes_slice(&mut caller, &plan_arr, plan_start, plan_start + plan_len)?;
+            let args_json =
+                read_bytes_slice(&mut caller, &args_arr, args_start, args_start + args_len)?;
             let Some(bridge) = caller.data().sdk_bridge.clone() else {
                 caller
                     .data_mut()

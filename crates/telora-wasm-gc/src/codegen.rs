@@ -1379,6 +1379,20 @@ fn function_type_index(
             let s = types.valtype(src, false);
             Ok(types.alloc_fn_type(vec![buf, s, ValType::I64], vec![ValType::I32]))
         }
+        Special::JsonSink => {
+            let fn_ty = key.effective_ty(mir, key.node)?;
+            let (&_, arg_tys) = mir.types[fn_ty.index()]
+                .arguments
+                .split_last()
+                .ok_or("WasmGC: Special::JsonSink lacks return type")?;
+            let mut params = Vec::with_capacity(arg_tys.len() + 2);
+            for &arg in arg_tys {
+                params.push(types.valtype(arg, false));
+            }
+            params.push(ref_concrete(false, crate::types::TY_JSON_BUF));
+            params.push(ValType::I64);
+            Ok(types.alloc_fn_type(params, vec![ValType::I32]))
+        }
         Special::Equal(ty) => {
             let vt = types.valtype(ty, false);
             Ok(types.alloc_fn_type(vec![vt, vt], vec![ValType::I32]))
