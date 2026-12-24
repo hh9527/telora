@@ -350,6 +350,7 @@ pub fn query(context: PathBuf, args: QueryArgs) -> Result<i32, String> {
     let selector = match &args.command {
         QueryCommand::Exports(a) => &a.module_id,
         QueryCommand::At(a) => &a.selector.module_id,
+        QueryCommand::Methods(a) => &a.module_id,
         QueryCommand::Modules(_) => unreachable!(),
     };
     let mut inventory = Inventory::new(&context, selector.starts_with("std/"))?;
@@ -446,10 +447,24 @@ pub fn query(context: PathBuf, args: QueryArgs) -> Result<i32, String> {
                 {
                     let node = &mir.hir[reference.node.index()];
                     let slot = node.resolution.expect("reference has a resolve slot");
-                    let (resolution, target_id) = resolve_fields(reference.resolution);
+                    let (resolution, raw_target_id) = resolve_fields(reference.resolution);
+                    let target_id = raw_target_id.or_else(|| {
+                        MirQuery::new(&mir)
+                            .reference_target(reference.node)
+                            .map(|id| id.index())
+                    });
                     let name = match &node.kind {
                         telora_core::mir::HirKind::Variable(n)
                         | telora_core::mir::HirKind::PatternName(n) => Some(n.as_str()),
+                        telora_core::mir::HirKind::Field
+                        | telora_core::mir::HirKind::MethodTarget => node
+                            .children
+                            .iter()
+                            .find(|e| e.role == telora_core::mir::Role::Name)
+                            .and_then(|e| match &mir.hir[e.node.index()].kind {
+                                telora_core::mir::HirKind::Name(n) => Some(n.as_str()),
+                                _ => None,
+                            }),
                         _ => None,
                     };
                     emit(
@@ -475,6 +490,54 @@ pub fn query(context: PathBuf, args: QueryArgs) -> Result<i32, String> {
                         )?;
                     }
                 }
+            }
+        }
+        QueryCommand::Methods(args) => {
+            let query = MirQuery::new(&mir);
+            let mut entries = Vec::new();
+            for imp in &mir.inherent_implementations {
+                let in_module = imp.module.index() == module;
+                if args.target.is_none() && !in_module {
+                    continue;
+                }
+                let target_name = query.type_name(imp.target_type);
+                if args
+                    .target
+                    .as_deref()
+                    .is_some_and(|filter| !target_name.contains(filter))
+                {
+                    continue;
+                }
+                let decl_module = mir.modules[imp.module.index()].name.as_str();
+                for member in &imp.members {
+                    if !in_module && !member.is_pub {
+                        continue;
+                    }
+                    if args
+                        .pattern
+                        .as_deref()
+                        .is_some_and(|p| !member.name.contains(p))
+                    {
+                        continue;
+                    }
+                    entries.push((target_name.clone(), decl_module, member));
+                }
+            }
+            entries.sort_by_key(|(target, _, member)| (target.clone(), &member.name, member.symbol));
+            for (target_name, decl_module, member) in entries {
+                let ty = query.symbol_signature(member.symbol);
+                let loc = query
+                    .definition_locations(member.symbol)
+                    .next()
+                    .map(|loc| location(&mir, loc));
+                emit(
+                    json!({"schema": QUERY_SCHEMA, "module": decl_module, "record": "method",
+                    "authority": "authoritative", "target": target_name, "name": member.name,
+                    "symbol_id": member.symbol.index(),
+                    "kind": if member.is_receiver_method { "method" } else { "assoc" },
+                    "visibility": if member.is_pub { "pub" } else { "private" },
+                    "type": ty, "location": loc}),
+                )?;
             }
         }
         QueryCommand::Modules(_) => unreachable!(),

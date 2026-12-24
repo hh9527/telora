@@ -258,6 +258,8 @@ enum QueryCommand {
     Exports(QueryExportsArgs),
     /// Query local symbols in a module, or semantic facts at a source position.
     At(QueryAtArgs),
+    /// Query inherent impl methods and associated functions in a module.
+    Methods(QueryMethodsArgs),
 }
 
 #[derive(Args)]
@@ -288,6 +290,19 @@ struct QueryAtArgs {
     /// Query only these definition kinds: type, let, def, use.
     #[arg(short = 'k', long = "kind", value_name = "KINDS", value_parser = parse_kinds)]
     kinds: Option<KindSet>,
+}
+
+#[derive(Args)]
+struct QueryMethodsArgs {
+    /// Module selector, such as @src/lib or std/array.
+    #[arg(value_name = "MODULE_ID")]
+    module_id: String,
+    /// Filter impl target type names by a literal substring.
+    #[arg(short = 't', long = "type", value_name = "SUBSTRING", value_parser = non_empty)]
+    target: Option<String>,
+    /// Filter method names by a literal substring.
+    #[arg(short = 'p', long = "pattern", value_name = "SUBSTRING", value_parser = non_empty)]
+    pattern: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

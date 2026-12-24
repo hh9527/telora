@@ -215,7 +215,10 @@ async fn semantic_request(
             .target_at(location)
             .or_else(|| query.definition_at(location));
         let ty = definition
-            .filter(|id| !snapshot.mir.symbol_generics[id.index()].is_empty())
+            .filter(|id| {
+                !snapshot.mir.symbol_generics[id.index()].is_empty()
+                    || snapshot.mir.is_inherent_member_symbol(*id)
+            })
             .and_then(|id| query.symbol_signature(id))
             .or_else(|| {
                 query.type_at(location).map(|state| match state {
@@ -244,8 +247,16 @@ async fn semantic_request(
                     ),
                 },
             )),
-            (None, Some(ty)) => Some(lsp::MarkedString::String(ty)),
-            (None, None) => None,
+            (None, fallback_ty) => query
+                .reference_at(location)
+                .and_then(|reference| query.trait_member_hover(reference.node))
+                .map(|(name, sig)| {
+                    lsp::MarkedString::LanguageString(lsp::LanguageString {
+                        language: "telora".to_owned(),
+                        value: format!("decl {name}: {sig};"),
+                    })
+                })
+                .or_else(|| fallback_ty.map(lsp::MarkedString::String)),
         };
         let hover_range = query
             .reference_at(location)
@@ -298,6 +309,7 @@ async fn semantic_request(
                     _ => query.definition_locations(definition).next(),
                 },
             )
+            .or_else(|| query.definition_location_at(location))
             .and_then(|location| to_location(&snapshot, location, encoding));
         return encode(target.map(lsp::GotoDefinitionResponse::Scalar));
     }
@@ -340,16 +352,36 @@ async fn semantic_request(
                 .into_iter()
                 .filter_map(|candidate| {
                     let range = range?;
+                    let sig = candidate
+                        .symbol
+                        .and_then(|sym| query.symbol_signature(sym))
+                        .or_else(|| match candidate.ty {
+                            TypeState::Known(ty) => Some(query.type_name(ty)),
+                            _ => None,
+                        });
+                    let detail = if candidate.kind == MemberKind::TraitMethod {
+                        match (sig, candidate.container) {
+                            (Some(sig), Some(trait_name)) => {
+                                Some(format!("{sig} (trait {trait_name})"))
+                            }
+                            (None, Some(trait_name)) => Some(format!("trait {trait_name}")),
+                            (sig, None) => sig,
+                        }
+                    } else {
+                        sig
+                    };
                     Some(lsp::CompletionItem {
                         label: candidate.name.to_owned(),
                         kind: Some(match candidate.kind {
                             MemberKind::ModuleExport => lsp::CompletionItemKind::MODULE,
                             MemberKind::StructField => lsp::CompletionItemKind::FIELD,
+                            MemberKind::InherentMethod | MemberKind::TraitMethod => {
+                                lsp::CompletionItemKind::METHOD
+                            }
+                            MemberKind::InherentAssoc => lsp::CompletionItemKind::FUNCTION,
+                            MemberKind::EnumVariant => lsp::CompletionItemKind::ENUM_MEMBER,
                         }),
-                        detail: match candidate.ty {
-                            TypeState::Known(ty) => Some(query.type_name(ty)),
-                            _ => None,
-                        },
+                        detail,
                         sort_text: Some(candidate.name.to_owned()),
                         text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
                             range,
@@ -435,7 +467,7 @@ fn initialize(
             references_provider: Some(lsp::OneOf::Left(true)),
             completion_provider: Some(lsp::CompletionOptions {
                 resolve_provider: Some(false),
-                trigger_characters: Some(vec![".".to_owned()]),
+                trigger_characters: Some(vec![".".to_owned(), ":".to_owned()]),
                 ..lsp::CompletionOptions::default()
             }),
             ..lsp::ServerCapabilities::default()

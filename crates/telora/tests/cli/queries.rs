@@ -453,3 +453,82 @@ fn query_and_cli_jsonl_use_one_based_lines_and_zero_based_utf8_columns() {
             .success()
     );
 }
+
+#[test]
+fn query_methods_and_method_call_references() {
+    let cwd = fixture();
+    let std_methods = telora(&cwd)
+        .args(["query", "methods", "std/array", "-p", "map"])
+        .output()
+        .unwrap();
+    assert!(
+        std_methods.status.success(),
+        "{}",
+        String::from_utf8_lossy(&std_methods.stderr)
+    );
+    let records = jsonl(&std_methods.stdout);
+    assert!(
+        records.iter().any(|r| {
+            r["record"] == "method"
+                && r["module"] == "std/array"
+                && r["name"] == "map"
+                && r["kind"] == "method"
+                && r["visibility"] == "pub"
+        }),
+        "{records:?}"
+    );
+
+    fs::write(
+        cwd.join("src/lib.telora"),
+        concat!(
+            "pub type Box(A) = struct { value: A };\n",
+            "impl(A) Box(A) {\n",
+            "    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };\n",
+            "    pub def get: Fn(Self) -> A = fn(b) { b.value };\n",
+            "};\n",
+            "pub def answer: Int = Box(Int)::wrap(7).get();\n",
+        ),
+    )
+    .unwrap();
+    refresh_fixture_workspace(&cwd);
+
+    let methods = telora(&cwd)
+        .args(["query", "methods", "@src/lib"])
+        .output()
+        .unwrap();
+    assert!(
+        methods.status.success(),
+        "{}",
+        String::from_utf8_lossy(&methods.stderr)
+    );
+    let mrecords = jsonl(&methods.stdout);
+    assert!(
+        mrecords
+            .iter()
+            .any(|r| r["record"] == "method" && r["name"] == "wrap" && r["kind"] == "assoc"),
+        "{mrecords:?}"
+    );
+    assert!(
+        mrecords
+            .iter()
+            .any(|r| r["record"] == "method" && r["name"] == "get" && r["kind"] == "method"),
+        "{mrecords:?}"
+    );
+
+    let at_call = telora(&cwd)
+        .args(["query", "at", "@src/lib:6:41"])
+        .output()
+        .unwrap();
+    assert!(
+        at_call.status.success(),
+        "{}",
+        String::from_utf8_lossy(&at_call.stderr)
+    );
+    let arecords = jsonl(&at_call.stdout);
+    assert!(
+        arecords
+            .iter()
+            .any(|r| r["record"] == "reference" && r["name"] == "get" && r["resolved"] == true),
+        "{arecords:?}"
+    );
+}

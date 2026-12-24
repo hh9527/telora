@@ -40,7 +40,10 @@ fn initialize_uses_client_root_and_advertises_incremental_sync() {
         .completion_provider
         .expect("completion capability");
     assert_eq!(completion.resolve_provider, Some(false));
-    assert_eq!(completion.trigger_characters, Some(vec![".".to_owned()]));
+    assert_eq!(
+        completion.trigger_characters,
+        Some(vec![".".to_owned(), ":".to_owned()])
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1083,4 +1086,192 @@ async fn module_definitions_jump_to_the_resolved_source_files() {
             None => assert!(response.is_none()),
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lsp_completion_hover_definition_and_references_work_for_inherent_and_trait_methods() {
+    let source = concat!(
+        "trait Tag { decl tag: Fn(Self) -> String; };\n",
+        "type Box(A) = struct { value: A };\n",
+        "impl(A) Box(A) {\n",
+        "    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };\n",
+        "    pub def get: Fn(Self) -> A = fn(b) { b.value };\n",
+        "};\n",
+        "impl(A) Tag for Box(A) { def tag = fn(_b) { \"box\" }; };\n",
+        "def b: Box(Int) = Box(Int)::wrap(7);\n",
+        "pub def out: (Int, String) = (b.get(), b.tag());\n",
+        "pub def c1 = b.;\n",
+        "pub def c2 = Box::;\n",
+    );
+    let (_directory, _, state, uri) = semantic_fixture(source).await;
+
+    // 1. Completion on `b.` includes field, inherent method, and trait method.
+    let dot_list: Option<lsp::CompletionResponse> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                201,
+                lsp::request::Completion::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 9, "character": 15 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let Some(lsp::CompletionResponse::List(dot_list)) = dot_list else {
+        panic!("expected dot completion list");
+    };
+    let dot_labels: Vec<_> = dot_list.items.iter().map(|i| i.label.as_str()).collect();
+    assert!(dot_labels.contains(&"value"), "{dot_labels:?}");
+    assert!(dot_labels.contains(&"get"), "{dot_labels:?}");
+    assert!(dot_labels.contains(&"tag"), "{dot_labels:?}");
+    let tag_item = dot_list.items.iter().find(|i| i.label == "tag").unwrap();
+    assert_eq!(tag_item.kind, Some(lsp::CompletionItemKind::METHOD));
+    assert!(
+        tag_item
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("trait Tag")),
+        "{:?}",
+        tag_item.detail
+    );
+
+    // 2. Completion on `Box::` includes assoc `wrap` and method `get`.
+    let assoc_list: Option<lsp::CompletionResponse> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                202,
+                lsp::request::Completion::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 10, "character": 18 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let Some(lsp::CompletionResponse::List(assoc_list)) = assoc_list else {
+        panic!("expected assoc completion list");
+    };
+    let assoc_labels: Vec<_> = assoc_list.items.iter().map(|i| i.label.as_str()).collect();
+    assert!(assoc_labels.contains(&"wrap"), "{assoc_labels:?}");
+    assert!(assoc_labels.contains(&"get"), "{assoc_labels:?}");
+
+    // 3. Hover on `b.get()` and `b.tag()`.
+    let hover_get: Option<lsp::Hover> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                203,
+                lsp::request::HoverRequest::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 8, "character": 33 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let hover_get = hover_get.expect("get hover");
+    assert!(
+        format!("{:?}", hover_get.contents).contains("decl get:"),
+        "{:?}",
+        hover_get.contents
+    );
+
+    let hover_tag: Option<lsp::Hover> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                204,
+                lsp::request::HoverRequest::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 8, "character": 42 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let hover_tag = hover_tag.expect("tag hover");
+    assert!(
+        format!("{:?}", hover_tag.contents).contains("decl tag:"),
+        "{:?}",
+        hover_tag.contents
+    );
+
+    // 4. GotoDefinition on `b.get()` jumps to line 4; on `b.tag()` jumps to line 6.
+    let def_get: Option<lsp::GotoDefinitionResponse> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                205,
+                lsp::request::GotoDefinition::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 8, "character": 33 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let Some(lsp::GotoDefinitionResponse::Scalar(def_get_loc)) = def_get else {
+        panic!("expected def_get location");
+    };
+    assert_eq!(def_get_loc.range.start.line, 4);
+
+    let def_tag: Option<lsp::GotoDefinitionResponse> = serde_json::from_value(
+        dispatch_request(
+            Rc::clone(&state),
+            request(
+                206,
+                lsp::request::GotoDefinition::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 8, "character": 42 }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let Some(lsp::GotoDefinitionResponse::Scalar(def_tag_loc)) = def_tag else {
+        panic!("expected def_tag location");
+    };
+    assert_eq!(def_tag_loc.range.start.line, 6);
+
+    // 5. References on `b.get()` finds the call site (and decl when included).
+    let refs: Vec<lsp::Location> = serde_json::from_value(
+        dispatch_request(
+            state,
+            request(
+                207,
+                lsp::request::References::METHOD,
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": 8, "character": 33 },
+                    "context": { "includeDeclaration": true }
+                }),
+            ),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(refs.iter().any(|l| l.range.start.line == 8), "{refs:?}");
+    assert!(refs.iter().any(|l| l.range.start.line == 4), "{refs:?}");
 }

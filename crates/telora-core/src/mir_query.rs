@@ -1,6 +1,7 @@
 //! Read-only queries over the passes' authoritative graph, including invalid
 //! programs. No alternate symbol/type graph, inference, sealing or VM access.
-use crate::{mir::*, source::Location};
+use crate::{mir::*, source::Location, syntax::kinds::BindingKind};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 pub struct MirQuery<'a> {
@@ -13,10 +14,14 @@ pub struct Reference<'a> {
     pub resolution: &'a ResolveState,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum MemberKind {
     ModuleExport,
     StructField,
+    InherentMethod,
+    InherentAssoc,
+    TraitMethod,
+    EnumVariant,
 }
 
 pub struct Member<'a> {
@@ -24,6 +29,7 @@ pub struct Member<'a> {
     pub kind: MemberKind,
     pub ty: TypeState,
     pub symbol: Option<SymbolId>,
+    pub container: Option<String>,
 }
 
 pub struct Completion<'a> {
@@ -117,24 +123,148 @@ impl<'a> MirQuery<'a> {
             .min_by_key(|reference| reference.location.end - reference.location.start)
     }
 
+    pub fn reference_target(self, node: HirId) -> Option<SymbolId> {
+        let slot = self.mir.hir.get(node.index())?.resolution?;
+        match self.mir.resolve_slots.get(slot.index())? {
+            ResolveState::Bound(symbol) => Some(*symbol),
+            ResolveState::Member { .. } => match self.mir.member_selections.get(node.index()) {
+                Some(Some(
+                    MemberSelection::InherentMethod { symbol }
+                    | MemberSelection::InherentAssoc { symbol },
+                )) => Some(*symbol),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn trait_member_info(self, node: HirId) -> Option<(SymbolId, &'a TypeMember, Option<SymbolId>)> {
+        let (index, implementation) = match self.mir.member_selections.get(node.index())? {
+            Some(
+                MemberSelection::TraitMethod {
+                    index,
+                    implementation,
+                }
+                | MemberSelection::TraitMember {
+                    index,
+                    implementation,
+                },
+            ) => (*index as usize, *implementation),
+            _ => return None,
+        };
+        let req = self
+            .mir
+            .bound_requirements
+            .iter()
+            .find(|r| r.reference == node)?;
+        let TypeState::Known(bound_ty) = self.mir.ty_slots.get(req.bound.index())? else {
+            return None;
+        };
+        let inner_ty = match self.mir.types.get(bound_ty.index()) {
+            Some(t) if t.constructor == TypeConstructor::Meta => *t.arguments.first()?,
+            _ => *bound_ty,
+        };
+        let TypeConstructor::Nominal(trait_sym) = self.mir.types.get(inner_ty.index())?.constructor
+        else {
+            return None;
+        };
+        if !self.is_trait_symbol(trait_sym) {
+            return None;
+        }
+        let def = self
+            .mir
+            .type_definitions
+            .iter()
+            .find(|d| d.symbol == trait_sym)?;
+        let member = def.members.get(index)?;
+        Some((trait_sym, member, implementation))
+    }
+
+    pub fn member_definition_location(self, node: HirId) -> Option<Location> {
+        let (_trait_sym, member, implementation) = self.trait_member_info(node)?;
+        if let Some(impl_sym) = implementation {
+            for &decl in &self.mir.symbols[impl_sym.index()].declarations {
+                let Some(value_block) = self.mir.hir[decl.index()]
+                    .children
+                    .iter()
+                    .find(|e| e.role == Role::Value)
+                    .map(|e| e.node)
+                else {
+                    continue;
+                };
+                let container = self.mir.hir[value_block.index()]
+                    .children
+                    .iter()
+                    .find(|e| e.role == Role::Result)
+                    .map(|e| e.node)
+                    .unwrap_or(value_block);
+                for edge in &self.mir.hir[container.index()].children {
+                    if let Some(name_node) = self.mir.hir[edge.node.index()]
+                        .children
+                        .iter()
+                        .find(|e| e.role == Role::Name)
+                        .map(|e| e.node)
+                        && matches!(&self.mir.hir[name_node.index()].kind, HirKind::Name(n) if n == &member.name)
+                    {
+                        return Some(self.mir.hir[name_node.index()].location);
+                    }
+                }
+            }
+        }
+        let syntax = &self.mir.hir[member.syntax.index()];
+        Some(
+            syntax
+                .children
+                .iter()
+                .find(|e| e.role == Role::Name)
+                .map(|e| self.mir.hir[e.node.index()].location)
+                .unwrap_or(syntax.location),
+        )
+    }
+
+    pub fn definition_location_at(self, location: Location) -> Option<Location> {
+        if let Some(sym) = self.target_at(location) {
+            if !matches!(self.mir.symbols[sym.index()].kind, SymbolKind::Namespace(_)) {
+                return self.definition_locations(sym).next();
+            }
+            return None;
+        }
+        self.reference_at(location)
+            .and_then(|reference| self.member_definition_location(reference.node))
+    }
+
+    pub fn trait_member_hover(self, node: HirId) -> Option<(String, String)> {
+        let (_trait_sym, member, _impl) = self.trait_member_info(node)?;
+        let sig = member
+            .payload
+            .and_then(|slot| match self.mir.ty_slots.get(slot.index()) {
+                Some(TypeState::Known(ty)) => Some(self.type_name(*ty)),
+                _ => None,
+            })
+            .or_else(|| match self.mir.ty_slots.get(node.ty().index()) {
+                Some(TypeState::Known(ty)) => Some(self.type_name(*ty)),
+                _ => None,
+            })?;
+        Some((member.name.clone(), sig))
+    }
+
     /// Unresolved/Conflicted are final pass outcomes, never a request to search
     /// names again or to pick one declaration from ambiguous candidates.
     pub fn target_at(self, location: Location) -> Option<SymbolId> {
-        let state = if let Some(reference) = self.reference_at(location) {
-            reference.resolution
-        } else {
-            &self.mir.symbols[self.definition_at(location)?.index()].resolution
-        };
-        match state {
+        if let Some(reference) = self.reference_at(location) {
+            return self.reference_target(reference.node);
+        }
+        match &self.mir.symbols[self.definition_at(location)?.index()].resolution {
             ResolveState::Bound(symbol) => Some(*symbol),
             _ => None,
         }
     }
 
     pub fn references_of(self, symbol: SymbolId) -> Vec<Reference<'a>> {
-        let mut references = self.references().filter(|reference| {
-            matches!(reference.resolution, ResolveState::Bound(target) if *target == symbol)
-        }).collect::<Vec<_>>();
+        let mut references = self
+            .references()
+            .filter(|reference| self.reference_target(reference.node) == Some(symbol))
+            .collect::<Vec<_>>();
         references.sort_by_key(|reference| {
             (
                 reference.location.source,
@@ -240,14 +370,14 @@ impl<'a> MirQuery<'a> {
         if cursor > file.text().byte_len() {
             return None;
         }
-        let cst = self
-            .mir
-            .modules
-            .iter()
-            .find_map(|module| match &module.state {
-                ModuleState::Source { source, cst, .. } if *source == location.source => Some(cst),
+        let (cursor_module, cst) = self.mir.modules.iter().enumerate().find_map(|(i, module)| {
+            match &module.state {
+                ModuleState::Source { source, cst, .. } if *source == location.source => {
+                    Some((ModuleId(i as u32), cst))
+                }
                 _ => None,
-            })?;
+            }
+        })?;
         // Consume the frontend's existing token boundaries, including recovered
         // syntax. Completion must not run a second, potentially different lexer.
         let significant = SyntaxNode::new(cst, NodeRef::ROOT)
@@ -260,41 +390,604 @@ impl<'a> MirQuery<'a> {
             .filter(|(token, _)| !token.is_trivia() && *token != Token::EOF)
             .take_while(|(_, span)| span.end <= cursor)
             .collect::<Vec<_>>();
-        let (dot, replacement, prefix) = match significant.as_slice() {
-            [.., (Token::Dot, dot)] if dot.end == cursor => (
+        let (is_assoc, sep, prev_kind, replacement, prefix) = match significant.as_slice() {
+            [rest @ .., (Token::Dot, dot)] if dot.end == cursor => (
+                false,
                 dot.clone(),
+                rest.last().map(|(k, _)| *k),
                 crate::source::TextRange::at(location.start),
                 String::new(),
             ),
-            [.., (Token::Dot, dot), (Token::Identifier, prefix)]
+            [rest @ .., (Token::Dot, dot), (Token::Identifier, prefix)]
                 if dot.end == prefix.start && prefix.end == cursor =>
             {
                 let replacement = crate::source::TextRange::from_usize((*prefix).clone()).ok()?;
                 (
+                    false,
                     dot.clone(),
+                    rest.last().map(|(k, _)| *k),
+                    replacement,
+                    file.text().slice(replacement).ok()?.into_owned(),
+                )
+            }
+            [rest @ .., (Token::DoubleColon, col)] if col.end == cursor => (
+                true,
+                col.clone(),
+                rest.last().map(|(k, _)| *k),
+                crate::source::TextRange::at(location.start),
+                String::new(),
+            ),
+            [rest @ .., (Token::DoubleColon, col), (Token::Identifier, prefix)]
+                if col.end == prefix.start && prefix.end == cursor =>
+            {
+                let replacement = crate::source::TextRange::from_usize((*prefix).clone()).ok()?;
+                (
+                    true,
+                    col.clone(),
+                    rest.last().map(|(k, _)| *k),
                     replacement,
                     file.text().slice(replacement).ok()?.into_owned(),
                 )
             }
             _ => return None,
         };
-        let receiver = u32::try_from(dot.start).ok()?.checked_sub(1)?;
-        let ty = self.type_at(Location {
-            source: location.source,
-            start: receiver,
-            end: receiver,
-        });
+        let sep_start = u32::try_from(sep.start).ok()?;
+        let receiver_pos = sep_start.checked_sub(1)?;
+        let cursor_scope = self
+            .mir
+            .hir
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.location.source == location.source
+                    && node.location.start <= receiver_pos
+                    && receiver_pos < node.location.end
+            })
+            .min_by_key(|(_, node)| node.location.end - node.location.start)
+            .and_then(|(i, _)| self.mir.hir_scopes.get(i).copied().flatten())
+            .or_else(|| self.mir.module_scopes[cursor_module.index()]);
+        let node_ending_at = || {
+            self.mir
+                .hir
+                .iter()
+                .enumerate()
+                .filter(|(i, node)| {
+                    node.location.source == location.source
+                        && node.location.end == sep_start
+                        && matches!(self.mir.ty_slots.get(*i), Some(TypeState::Known(_)))
+                })
+                .min_by_key(|(_, node)| node.location.end - node.location.start)
+                .map(|(i, _)| self.mir.ty_slots[i])
+        };
+        let ty = if matches!(prev_kind, Some(Token::RParen | Token::RBracket)) {
+            node_ending_at().or_else(|| {
+                self.type_at(Location {
+                    source: location.source,
+                    start: receiver_pos,
+                    end: receiver_pos,
+                })
+            })
+        } else {
+            let recv_loc = Location {
+                source: location.source,
+                start: receiver_pos,
+                end: receiver_pos,
+            };
+            self.type_at(recv_loc)
+                .filter(|s| matches!(s, TypeState::Known(_)))
+                .or_else(node_ending_at)
+                .or_else(|| {
+                    is_assoc
+                        .then(|| self.target_at(recv_loc).map(|sym| self.symbol_type(sym)))
+                        .flatten()
+                })
+        };
         let mut candidates = match ty {
-            Some(TypeState::Known(id)) => self.members(id),
+            Some(TypeState::Known(id)) => {
+                if is_assoc {
+                    self.assoc_completion_members(id, cursor_module)
+                } else {
+                    self.dot_completion_members(id, cursor_module, cursor_scope)
+                }
+            }
             _ => vec![],
         };
         candidates.retain(|member| member.name.starts_with(&prefix));
-        candidates.sort_by_key(|member| member.name);
-        candidates.dedup_by_key(|member| member.name);
+        candidates.sort_by_key(|member| (member.name, member.kind));
+        candidates.dedup_by_key(|member| (member.name, member.kind));
         Some(Completion {
             replacement,
             candidates,
         })
+    }
+
+    fn canonical_sym(self, mut sym: SymbolId) -> SymbolId {
+        for _ in 0..16 {
+            match self.mir.symbols.get(sym.index()).map(|s| &s.resolution) {
+                Some(ResolveState::Bound(target)) if *target != sym => sym = *target,
+                _ => break,
+            }
+        }
+        sym
+    }
+
+    fn is_trait_symbol(self, sym: SymbolId) -> bool {
+        self.mir
+            .symbols
+            .get(sym.index())
+            .is_some_and(|s| s.kind == SymbolKind::Declaration(BindingKind::Trait))
+    }
+
+    fn match_resolved_pattern(
+        self,
+        pattern: TypeId,
+        actual: TypeId,
+        params: &[SymbolId],
+        bindings: &mut BTreeMap<SymbolId, TypeId>,
+    ) -> bool {
+        let pty = &self.mir.types[pattern.index()];
+        if let TypeConstructor::Parameter(param) = pty.constructor
+            && params.contains(&param)
+        {
+            return match bindings.get(&param) {
+                Some(&existing) => self.resolved_types_equal(existing, actual),
+                None => {
+                    bindings.insert(param, actual);
+                    true
+                }
+            };
+        }
+        let aty = &self.mir.types[actual.index()];
+        if pty.constructor == TypeConstructor::Array
+            && aty.constructor == TypeConstructor::ArrayLiteral
+        {
+            return !aty.arguments.is_empty()
+                && aty
+                    .arguments
+                    .iter()
+                    .all(|&item| self.match_resolved_pattern(pty.arguments[0], item, params, bindings));
+        }
+        if normalize_ctor(&pty.constructor) != normalize_ctor(&aty.constructor)
+            || pty.arguments.len() != aty.arguments.len()
+        {
+            return false;
+        }
+        pty.arguments
+            .iter()
+            .zip(&aty.arguments)
+            .all(|(&p, &a)| self.match_resolved_pattern(p, a, params, bindings))
+    }
+
+    fn resolved_types_equal(self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let ta = &self.mir.types[a.index()];
+        let tb = &self.mir.types[b.index()];
+        if let (Some(elem), items) = match (&ta.constructor, &tb.constructor) {
+            (TypeConstructor::Array, TypeConstructor::ArrayLiteral) => {
+                (Some(ta.arguments[0]), tb.arguments.as_slice())
+            }
+            (TypeConstructor::ArrayLiteral, TypeConstructor::Array) => {
+                (Some(tb.arguments[0]), ta.arguments.as_slice())
+            }
+            _ => (None, &[][..]),
+        } {
+            return !items.is_empty()
+                && items
+                    .iter()
+                    .all(|&item| self.resolved_types_equal(elem, item));
+        }
+        if ta.constructor == TypeConstructor::ArrayLiteral
+            && tb.constructor == TypeConstructor::ArrayLiteral
+        {
+            return !ta.arguments.is_empty()
+                && !tb.arguments.is_empty()
+                && ta
+                    .arguments
+                    .iter()
+                    .chain(&tb.arguments)
+                    .all(|&item| self.resolved_types_equal(ta.arguments[0], item));
+        }
+        normalize_ctor(&ta.constructor) == normalize_ctor(&tb.constructor)
+            && ta.arguments.len() == tb.arguments.len()
+            && ta
+                .arguments
+                .iter()
+                .zip(&tb.arguments)
+                .all(|(&x, &y)| self.resolved_types_equal(x, y))
+    }
+
+    fn trait_from_bound_type(self, bound_ty: TypeId) -> Option<SymbolId> {
+        let outer = &self.mir.types[bound_ty.index()];
+        let inner = if outer.constructor == TypeConstructor::Meta {
+            *outer.arguments.first()?
+        } else {
+            bound_ty
+        };
+        match self.mir.types[inner.index()].constructor {
+            TypeConstructor::Nominal(sym) if self.is_trait_symbol(sym) => Some(sym),
+            _ => None,
+        }
+    }
+
+    fn trait_satisfied_resolved(self, trait_sym: SymbolId, receiver: TypeId, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let rty = &self.mir.types[receiver.index()];
+        if let TypeConstructor::Parameter(param) = rty.constructor {
+            for &decl in &self.mir.symbols[param.index()].declarations {
+                for edge in &self.mir.hir[decl.index()].children {
+                    if edge.role == Role::Bound
+                        && let TypeState::Known(bound_ty) = self.mir.ty_slots[edge.node.ty().index()]
+                        && self.trait_from_bound_type(bound_ty) == Some(trait_sym)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self
+            .mir
+            .auto_impls
+            .iter()
+            .any(|rec| rec.trait_symbol == trait_sym && rty.constructor == TypeConstructor::Nominal(rec.target_symbol))
+        {
+            return true;
+        }
+        if self.mir.evidence.iter().any(|ev| {
+            ev.state.is_proven()
+                && self.trait_from_bound_type(ev.bound) == Some(trait_sym)
+                && self.resolved_types_equal(ev.subject, receiver)
+        }) {
+            return true;
+        }
+        for imp in &self.mir.trait_implementations {
+            let t = &self.mir.types[imp.trait_type.index()];
+            if t.constructor != TypeConstructor::Nominal(trait_sym) || t.arguments.is_empty() {
+                continue;
+            }
+            let impl_params = &self.mir.symbol_generics[imp.symbol.index()];
+            let mut bindings = BTreeMap::new();
+            if !self.match_resolved_pattern(t.arguments[0], receiver, impl_params, &mut bindings) {
+                continue;
+            }
+            let reqs_ok = imp.requirements.iter().all(|&(param, req_bound)| {
+                let Some(req_trait) = self.trait_from_bound_type(req_bound) else {
+                    return false;
+                };
+                let Some(&bound_target) = bindings.get(&param) else {
+                    return false;
+                };
+                self.trait_satisfied_resolved(req_trait, bound_target, depth + 1)
+            });
+            if reqs_ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn in_scope_traits_at(self, mut scope: Option<ScopeId>) -> Vec<SymbolId> {
+        let mut traits = Vec::new();
+        let mut seen = BTreeSet::new();
+        while let Some(scope_id) = scope {
+            let sc = &self.mir.scopes[scope_id.index()];
+            for binding in &sc.bindings {
+                let sym = self.canonical_sym(binding.symbol);
+                if self.is_trait_symbol(sym) && seen.insert(sym) {
+                    traits.push(sym);
+                }
+            }
+            for &open_import_idx in &sc.open_imports {
+                if let Some(import) = self.mir.imports.get(open_import_idx)
+                    && let ModuleTarget::Bound(open_mod) = import.target
+                    && let Some(exports) = self.mir.exports.get(open_mod.index())
+                {
+                    for &exp in exports {
+                        let sym = self.canonical_sym(exp);
+                        if self.is_trait_symbol(sym) && seen.insert(sym) {
+                            traits.push(sym);
+                        }
+                    }
+                }
+            }
+            scope = sc.parent;
+        }
+        traits
+    }
+
+    fn push_inherent_members_for_impl(
+        self,
+        imp: &'a InherentImplementation,
+        cursor_module: ModuleId,
+        receiver_only: bool,
+        out: &mut Vec<Member<'a>>,
+    ) {
+        let container = Some(self.type_name(imp.target_type));
+        for member in &imp.members {
+            if !(member.is_pub || imp.module == cursor_module) {
+                continue;
+            }
+            if receiver_only && !member.is_receiver_method {
+                continue;
+            }
+            out.push(Member {
+                name: &member.name,
+                kind: if member.is_receiver_method {
+                    MemberKind::InherentMethod
+                } else {
+                    MemberKind::InherentAssoc
+                },
+                ty: self.symbol_type(member.symbol),
+                symbol: Some(member.symbol),
+                container: container.clone(),
+            });
+        }
+    }
+
+    fn push_enum_and_trait_meta_members(self, inner: TypeId, out: &mut Vec<Member<'a>>) {
+        match self.mir.types[inner.index()].constructor {
+            TypeConstructor::Nominal(sym) => {
+                if let Some(def) = self.mir.type_definitions.iter().find(|d| d.symbol == sym) {
+                    if self.is_trait_symbol(sym) {
+                        let trait_name = self.mir.symbols[sym.index()].name.clone();
+                        for m in &def.members {
+                            out.push(Member {
+                                name: &m.name,
+                                kind: MemberKind::TraitMethod,
+                                ty: m
+                                    .payload
+                                    .map(|s| self.mir.ty_slots[s.index()])
+                                    .unwrap_or(TypeState::Unknown),
+                                symbol: None,
+                                container: Some(trait_name.clone()),
+                            });
+                        }
+                    } else if def.operation == TypeOperation::Enum {
+                        for m in &def.members {
+                            out.push(Member {
+                                name: &m.name,
+                                kind: MemberKind::EnumVariant,
+                                ty: m
+                                    .payload
+                                    .map(|s| self.mir.ty_slots[s.index()])
+                                    .unwrap_or(TypeState::Known(inner)),
+                                symbol: None,
+                                container: None,
+                            });
+                        }
+                    }
+                }
+            }
+            TypeConstructor::Bool => {
+                for name in ["True", "False"] {
+                    out.push(Member {
+                        name,
+                        kind: MemberKind::EnumVariant,
+                        ty: TypeState::Known(inner),
+                        symbol: None,
+                        container: None,
+                    });
+                }
+            }
+            TypeConstructor::Option => {
+                for name in ["Some", "None"] {
+                    out.push(Member {
+                        name,
+                        kind: MemberKind::EnumVariant,
+                        ty: TypeState::Known(inner),
+                        symbol: None,
+                        container: None,
+                    });
+                }
+            }
+            TypeConstructor::Result => {
+                for name in ["Ok", "Err"] {
+                    out.push(Member {
+                        name,
+                        kind: MemberKind::EnumVariant,
+                        ty: TypeState::Known(inner),
+                        symbol: None,
+                        container: None,
+                    });
+                }
+            }
+            TypeConstructor::FoldControl => {
+                for name in ["Continue", "Break"] {
+                    out.push(Member {
+                        name,
+                        kind: MemberKind::EnumVariant,
+                        ty: TypeState::Known(inner),
+                        symbol: None,
+                        container: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dot_completion_members(
+        self,
+        mut id: TypeId,
+        cursor_module: ModuleId,
+        cursor_scope: Option<ScopeId>,
+    ) -> Vec<Member<'a>> {
+        let mut ty = &self.mir.types[id.index()];
+        if ty.constructor == TypeConstructor::Unchecked {
+            id = ty.arguments[0];
+            ty = &self.mir.types[id.index()];
+        }
+        if matches!(ty.constructor, TypeConstructor::Namespace(_)) {
+            return self.members(id);
+        }
+        if ty.constructor == TypeConstructor::Meta && ty.arguments.len() == 1 {
+            let mut out = Vec::new();
+            self.push_enum_and_trait_meta_members(ty.arguments[0], &mut out);
+            return out;
+        }
+        let mut out = self.members(id);
+        for imp in &self.mir.inherent_implementations {
+            let mut bindings = BTreeMap::new();
+            if !self.match_resolved_pattern(imp.target_type, id, &imp.impl_params, &mut bindings) {
+                continue;
+            }
+            let reqs_ok = imp.requirements.iter().all(|&(param, req_bound)| {
+                let Some(req_trait) = self.trait_from_bound_type(req_bound) else {
+                    return false;
+                };
+                let Some(&bound_target) = bindings.get(&param) else {
+                    return false;
+                };
+                self.trait_satisfied_resolved(req_trait, bound_target, 0)
+            });
+            if reqs_ok {
+                self.push_inherent_members_for_impl(imp, cursor_module, true, &mut out);
+            }
+        }
+        for trait_sym in self.in_scope_traits_at(cursor_scope) {
+            if !self.trait_satisfied_resolved(trait_sym, id, 0) {
+                continue;
+            }
+            let Some(def) = self
+                .mir
+                .type_definitions
+                .iter()
+                .find(|d| d.symbol == trait_sym)
+            else {
+                continue;
+            };
+            let trait_name = self.mir.symbols[trait_sym.index()].name.clone();
+            for member in &def.members {
+                if self
+                    .mir
+                    .trait_member_is_receiver
+                    .get(&(trait_sym, member.name.clone()))
+                    == Some(&true)
+                {
+                    out.push(Member {
+                        name: &member.name,
+                        kind: MemberKind::TraitMethod,
+                        ty: member
+                            .payload
+                            .map(|s| self.mir.ty_slots[s.index()])
+                            .unwrap_or(TypeState::Unknown),
+                        symbol: None,
+                        container: Some(trait_name.clone()),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn assoc_completion_members(self, id: TypeId, cursor_module: ModuleId) -> Vec<Member<'a>> {
+        let ty = &self.mir.types[id.index()];
+        match &ty.constructor {
+            TypeConstructor::Namespace(_) => self.members(id),
+            TypeConstructor::Meta if ty.arguments.len() == 1 => {
+                let inner = ty.arguments[0];
+                let inner_ty = &self.mir.types[inner.index()];
+                let mut out = Vec::new();
+                self.push_enum_and_trait_meta_members(inner, &mut out);
+                let is_unapplied_nominal = match inner_ty.constructor {
+                    TypeConstructor::Nominal(sym) => self
+                        .mir
+                        .type_definitions
+                        .iter()
+                        .find(|d| d.symbol == sym)
+                        .is_some_and(|def| {
+                            !def.parameters.is_empty()
+                                && inner_ty.arguments.len() == def.parameters.len()
+                                && inner_ty
+                                    .arguments
+                                    .iter()
+                                    .zip(&def.parameters)
+                                    .all(|(&arg, &param)| {
+                                        self.mir.types[arg.index()].constructor
+                                            == TypeConstructor::Parameter(param)
+                                    })
+                        }),
+                    _ => false,
+                };
+                for imp in &self.mir.inherent_implementations {
+                    let matched = if is_unapplied_nominal {
+                        matches!(
+                            (&self.mir.types[imp.target_type.index()].constructor, &inner_ty.constructor),
+                            (TypeConstructor::Nominal(a), TypeConstructor::Nominal(b)) if a == b
+                        )
+                    } else {
+                        let mut bindings = BTreeMap::new();
+                        self.match_resolved_pattern(
+                            imp.target_type,
+                            inner,
+                            &imp.impl_params,
+                            &mut bindings,
+                        )
+                    };
+                    if matched {
+                        self.push_inherent_members_for_impl(imp, cursor_module, false, &mut out);
+                    }
+                }
+                out
+            }
+            TypeConstructor::TypeFunction(tf) => {
+                let target_ctor = match tf {
+                    TypeFunction::Array => TypeConstructor::Array,
+                    TypeFunction::Map => TypeConstructor::Dict,
+                    TypeFunction::Option => TypeConstructor::Option,
+                    TypeFunction::Result => TypeConstructor::Result,
+                    TypeFunction::FoldControl => TypeConstructor::FoldControl,
+                    _ => return vec![],
+                };
+                let mut out = Vec::new();
+                match target_ctor {
+                    TypeConstructor::Option => {
+                        for name in ["Some", "None"] {
+                            out.push(Member {
+                                name,
+                                kind: MemberKind::EnumVariant,
+                                ty: TypeState::Unknown,
+                                symbol: None,
+                                container: None,
+                            });
+                        }
+                    }
+                    TypeConstructor::Result => {
+                        for name in ["Ok", "Err"] {
+                            out.push(Member {
+                                name,
+                                kind: MemberKind::EnumVariant,
+                                ty: TypeState::Unknown,
+                                symbol: None,
+                                container: None,
+                            });
+                        }
+                    }
+                    TypeConstructor::FoldControl => {
+                        for name in ["Continue", "Break"] {
+                            out.push(Member {
+                                name,
+                                kind: MemberKind::EnumVariant,
+                                ty: TypeState::Unknown,
+                                symbol: None,
+                                container: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                for imp in &self.mir.inherent_implementations {
+                    if self.mir.types[imp.target_type.index()].constructor == target_ctor {
+                        self.push_inherent_members_for_impl(imp, cursor_module, false, &mut out);
+                    }
+                }
+                out
+            }
+            _ => vec![],
+        }
     }
 
     /// Completion reads the solved skeleton, including concrete generic member
@@ -316,6 +1009,7 @@ impl<'a> MirQuery<'a> {
                         ResolveState::Bound(target) => Some(target),
                         _ => None,
                     },
+                    container: None,
                 })
                 .collect(),
             TypeConstructor::Record(names) => names
@@ -326,6 +1020,7 @@ impl<'a> MirQuery<'a> {
                     kind: MemberKind::StructField,
                     ty: TypeState::Known(ty),
                     symbol: None,
+                    container: None,
                 })
                 .collect(),
             TypeConstructor::Nominal(symbol) => {
@@ -347,6 +1042,7 @@ impl<'a> MirQuery<'a> {
                         name: &member.name,
                         kind: MemberKind::StructField,
                         symbol: None,
+                        container: None,
                         ty: layout
                             .and_then(|layout| layout.members[index])
                             .map(TypeState::Known)
@@ -461,6 +1157,14 @@ impl<'a> MirQuery<'a> {
             cons if args.is_empty() => format!("{cons:?}"),
             cons => format!("{cons:?}({})", args.join(", ")),
         }
+    }
+}
+
+fn normalize_ctor(c: &TypeConstructor) -> &TypeConstructor {
+    match c {
+        TypeConstructor::ArrayLiteral => &TypeConstructor::Array,
+        TypeConstructor::TupleLiteral => &TypeConstructor::Tuple,
+        other => other,
     }
 }
 
@@ -625,5 +1329,113 @@ mod tests {
             mir.type_conflicts[failure.index()].resolve_origin,
             Some(crate::mir::ResolveFailure::Reference(_))
         ));
+    }
+
+    #[test]
+    fn inherent_and_trait_method_queries_resolve_targets_references_and_completions() {
+        let mir = crate::test_graph::graph(
+            r#"
+use self::math::{ Hidden };
+trait Tag {
+    decl tag: Fn(Self) -> String;
+};
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+    pub def get: Fn(Self) -> A = fn(b) { b.value };
+    def secret: Fn(Self) -> Int = fn(_b) { 1 };
+};
+impl(A) Tag for Box(A) {
+    def tag = fn(_b) { "box" };
+};
+def b: Box(Int) = Box(Int)::wrap(7);
+pub def out: (Int, String, Int, Int) = (b.get(), b.tag(), b.secret(), [1, 2].length());
+pub def dot_box: Int = b.g;
+pub def dot_arr: Int = [1, 2].le;
+pub def assoc_box: Int = Box::wr;
+pub def assoc_box_int: Int = Box(Int)::se;
+pub def assoc_arr: Int = Array::em;
+"#,
+            r#"
+pub trait Hidden {
+    decl hidden: Fn(Self) -> Int;
+};
+"#,
+        );
+        let query = MirQuery::new(&mir);
+        let get_call = position(&mir, "@src/main", "get()");
+        let get_sym = query.target_at(get_call).expect("inherent method target");
+        assert_eq!(mir.symbols[get_sym.index()].name, "get");
+        assert!(query.definition_location_at(get_call).is_some());
+        assert!(
+            query
+                .references_of(get_sym)
+                .iter()
+                .any(|r| contains(r.location, get_call))
+        );
+
+        let tag_call = position(&mir, "@src/main", "tag()");
+        let tag_loc = query
+            .definition_location_at(tag_call)
+            .expect("trait method def loc");
+        assert_eq!(
+            mir.sources
+                .get(tag_loc.source)
+                .text()
+                .slice(crate::source::TextRange::from_usize(tag_loc.range()).unwrap())
+                .unwrap(),
+            "tag"
+        );
+        assert_eq!(
+            query.trait_member_hover(query.reference_at(tag_call).unwrap().node).map(|(n, _)| n),
+            Some("tag".into())
+        );
+
+        let pos_after = |needle: &str| {
+            let loc = position(&mir, "@src/main", needle);
+            let at = loc.start + needle.len() as u32;
+            Location {
+                source: loc.source,
+                start: at,
+                end: at,
+            }
+        };
+
+        // Dot completion on b.g -> inherent `get`
+        let dot_b = query.completion_at(pos_after("b.g")).unwrap();
+        let names_b: Vec<_> = dot_b.candidates.iter().map(|c| c.name).collect();
+        assert!(names_b.contains(&"get"), "{names_b:?}");
+
+        // Dot completion on array literal [1, 2].le -> `length`
+        let dot_arr = query.completion_at(pos_after("[1, 2].le")).unwrap();
+        assert!(
+            dot_arr.candidates.iter().any(|c| c.name == "length" && c.kind == MemberKind::InherentMethod),
+            "{:?}",
+            dot_arr.candidates.iter().map(|c| (c.name, c.kind)).collect::<Vec<_>>()
+        );
+
+        // Assoc completion on Box::wr -> `wrap`
+        let assoc_box = query.completion_at(pos_after("Box::wr")).unwrap();
+        assert!(
+            assoc_box.candidates.iter().any(|c| c.name == "wrap" && c.kind == MemberKind::InherentAssoc),
+            "{:?}",
+            assoc_box.candidates.iter().map(|c| (c.name, c.kind)).collect::<Vec<_>>()
+        );
+
+        // Assoc completion on Box(Int)::se -> `secret` (visible in declaring module)
+        let assoc_box_int = query.completion_at(pos_after("Box(Int)::se")).unwrap();
+        assert!(
+            assoc_box_int.candidates.iter().any(|c| c.name == "secret" && c.kind == MemberKind::InherentMethod),
+            "{:?}",
+            assoc_box_int.candidates.iter().map(|c| (c.name, c.kind)).collect::<Vec<_>>()
+        );
+
+        // Assoc completion on Array::em -> `empty`
+        let assoc_arr = query.completion_at(pos_after("Array::em")).unwrap();
+        assert!(
+            assoc_arr.candidates.iter().any(|c| c.name == "empty" && c.kind == MemberKind::InherentAssoc),
+            "{:?}",
+            assoc_arr.candidates.iter().map(|c| (c.name, c.kind)).collect::<Vec<_>>()
+        );
     }
 }
