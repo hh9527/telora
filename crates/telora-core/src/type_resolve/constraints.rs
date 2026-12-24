@@ -261,6 +261,15 @@ impl Solver<'_> {
                 if self.mir.hir[callee.index()].resolution.is_some_and(|slot| matches!(self.mir.resolve_slots[slot.index()], ResolveState::Bound(symbol) if self.generalizations[symbol.index()].is_some())) {
                     return Ok(Some(Task::TypeApply { node }));
                 }
+                if self.mir.member_selections[callee.index()].is_none()
+                    && self.term(callee.ty()).is_none()
+                    && matches!(
+                        self.mir.hir[callee.index()].kind,
+                        HirKind::MethodTarget | HirKind::Field
+                    )
+                {
+                    return Ok(Some(Task::TypeApply { node }));
+                }
                 let mut parameters = self.mir.type_instances[callee.index()]
                     .iter()
                     .map(|(_, slot)| *slot)
@@ -303,6 +312,49 @@ impl Solver<'_> {
                     }
                 }
                 let arguments = self.children(node, Role::Argument);
+                if let Some(
+                    MemberSelection::InherentMethod { symbol }
+                    | MemberSelection::InherentAssoc { symbol },
+                ) = self.mir.member_selections[callee.index()]
+                {
+                    let (impl_param_count, member_name) = self
+                        .inherent_member_impl_param_count
+                        .get(&symbol)
+                        .cloned()
+                        .unwrap_or((0, String::new()));
+                    let method_params: Vec<TypeSlotId> = self.mir.type_instances[callee.index()]
+                        .get(impl_param_count..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|(_, slot)| *slot)
+                        .collect();
+                    if method_params.len() != arguments.len() {
+                        let message = if method_params.is_empty() && impl_param_count > 0 {
+                            format!(
+                                "explicit type application on `{member_name}` expects 0 method type arguments, found {} (specify impl type arguments on the type constructor, e.g. `Type(Args)::{member_name}`)",
+                                arguments.len()
+                            )
+                        } else {
+                            format!(
+                                "explicit type application expects {} method type arguments, found {}",
+                                method_params.len(),
+                                arguments.len()
+                            )
+                        };
+                        self.conflict(
+                            node.ty(),
+                            node.ty(),
+                            Some(self.mir.hir[node.index()].location),
+                            message,
+                        );
+                    } else {
+                        for (parameter, argument) in method_params.into_iter().zip(arguments) {
+                            self.assign(argument, TypeConstructor::Meta, vec![parameter]);
+                        }
+                        self.same(node, callee.ty());
+                    }
+                    return Ok(None);
+                }
                 if parameters.is_empty() || parameters.len() != arguments.len() {
                     let message = if parameters.is_empty() {
                         "explicit type application cannot specialize a monomorphic binding".into()

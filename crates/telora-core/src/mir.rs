@@ -120,6 +120,19 @@ pub struct GenericInstance {
 }
 
 impl Mir {
+    pub fn is_inherent_member_symbol(&self, symbol: SymbolId) -> bool {
+        self.inherent_member_symbols.contains(&symbol)
+    }
+
+    pub fn is_global_symbol(&self, symbol: SymbolId) -> bool {
+        let def = &self.symbols[symbol.index()];
+        def.module.is_some_and(|module| {
+            def.scope.is_some()
+                && (def.scope == self.module_scopes[module.index()]
+                    || self.is_inherent_member_symbol(symbol))
+        })
+    }
+
     /// Stable instance identities paired with their solved records.
     pub fn generic_instances(&self) -> impl Iterator<Item = (GenericInstanceId, &GenericInstance)> {
         self.generic_instances
@@ -392,6 +405,16 @@ pub enum MemberSelection {
     TraitMember {
         index: u32,
         implementation: Option<SymbolId>,
+    },
+    TraitMethod {
+        index: u32,
+        implementation: Option<SymbolId>,
+    },
+    InherentAssoc {
+        symbol: SymbolId,
+    },
+    InherentMethod {
+        symbol: SymbolId,
     },
     Boolean(bool),
     RecordField,
@@ -789,6 +812,7 @@ pub struct Mir {
     pub bound_requirements: Vec<BoundRequirement>,
     pub trait_implementations: Vec<TraitImplementation>,
     pub inherent_implementations: Vec<InherentImplementation>,
+    pub inherent_member_symbols: std::collections::BTreeSet<SymbolId>,
     pub trait_member_is_receiver: std::collections::BTreeMap<(SymbolId, String), bool>,
     pub auto_impl_traits: Vec<AutoImplTraitSpec>,
     pub auto_impl_attrs: Vec<AutoImplAttrSpec>,

@@ -10,8 +10,16 @@ impl Mir {
                 let Some(slot) = self.hir[index].resolution else {
                     return reference.is_none();
                 };
-                let Some(ResolveState::Bound(target)) = self.resolve_slots.get(slot.index()) else {
-                    return reference.is_none();
+                let target = match self.resolve_slots.get(slot.index()) {
+                    Some(ResolveState::Bound(target)) => target,
+                    Some(ResolveState::Member { .. }) => match self.member_selections.get(index) {
+                        Some(Some(
+                            MemberSelection::InherentMethod { symbol }
+                            | MemberSelection::InherentAssoc { symbol },
+                        )) => symbol,
+                        _ => return reference.is_none(),
+                    },
+                    _ => return reference.is_none(),
                 };
                 let Some(reference) = reference else {
                     return !self.required_types[index]

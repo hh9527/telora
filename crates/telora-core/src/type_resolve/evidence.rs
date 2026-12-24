@@ -511,20 +511,34 @@ impl Solver<'_> {
             self.mir.bound_requirements[index].state = state;
             self.mir.bound_requirements[index].evidence = root;
             let reference = self.mir.bound_requirements[index].reference;
-            if let Some(MemberSelection::TraitMember { index, .. }) =
-                self.mir.member_selections[reference.index()]
-            {
-                self.mir.member_selections[reference.index()] =
-                    Some(MemberSelection::TraitMember {
-                        index,
-                        implementation: root.and_then(|root| {
-                            if self.mir.evidence[root].auto_impl.is_some() {
-                                None
-                            } else {
-                                self.mir.evidence[root].implementation
-                            }
-                        }),
-                    });
+            match self.mir.member_selections[reference.index()] {
+                Some(MemberSelection::TraitMember { index, .. }) => {
+                    self.mir.member_selections[reference.index()] =
+                        Some(MemberSelection::TraitMember {
+                            index,
+                            implementation: root.and_then(|root| {
+                                if self.mir.evidence[root].auto_impl.is_some() {
+                                    None
+                                } else {
+                                    self.mir.evidence[root].implementation
+                                }
+                            }),
+                        });
+                }
+                Some(MemberSelection::TraitMethod { index, .. }) => {
+                    self.mir.member_selections[reference.index()] =
+                        Some(MemberSelection::TraitMethod {
+                            index,
+                            implementation: root.and_then(|root| {
+                                if self.mir.evidence[root].auto_impl.is_some() {
+                                    None
+                                } else {
+                                    self.mir.evidence[root].implementation
+                                }
+                            }),
+                        });
+                }
+                _ => {}
             }
             if matches!(
                 state,

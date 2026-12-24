@@ -1388,3 +1388,40 @@ pub def answer: Value = {
         })
     );
 }
+
+#[test]
+fn inherent_methods_associated_paths_and_trait_methods_execute_in_js() {
+    let src = r#"
+use std::array as array;
+use std::fmt as fmt;
+use std::fmt::{ Display };
+use std::value::{ Value };
+
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def get: Fn(Self) -> A = fn(b) { b.value };
+    pub def map_to: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) {
+        { value: f(b.value) }.ty!(Box(B))
+    };
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+};
+
+trait Double { decl twice: Fn(Self) -> Int; };
+impl Double for Int { def twice = fn(n) { n * 2 }; };
+
+def fmt_generic: for(T: Display) Fn(T, fmt::Fmt) -> fmt::Fmt = fn(x, f) { x.fmt(f) };
+
+pub def answer: Value = {
+    let b = Box(Int)::wrap(20);
+    let r1 = b.get() == 20;
+    let r2 = b.map_to@[String](fn(n) { `v=\{n}` }).get() == "v=20";
+    let r3 = Box(Int)::map_to@[Int](b, fn(n) { n + 1 }).get() == 21;
+    let r4 = 21.twice() == 42;
+    let r5 = fmt::render(fmt_generic(99, fmt::empty())) == "99";
+    let r6 = array::map([Box::wrap(1), Box::wrap(2)], fn(x) { x.get() }) == [1, 2];
+    if r1 && r2 && r3 && r4 && r5 && r6 { Value::True } else { Value::False }
+};
+"#;
+    let out = eval_single_pure(src, "answer", None);
+    assert_eq!(out, serde_json::json!({ "tag": "True" }));
+}

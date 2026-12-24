@@ -15,6 +15,25 @@ use telora_core::{
 };
 use wasm_encoder::{AbstractHeapType, HeapType, Instruction as I, ValType};
 
+pub(crate) fn unwrap_method_call(
+    mir: &telora_core::mir::Mir,
+    call_node: HirId,
+) -> Option<(HirId, HirId)> {
+    let mut target = child(mir, call_node, Role::Callee).ok()?;
+    while matches!(mir.hir[target.index()].kind, HirKind::TypeApply) {
+        target = child(mir, target, Role::Callee).ok()?;
+    }
+    if matches!(
+        mir.member_selections[target.index()],
+        Some(MemberSelection::InherentMethod { .. } | MemberSelection::TraitMethod { .. })
+    ) {
+        let receiver = child(mir, target, Role::Receiver).ok()?;
+        Some((target, receiver))
+    } else {
+        None
+    }
+}
+
 impl Emitter<'_> {
     pub fn scalar_int(&mut self, node: HirId, v: i64) -> Result<u32, String> {
         let out = self.local(ref_concrete(true, TY_INT));
@@ -371,18 +390,72 @@ impl Emitter<'_> {
         self.fail_if_i32(node, ERROR_UNINITIALIZED_FUNCTION)
     }
 
+    fn callee_full_fn_ty(&self, call_node: HirId) -> Result<TypeId, String> {
+        if let Some((target, _)) = unwrap_method_call(self.mir, call_node) {
+            match self.mir.member_selections[target.index()] {
+                Some(MemberSelection::InherentMethod { symbol }) => {
+                    let k = if let Some(instance) = self.key.reference(self.mir, target) {
+                        *self
+                            .plan
+                            .instances
+                            .get(&instance)
+                            .ok_or("WasmGC: missing sealed inherent method instance")?
+                    } else {
+                        *self
+                            .plan
+                            .globals
+                            .get(&symbol)
+                            .ok_or("WasmGC: missing sealed inherent method global")?
+                    };
+                    return k.result_type(self.mir);
+                }
+                Some(MemberSelection::TraitMethod { implementation, .. }) => {
+                    let instance = self
+                        .key
+                        .instance
+                        .and_then(|id| self.mir.generic_instances[id.index()].implementation(target))
+                        .or(self.mir.implementation_instances[target.index()]);
+                    let key = instance
+                        .and_then(|inst| self.plan.instances.get(&inst))
+                        .or_else(|| implementation.and_then(|sym| self.plan.globals.get(&sym)))
+                        .copied()
+                        .ok_or("WasmGC: trait method has no sealed implementation")?;
+                    let owner = key.ty(self.mir, key.node)?;
+                    let name_node = child(self.mir, target, Role::Name)?;
+                    let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                        return Err("WasmGC: trait method name missing".into());
+                    };
+                    let lay = &self.types.layouts[owner.index()];
+                    let idx = lay
+                        .field_names
+                        .iter()
+                        .position(|f| f == name)
+                        .ok_or("WasmGC: sealed impl method missing")?;
+                    return Ok(lay.field_types[idx]);
+                }
+                _ => {}
+            }
+        }
+        let callee_node = child(self.mir, call_node, Role::Callee)?;
+        self.ty(callee_node)
+    }
+
     pub fn call_arguments(&self, node: HirId) -> Result<Vec<HirId>, String> {
-        let callee_node = child(self.mir, node, Role::Callee)?;
-        let callee_ty = self.ty(callee_node)?;
+        let callee_ty = self.callee_full_fn_ty(node)?;
         if self.mir.types[callee_ty.index()].constructor != T::Function {
             return Err("WasmGC: call target does not have Function type".into());
         }
-        let arguments: Vec<_> = self.mir.hir[node.index()]
-            .children
-            .iter()
-            .filter(|edge| edge.role == Role::Argument)
-            .map(|edge| edge.node)
-            .collect();
+        let mut arguments: Vec<_> = Vec::new();
+        if let Some((_, receiver)) = unwrap_method_call(self.mir, node) {
+            arguments.push(receiver);
+        }
+        arguments.extend(
+            self.mir.hir[node.index()]
+                .children
+                .iter()
+                .filter(|edge| edge.role == Role::Argument)
+                .map(|edge| edge.node),
+        );
         let signature = &self.mir.types[callee_ty.index()].arguments;
         if signature.len() != arguments.len() + 1 {
             return Err("WasmGC: call arity mismatch".into());
@@ -391,8 +464,7 @@ impl Emitter<'_> {
     }
 
     pub fn call_values(&mut self, node: HirId, callee: u32, values: &[u32]) -> Result<u32, String> {
-        let callee_node = child(self.mir, node, Role::Callee)?;
-        let callee_ty = self.ty(callee_node)?;
+        let callee_ty = self.callee_full_fn_ty(node)?;
         let args_types = &self.mir.types[callee_ty.index()].arguments;
         let arg_nodes = self.call_arguments(node)?;
         let mut adapted = Vec::with_capacity(values.len());
@@ -1076,14 +1148,40 @@ impl Emitter<'_> {
         let Some((actual_ty, val)) = self.field_start_raw(node)? else {
             return Ok(None);
         };
+        if matches!(
+            self.mir.member_selections[node.index()],
+            Some(MemberSelection::InherentMethod { .. } | MemberSelection::TraitMethod { .. })
+        ) {
+            return Ok(Some(val));
+        }
         self.adapt(node, actual_ty, self.effective_ty(node)?, val)
             .map(Some)
     }
 
     fn field_start_raw(&mut self, node: HirId) -> Result<Option<(TypeId, u32)>, String> {
-        if let Some(MemberSelection::TraitMember { implementation, .. }) =
+        if let Some(
+            MemberSelection::InherentMethod { symbol } | MemberSelection::InherentAssoc { symbol },
+        ) = self.mir.member_selections[node.index()]
+        {
+            let k = if let Some(instance) = self.key.reference(self.mir, node) {
+                *self
+                    .plan
+                    .instances
+                    .get(&instance)
+                    .ok_or("WasmGC: missing sealed inherent member instance")?
+            } else {
+                *self
+                    .plan
+                    .globals
+                    .get(&symbol)
+                    .ok_or("WasmGC: missing sealed inherent member global")?
+            };
+            return Ok(Some((k.result_type(self.mir)?, self.call_demand(k)?)));
+        }
+        if let Some(sel @ (MemberSelection::TraitMember { implementation, .. } | MemberSelection::TraitMethod { implementation, .. })) =
             self.mir.member_selections[node.index()]
         {
+            let is_method = matches!(sel, MemberSelection::TraitMethod { .. });
             let instance = self
                 .key
                 .instance
@@ -1106,7 +1204,7 @@ impl Emitter<'_> {
                 .position(|f| f == name)
                 .ok_or("WasmGC: sealed impl member missing")?;
             let field_ty = lay.field_types[idx];
-            if field_ty != self.ty(node)? {
+            if !is_method && field_ty != self.ty(node)? {
                 return Err("WasmGC: impl member type differs from selection".into());
             }
             let owner_wasm = self.types.wasm_type(owner).ok_or("WasmGC: impl lacks wasm_type")?;

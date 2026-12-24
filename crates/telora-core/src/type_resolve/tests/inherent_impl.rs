@@ -276,3 +276,185 @@ pub def ok: Int = 0;
     assert_eq!(find_flag("Encode", "encode"), Some(true));
     assert_eq!(find_flag("Decode", "decode"), Some(false));
 }
+
+#[test]
+fn method_lookup_two_scope_type_args_and_zero_hijacking_ambiguity() {
+    let valid_src = r#"
+use std::array as array;
+use std::fmt as fmt;
+use std::fmt::{ Display };
+
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def get: Fn(Self) -> A = fn(b) { b.value };
+    pub def map_to: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) {
+        { value: f(b.value) }.ty!(Box(B))
+    };
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+    pub def empty_box: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+};
+
+type Holder = struct { cb: Fn(Int) -> Int };
+
+def fmt_generic: for(T: Display) Fn(T, fmt::Fmt) -> fmt::Fmt = fn(x, f) { x.fmt(f) };
+
+pub def r1: Int = Box(Int)::wrap(7).get();
+pub def r2: Box(String) = Box::wrap(1).map_to@[String](fn(_n) { "hi" });
+pub def r3: Box(String) = Box(Int)::map_to@[String](Box(Int)::wrap(1), fn(_n) { "ok" });
+pub def r4: Box(String) = Box::map_to@[String](Box::wrap(1), fn(_n) { "also" });
+pub def r5: Int = {
+    let h: Holder = { cb: fn(x) { x + 1 } };
+    (h.cb)(41)
+};
+pub def r6: Array(Int) = array::map([Box::wrap(1), Box::wrap(2)], fn(b) { b.get() });
+pub def r7: String = fmt::render(fmt_generic(42, fmt::empty()));
+pub def r8: Box(Int) = Box(Int)::empty_box(9);
+"#;
+    let mut mir = graph(&[("@src/main", valid_src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    mir.seal().unwrap_or_else(|d| panic!("{d:?}"));
+
+    // Zero-hijacking: inherent + in-scope trait method with same name MUST error.
+    let hijack_src = r#"
+trait Norm { decl norm: Fn(Self) -> Int; };
+type Item = struct { x: Int };
+impl Norm for Item { def norm = fn(i) { i.x }; };
+impl Item { pub def norm: Fn(Self) -> Int = fn(i) { i.x + 1 }; };
+pub def bad: Int = {
+    let i: Item = { x: 1 };
+    i.norm()
+};
+"#;
+    let mut hijack_mir = graph(&[("@src/main", hijack_src)]);
+    resolve(&mut hijack_mir);
+    assert!(
+        hijack_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("ambiguous method call `norm`")),
+        "{:?}",
+        hijack_mir.diagnostics
+    );
+
+    // Explicit disambiguation passes.
+    let disambig_src = r#"
+trait Norm { decl norm: Fn(Self) -> Int; };
+type Item = struct { x: Int };
+impl Norm for Item { def norm = fn(i) { i.x }; };
+impl Item { pub def norm: Fn(Self) -> Int = fn(i) { i.x + 1 }; };
+pub def ok1: Int = Item::norm({ x: 1 });
+pub def ok2: Int = {
+    let i: Item = { x: 1 };
+    Norm::norm(i)
+};
+"#;
+    let mut disambig_mir = graph(&[("@src/main", disambig_src)]);
+    resolve(&mut disambig_mir);
+    assert!(disambig_mir.diagnostics.is_empty(), "{:?}", disambig_mir.diagnostics);
+
+    // Two-scope arity error on `Box::empty_box@[String](...)`.
+    let arity_src = r#"
+type Box(A) = struct { value: A };
+impl(A) Box(A) {
+    pub def empty_box: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+};
+pub def bad: Box(String) = Box::empty_box@[String]("x");
+"#;
+    let mut arity_mir = graph(&[("@src/main", arity_src)]);
+    resolve(&mut arity_mir);
+    assert!(
+        arity_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("expects 0 method type arguments")),
+        "{:?}",
+        arity_mir.diagnostics
+    );
+
+    // Declaration-time receiver exclusion at call site: `Pair::swap_arg` and `Container::wrap`.
+    let recv_err_src = r#"
+type Pair(A, B) = struct { left: A, right: B };
+impl(A, B) Pair(A, B) {
+    pub def swap_arg: Fn(Pair(B, A)) -> Int = fn(_p) { 0 };
+};
+pub def bad: Int = {
+    let p: Pair(Int, Int) = { left: 1, right: 2 };
+    p.swap_arg()
+};
+"#;
+    let mut recv_mir = graph(&[("@src/main", recv_err_src)]);
+    resolve(&mut recv_mir);
+    assert!(
+        recv_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method named `swap_arg`")),
+        "{:?}",
+        recv_mir.diagnostics
+    );
+
+    // Trait not in scope does NOT resolve as method call.
+    let trait_mod = r#"
+pub trait Hidden { decl secret: Fn(Self) -> Int; };
+impl Hidden for Int { def secret = fn(x) { x }; };
+"#;
+    let no_import_src = r#"
+pub def bad: Int = 1.secret();
+"#;
+    let mut no_imp_mir = graph(&[("@src/main", no_import_src), ("@src/t", trait_mod)]);
+    resolve(&mut no_imp_mir);
+    assert!(
+        no_imp_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method named `secret`")),
+        "{:?}",
+        no_imp_mir.diagnostics
+    );
+
+    // Closure field call without parens emits helpful `(receiver.cb)(...)` hint.
+    let field_src = r#"
+type H = struct { cb: Fn(Int) -> Int };
+pub def bad: Int = {
+    let h: H = { cb: fn(x) { x } };
+    h.cb(1)
+};
+"#;
+    let mut field_mir = graph(&[("@src/main", field_src)]);
+    resolve(&mut field_mir);
+    assert!(
+        field_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("(receiver.cb)(...)")),
+        "{:?}",
+        field_mir.diagnostics
+    );
+
+    // Private inherent method rejected from another module.
+    let owner_mod = r#"
+pub type Secret = struct { n: Int };
+impl Secret {
+    def hidden: Fn(Self) -> Int = fn(s) { s.n };
+    pub def shown: Fn(Self) -> Int = fn(s) { s.hidden() };
+};
+"#;
+    let caller_src = r#"
+use crate::owner::{ Secret };
+pub def bad: Int = {
+    let s: Secret = { n: 5 };
+    s.hidden()
+};
+"#;
+    let mut priv_mir = graph(&[("@src/main", caller_src), ("@src/owner", owner_mod)]);
+    resolve(&mut priv_mir);
+    assert!(
+        priv_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method named `hidden`")),
+        "{:?}",
+        priv_mir.diagnostics
+    );
+}

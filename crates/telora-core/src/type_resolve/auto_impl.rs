@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const STD_META_MODULE_ID: u32 = 42;
 
 impl Solver<'_> {
-    fn canonical_symbol(&self, mut symbol: SymbolId) -> SymbolId {
+    pub(super) fn canonical_symbol(&self, mut symbol: SymbolId) -> SymbolId {
         for _ in 0..self.mir.symbols.len() {
             match self.mir.symbols[symbol.index()].resolution {
                 ResolveState::Bound(next) if next != symbol => symbol = next,
