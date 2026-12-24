@@ -115,6 +115,7 @@ pub struct JsPlan {
     pub local_instances: BTreeSet<GenericInstanceId>,
     pub regex_parsers: BTreeMap<usize, JsKey>,
     pub parser_evidence: BTreeMap<TypeId, usize>,
+    pub display_evidence: BTreeMap<TypeId, usize>,
     pub checks: BTreeMap<usize, JsKey>,
 }
 
@@ -131,12 +132,20 @@ impl JsPlan {
         let mut local_instances = BTreeSet::new();
         let mut regex_parsers = BTreeMap::new();
         let mut parser_evidence = BTreeMap::new();
+        let mut display_evidence = BTreeMap::new();
         let mut checks = BTreeMap::new();
 
         if let Some(sym) = find_trait_symbol(mir, "FromStr", 27) {
             for (idx, ev) in mir.evidence.iter().enumerate() {
                 if is_trait_evidence(mir, sym, ev) {
                     parser_evidence.insert(ev.subject, idx);
+                }
+            }
+        }
+        if let Some(sym) = find_trait_symbol(mir, "Display", 20) {
+            for (idx, ev) in mir.evidence.iter().enumerate() {
+                if is_trait_evidence(mir, sym, ev) {
+                    display_evidence.insert(ev.subject, idx);
                 }
             }
         }
@@ -231,6 +240,7 @@ impl JsPlan {
             local_instances,
             regex_parsers,
             parser_evidence,
+            display_evidence,
             checks,
         })
     }

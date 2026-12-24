@@ -16,6 +16,14 @@ impl Emitter<'_> {
             (5, _) => self.native_array(name),
             (6, _) => self.native_dict(name),
             (7, _) => self.native_string(name),
+            (8, _) => {
+                self.needs_path = true;
+                self.native_path(name)
+            }
+            (16, _) => {
+                self.needs_hash = true;
+                self.native_hash(name)
+            }
             (13, "encode_with") => {
                 let src = param_tys[1];
                 let enc = self.emit_encode_to_json_expr(src, "_v")?;
@@ -63,6 +71,10 @@ impl Emitter<'_> {
             (26, "publish_service_metadata" | "publish_build_information") => Ok("(_a, _b) => true".into()),
             (34, "message") => Ok("(_b) => String(_b && _b.__blame || \"\")".into()),
             (34, "with_message") => Ok("(_b, _m) => ({ __blame: _m })".into()),
+            (35, _) => {
+                self.needs_uri = true;
+                self.native_uri(name)
+            }
             (41, _) => self.native_map(name),
             _ => Err(format!("telora-js: native ({module}, {name:?}) not implemented")),
         }
@@ -161,6 +173,36 @@ impl Emitter<'_> {
             "from_float" => "(_x) => ({ __fmt: String(__float(_x)) })".into(),
             "concat" => "(_ss, _fs) => { if (_ss.length !== _fs.length + 1) __fail(\"strings.len == items.len + 1\"); let _o = _ss[0]; for (let _i = 0; _i < _fs.length; _i++) _o += _fs[_i].__fmt + _ss[_i + 1]; return { __fmt: _o }; }".into(),
             _ => return Err(format!("telora-js: unknown Fmt native {name:?}")),
+        })
+    }
+
+    fn native_path(&self, name: &str) -> Result<String, String> {
+        Ok(match name {
+            "join" => "(_parts) => __pathJoin(_parts)".into(),
+            "normalize" => "(_p) => __pathNormalize(_p)".into(),
+            "parent" => "(_p) => __pathParent(_p)".into(),
+            "file_name" => "(_p) => __pathFileName(_p)".into(),
+            _ => return Err(format!("telora-js: unknown path native {name:?}")),
+        })
+    }
+
+    fn native_uri(&self, name: &str) -> Result<String, String> {
+        Ok(match name {
+            "encode_component" => "(_s) => __uriEncode(_s)".into(),
+            "decode_component" => "(_s) => __uriDecode(_s)".into(),
+            _ => return Err(format!("telora-js: unknown uri native {name:?}")),
+        })
+    }
+
+    fn native_hash(&self, name: &str) -> Result<String, String> {
+        Ok(match name {
+            "sha256" => "(_s) => __sha256Hex(_s)".into(),
+            "new" => "() => __hashNew()".into(),
+            "update_bytes" => "(_st, _b) => __hashUpdateBytes(_st, _b)".into(),
+            "update_string" => "(_st, _s) => __hashUpdateString(_st, _s)".into(),
+            "update_int" => "(_st, _n) => __hashUpdateInt(_st, _n)".into(),
+            "finish" => "(_st) => __hashFinish(_st)".into(),
+            _ => return Err(format!("telora-js: unknown hash native {name:?}")),
         })
     }
 }

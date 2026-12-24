@@ -1553,3 +1553,183 @@ pub def answer: Value = {
     let out = eval_single_pure(src, "answer", None);
     assert_eq!(out, serde_json::json!({ "tag": "True" }));
 }
+
+#[test]
+fn encode_by_display_path_uri_and_hash_work_in_js() {
+    let src = r#"
+use std::codec as codec;
+use std::fmt as fmt;
+use std::hash as hash;
+use std::json as json;
+use std::path as path;
+use std::regex as regex;
+use std::string as string;
+use std::uri as uri;
+use std::value::{ Value };
+
+@string::decode_by_parse @string::encode_by_display
+@regex::parse_by(regex::compile(r"^(?P<host>[^:]+):(?P<port>\d+)$"))
+type Endpoint = struct {
+    host: String,
+    port: Int,
+};
+
+impl fmt::Display for Endpoint {
+    def fmt = fn(ep, f) {
+        f.write_str(ep.host).write_str(":").write_int(ep.port)
+    };
+};
+
+type Service = struct {
+    name: String,
+    endpoint: Endpoint,
+};
+
+pub def answer: Value = {
+    let ep: Endpoint = { host: "api.local", port: 8080 };
+    let svc: Service = { name: "web", endpoint: ep };
+
+    let disp_codec = codec::encode(ep) == Value::String("api.local:8080");
+    let disp_roundtrip = match codec::decode@[Endpoint](codec::encode(ep)) {
+        Ok(got) => got == ep,
+        Err(_) => False,
+    };
+    let disp_json = json::encode(ep) == "\"api.local:8080\""
+        && json::stringify(codec::encode(ep)) == "\"api.local:8080\""
+        && json::encode(svc) == "{\"endpoint\":\"api.local:8080\",\"name\":\"web\"}";
+
+    let path_ok = path::normalize("/a/b/../c/./d") == "/a/c/d"
+        && path::normalize("") == "."
+        && path::normalize("../a/..") == ".."
+        && path::join(["a", "b", "c"]) == "a/b/c"
+        && path::join(["a", "/b", "c"]) == "/b/c"
+        && path::parent("/a/b") == Some("/a")
+        && path::parent("/a") == Some("/")
+        && path::parent("/").is_none()
+        && path::parent("a") == Some(".")
+        && path::parent(".").is_none()
+        && path::file_name("/a/b.txt") == Some("b.txt")
+        && path::file_name("/").is_none()
+        && path::file_name("..").is_none();
+
+    let uri_ok = uri::encode_component("a b!*'()~-_.") == "a%20b%21%2A%27%28%29~-_."
+        && uri::encode_component("中文") == "%E4%B8%AD%E6%96%87"
+        && uri::decode_component("a+b%20%E4%B8%AD") == Some("a+b 中")
+        && uri::decode_component("%ZZ").is_none()
+        && uri::decode_component("%2").is_none()
+        && uri::decode_component("%FF").is_none();
+
+    let s0 = hash::new();
+    let s1 = hash::update_string(s0, "a");
+    let s2 = hash::update_int(s1, -42);
+    let s3 = hash::update_bytes(s1, b"x");
+    let hash_ok = hash::sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        && hash::sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        && hash::finish(s2) != hash::finish(s3)
+        && hash::finish(s1) == hash::finish(hash::update_string(hash::new(), "a"));
+
+    if disp_codec && disp_roundtrip && disp_json && path_ok && uri_ok && hash_ok {
+        Value::Object({
+            ok: Value::True,
+            digest: Value::Bytes(hash::finish(hash::update_string(hash::update_int(hash::update_bytes(hash::new(), b"hi"), -42), "ok"))),
+        })
+    } else {
+        Value::Object({
+            ok: Value::False,
+            disp_codec: if disp_codec { Value::True } else { Value::False },
+            disp_roundtrip: if disp_roundtrip { Value::True } else { Value::False },
+            disp_json: if disp_json { Value::True } else { Value::False },
+            path_ok: if path_ok { Value::True } else { Value::False },
+            uri_ok: if uri_ok { Value::True } else { Value::False },
+            hash_ok: if hash_ok { Value::True } else { Value::False },
+        })
+    }
+};
+"#;
+    let out = eval_single_pure(src, "answer", None);
+    let mut texts = BTreeMap::new();
+    texts.insert("app".to_owned(), src.to_owned());
+    let mut inventory = vec![ModuleSpec {
+        name: "app".into(),
+        kind: ModuleKind::Source,
+        native: None,
+        implicit_imports: vec!["std/prelude".into()],
+    }];
+    for &(name, text) in BUILTINS {
+        texts.insert(name.to_owned(), text.to_owned());
+        inventory.push(ModuleSpec {
+            name: name.into(),
+            kind: ModuleKind::Source,
+            native: native_module(name),
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        });
+    }
+    let mut mir = module_resolve::resolve(inventory, &["app".into()], |_, name| {
+        texts
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing module {name:?}"))
+    });
+    symbol_resolve::resolve(&mut mir);
+    let empty = PluginResolver::InMemory(BTreeMap::new());
+    let mut eval = WasmGcTypeFnEvaluator::new(&empty);
+    type_resolve::resolve_with_hooks(
+        &mut mir,
+        CompilerOptions::default(),
+        &Default::default(),
+        Some(&mut eval),
+    );
+    let sealed = mir.seal().expect("seal mir");
+    let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("root module did not bind");
+    };
+    let sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("missing export answer");
+    let exe = sealed.seal_export(sym).expect("seal export");
+    let engine = telora_wasm_gc::GcEngine::new(telora_wasm_gc::GcRuntimeConfig::default()).unwrap();
+    let compiled = telora_wasm_gc::GcCompiled::compile(&engine, &exe).unwrap();
+    let wasm_out = telora_wasm_gc::GcSession::eval(&engine, &compiled).unwrap();
+    assert!(wasm_out.trap.is_none(), "{:?}", wasm_out.diagnostics);
+    let Some(GcValue::Enum(tag, Some(inner))) = wasm_out.value else {
+        panic!("expected WasmGC Value::Object, got {:?}", wasm_out.value);
+    };
+    assert_eq!(tag, "Object");
+    let GcValue::Dict(entries) = *inner else {
+        panic!("expected WasmGC Dict inside Value::Object, got {inner:?}");
+    };
+    // Note: JSON.stringify serializes Uint8Array as {"0": b0, "1": b1, ...}.
+    let expected_digest: serde_json::Map<String, serde_json::Value> = entries
+        .into_iter()
+        .find_map(|(k, v)| match (k, v) {
+            (GcValue::String(k), GcValue::Enum(vtag, Some(vinner)))
+                if k == "digest" && vtag == "Bytes" =>
+            {
+                match *vinner {
+                    GcValue::Bytes(b) => Some(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .expect("missing digest bytes")
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| (i.to_string(), serde_json::Value::from(b)))
+        .collect();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "tag": "Object",
+            "value": {
+                "digest": { "tag": "Bytes", "value": serde_json::Value::Object(expected_digest) },
+                "ok": { "tag": "True" },
+            }
+        })
+    );
+}

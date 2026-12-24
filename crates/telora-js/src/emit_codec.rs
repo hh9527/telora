@@ -94,7 +94,24 @@ impl Emitter<'_> {
         }
         let attrs = self.codec_attrs(ty);
         if attrs.encode_by_display {
-            return Err("telora-js: encode_by_display codec is not yet supported".into());
+            let ev_idx = *self
+                .plan
+                .display_evidence
+                .get(&ty)
+                .ok_or("telora-js: Display evidence missing")?;
+            let ev = &self.mir.evidence[ev_idx];
+            let implementation = ev.implementation.ok_or("telora-js: Display impl missing")?;
+            let key = if let Some(inst) = ev.instance {
+                self.plan.instances.get(&inst)
+            } else {
+                self.plan.globals.get(&implementation)
+            }
+            .copied()
+            .ok_or("telora-js: Display impl not in sealed plan")?;
+            let demand = self.demand_name(key, &format!("disp{ev_idx}"))?;
+            return Ok(format!(
+                "  return (({demand}()).fmt(v, {{ __fmt: \"\" }})).__fmt;"
+            ));
         }
         let info = self.layout.info(ty).clone();
         Ok(match info.kind {
