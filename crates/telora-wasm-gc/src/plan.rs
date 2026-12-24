@@ -35,6 +35,7 @@ pub enum Special {
     Configured,
     Unboxed,
     JsonDecodeDirect(TypeId),
+    JsonEncodeDirect(TypeId),
     RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
@@ -89,6 +90,7 @@ impl Key {
     pub fn result_type(self, mir: &Mir) -> Result<TypeId, String> {
         Ok(match self.special {
             Special::Equal(_) => unreachable!("Equal returns i32"),
+            Special::JsonEncodeDirect(_) => unreachable!("JsonEncodeDirect returns i32"),
             Special::Parse(target)
             | Special::Encode(_, target)
             | Special::Decode(_, target)
@@ -202,6 +204,14 @@ pub struct Plan {
     pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
     pub json_direct_decoders: BTreeMap<TypeId, u32>,
     pub json_decode_closures: BTreeMap<Key, (TypeId, TypeId, u32)>,
+    pub fn_json_buf_ensure: Option<u32>,
+    pub fn_json_buf_write_raw: Option<u32>,
+    pub fn_json_buf_write_int: Option<u32>,
+    pub fn_json_buf_write_str: Option<u32>,
+    pub fn_json_stringify_val: Option<u32>,
+    pub custom_encode_types: BTreeSet<TypeId>,
+    pub json_direct_encoders: BTreeMap<TypeId, u32>,
+    pub json_encode_closures: BTreeMap<Key, (TypeId, u32)>,
 }
 
 impl Plan {
@@ -251,6 +261,14 @@ impl Plan {
             unboxed_def_fns: BTreeMap::new(),
             json_direct_decoders: BTreeMap::new(),
             json_decode_closures: BTreeMap::new(),
+            fn_json_buf_ensure: None,
+            fn_json_buf_write_raw: None,
+            fn_json_buf_write_int: None,
+            fn_json_buf_write_str: None,
+            fn_json_stringify_val: None,
+            custom_encode_types: BTreeSet::new(),
+            json_direct_encoders: BTreeMap::new(),
+            json_encode_closures: BTreeMap::new(),
         };
 
         for &sym in executable.globals() {
@@ -597,7 +615,117 @@ impl Plan {
                 json_decode_entries.push((clo_key, target_ty, res_ty));
             }
         }
-        if !unboxed_candidates.is_empty() || !json_direct_types.is_empty() {
+        if let Some(encode_sym) = find_trait_symbol(mir, "Encode", 13) {
+            for ev in &mir.evidence {
+                if !is_trait_evidence(mir, encode_sym, ev) {
+                    continue;
+                }
+                if let Some(imp) = ev.implementation {
+                    let is_stdlib_codec = mir.symbols[imp.index()].module.is_some_and(|m| {
+                        mir.modules[m.index()]
+                            .native
+                            .as_ref()
+                            .is_some_and(|n| n.id == 13)
+                    });
+                    if !is_stdlib_codec {
+                        plan.custom_encode_types.insert(ev.subject);
+                    }
+                }
+            }
+        }
+        let mut json_direct_encode_types = BTreeSet::new();
+        let mut json_encode_entries: Vec<(Key, TypeId)> = Vec::new();
+        for (&inst_id, &k) in &plan.instances {
+            let sym = mir.generic_instances[inst_id.index()].symbol;
+            let def = &mir.symbols[sym.index()];
+            let is_json_encode = def.name == "encode"
+                && def.module.is_some_and(|m| {
+                    mir.modules[m.index()]
+                        .native
+                        .as_ref()
+                        .is_some_and(|n| n.id == 17)
+                });
+            if !is_json_encode {
+                continue;
+            }
+            let Ok(rhs) = child(mir, k.node, Role::Value) else {
+                continue;
+            };
+            if !matches!(mir.hir[rhs.index()].kind, HirKind::Closure) {
+                continue;
+            }
+            let clo_key = Key {
+                node: rhs,
+                instance: k.instance,
+                callable: true,
+                special: Special::Normal,
+            };
+            if !plan.functions.contains_key(&clo_key) {
+                continue;
+            }
+            let Ok(fn_ty) = clo_key.effective_ty(mir, rhs) else {
+                continue;
+            };
+            if mir.types[fn_ty.index()].constructor != T::Function
+                || mir.types[fn_ty.index()].arguments.len() != 2
+            {
+                continue;
+            }
+            let src_ty = mir.types[fn_ty.index()].arguments[0];
+            if plan.custom_encode_types.contains(&src_ty) {
+                continue;
+            }
+            if crate::emit_json_encode::is_direct_json_encode_target(
+                mir,
+                &plan,
+                types,
+                src_ty,
+                &mut BTreeSet::new(),
+            ) {
+                crate::emit_json_encode::collect_direct_json_encode_types(
+                    mir,
+                    &plan,
+                    types,
+                    src_ty,
+                    true,
+                    &mut json_direct_encode_types,
+                );
+                json_encode_entries.push((clo_key, src_ty));
+            }
+        }
+        for r in executable.closure().nodes() {
+            let rkey = Key {
+                node: r.node,
+                instance: r.instance,
+                callable: false,
+                special: Special::Normal,
+            };
+            if let Some((_, src_ty)) = crate::emit_json_encode::match_fused_stringify_encode_arg(
+                mir,
+                rkey,
+                &plan.custom_encode_types,
+                r.node,
+            ) && crate::emit_json_encode::is_direct_json_encode_target(
+                mir,
+                &plan,
+                types,
+                src_ty,
+                &mut BTreeSet::new(),
+            ) {
+                crate::emit_json_encode::collect_direct_json_encode_types(
+                    mir,
+                    &plan,
+                    types,
+                    src_ty,
+                    true,
+                    &mut json_direct_encode_types,
+                );
+            }
+        }
+        if !unboxed_candidates.is_empty()
+            || !json_direct_types.is_empty()
+            || !json_direct_encode_types.is_empty()
+        {
             for &(_, uk, _) in &unboxed_candidates {
                 plan.functions.insert(uk, 0);
             }
@@ -605,6 +733,16 @@ impl Plan {
                 plan.functions.insert(
                     Key {
                         special: Special::JsonDecodeDirect(dt),
+                        callable: true,
+                        ..plan.root
+                    },
+                    0,
+                );
+            }
+            for &et in &json_direct_encode_types {
+                plan.functions.insert(
+                    Key {
+                        special: Special::JsonEncodeDirect(et),
                         callable: true,
                         ..plan.root
                     },
@@ -631,10 +769,25 @@ impl Plan {
                 plan.json_decode_closures
                     .insert(clo_key, (target_ty, res_ty, fn_idx));
             }
+            for et in json_direct_encode_types {
+                let ek = Key {
+                    special: Special::JsonEncodeDirect(et),
+                    callable: true,
+                    ..plan.root
+                };
+                plan.json_direct_encoders.insert(et, plan.functions[&ek]);
+            }
+            for (clo_key, src_ty) in json_encode_entries {
+                let fn_idx = plan.json_direct_encoders[&src_ty];
+                plan.json_encode_closures.insert(clo_key, (src_ty, fn_idx));
+            }
         }
         for (&key, &fidx) in &plan.functions {
             if key.callable
-                && !matches!(key.special, Special::Unboxed | Special::JsonDecodeDirect(_))
+                && !matches!(
+                    key.special,
+                    Special::Unboxed | Special::JsonDecodeDirect(_) | Special::JsonEncodeDirect(_)
+                )
             {
                 plan.declared_funcs.insert(fidx);
             }
@@ -650,11 +803,13 @@ impl Plan {
         let mut next_helper = helper_base + 6;
 
         let mut has_json_parse = false;
+        let mut has_json_stringify = false;
         let mut has_regex_compile = false;
         let mut has_regex_is_match = false;
         for r in executable.closure().nodes() {
             match native_identity(mir, r.node) {
                 Some((17, "parse_raw")) => has_json_parse = true,
+                Some((17, "stringify")) => has_json_stringify = true,
                 Some((19, "compile")) => has_regex_compile = true,
                 Some((19, "is_match")) => has_regex_is_match = true,
                 _ => {}
@@ -726,6 +881,17 @@ impl Plan {
         }
         if !plan.regex_dfas.is_empty() {
             plan.fn_regex_dfa_match = Some(next_helper);
+            next_helper += 1;
+        }
+        if has_json_stringify || !plan.json_direct_encoders.is_empty() {
+            plan.fn_json_buf_ensure = Some(next_helper);
+            plan.fn_json_buf_write_raw = Some(next_helper + 1);
+            plan.fn_json_buf_write_int = Some(next_helper + 2);
+            plan.fn_json_buf_write_str = Some(next_helper + 3);
+            next_helper += 4;
+            if crate::emit_json_encode::extract_value_json_encode_types(types).is_some() {
+                plan.fn_json_stringify_val = Some(next_helper);
+            }
         }
 
         let def_keys: Vec<Key> = plan

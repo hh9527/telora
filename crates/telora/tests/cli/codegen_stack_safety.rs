@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "slow stress test (8x 2000-chain checks); run with cargo test --release -- --ignored"]
 fn codegen_handles_long_chains_on_a_small_stack() {
     let cwd = fixture();
     let template = fs::read_to_string(

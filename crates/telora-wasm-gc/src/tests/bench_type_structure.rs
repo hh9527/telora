@@ -14,6 +14,7 @@ const FIXTURES: [(&str, i64); 7] = [
 ];
 
 #[test]
+#[ignore = "opt-in performance benchmark; run with cargo test --release -- --ignored"]
 fn type_structure_runtime_fixtures_pass_and_report_timing() {
     let base = concat!(
         env!("CARGO_MANIFEST_DIR"),

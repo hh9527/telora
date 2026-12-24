@@ -88,6 +88,14 @@ impl<'a> Emitter<'a> {
                 ],
                 Some(3),
             ),
+            Special::JsonEncodeDirect(src) => (
+                vec![
+                    ref_concrete(false, crate::types::TY_JSON_BUF),
+                    types.valtype(src, false),
+                    ValType::I64,
+                ],
+                Some(2),
+            ),
             Special::Equal(ty) => {
                 let vt = types.valtype(ty, false);
                 (vec![vt, vt], None)
@@ -238,9 +246,10 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn is_user_closure(&self) -> bool {
-        self.key.callable
+        (self.key.callable
             && matches!(self.key.special, Special::Normal | Special::Unboxed)
-            && matches!(self.mir.hir[self.key.node.index()].kind, HirKind::Closure)
+            && matches!(self.mir.hir[self.key.node.index()].kind, HirKind::Closure))
+            || matches!(self.key.special, Special::JsonEncodeDirect(_))
     }
 
     pub fn dec_call_depth(&mut self) {
@@ -308,7 +317,7 @@ impl<'a> Emitter<'a> {
 
     pub fn current_return_valtype(&self) -> Result<ValType, String> {
         match self.key.special {
-            Special::Equal(_) => Ok(ValType::I32),
+            Special::Equal(_) | Special::JsonEncodeDirect(_) => Ok(ValType::I32),
             Special::Parse(t)
             | Special::Encode(_, t)
             | Special::Decode(_, t)
@@ -709,6 +718,7 @@ pub fn compile_function(
     match key.special {
         Special::Unboxed => emit.emit_unboxed_closure()?,
         Special::JsonDecodeDirect(target) => emit.emit_json_decode_direct(target)?,
+        Special::JsonEncodeDirect(src) => emit.emit_json_encode_direct(src)?,
         Special::Equal(ty) => emit.emit_compare_type(ty)?,
         Special::Parse(ty) => {
             let v = emit.emit_parse_type(ty)?;
@@ -802,12 +812,16 @@ pub fn compile_function(
             if let Some(&(target_ty, res_ty, direct_fn)) = plan.json_decode_closures.get(&key) {
                 emit.emit_json_decode_fast_prefix(target_ty, res_ty, direct_fn)?;
             }
-            let body = child(mir, key.node, Role::Body)?;
-            let val = emit.expression(body)?;
-            let expected_ret = key.result_type(mir)?;
-            let val = emit.adapt(body, emit.effective_ty(body)?, expected_ret, val)?;
-            emit.dec_call_depth();
-            emit.push_local(val);
+            if let Some(&(_, direct_fn)) = plan.json_encode_closures.get(&key) {
+                emit.emit_json_encode_fast_body(direct_fn)?;
+            } else {
+                let body = child(mir, key.node, Role::Body)?;
+                let val = emit.expression(body)?;
+                let expected_ret = key.result_type(mir)?;
+                let val = emit.adapt(body, emit.effective_ty(body)?, expected_ret, val)?;
+                emit.dec_call_depth();
+                emit.push_local(val);
+            }
         }
         _ => {
             let slot = plan.demands[&key];

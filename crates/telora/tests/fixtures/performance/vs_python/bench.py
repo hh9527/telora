@@ -124,6 +124,30 @@ def py_json_codec() -> int:
     return acc
 
 
+def py_json_stringify() -> int:
+    acc = 0
+    for _ in range(20):
+        for left in range(100, 0, -1):
+            obj = {
+                "id": 42 + left,
+                "name": "alice",
+                "tags": ["alpha", "beta", "gamma"],
+                "score": 95,
+            }
+            acc += len(json.dumps(obj, separators=(",", ":"), sort_keys=True))
+    return acc
+
+
+def py_json_encode() -> int:
+    acc = 0
+    for _ in range(20):
+        for left in range(100, 0, -1):
+            rec = Record(id=42 + left, name="alice", tags=["alpha", "beta", "gamma"], score=95)
+            obj = {"id": rec.id, "name": rec.name, "score": rec.score, "tags": rec.tags}
+            acc += len(json.dumps(obj, separators=(",", ":")))
+    return acc
+
+
 def py_text_regex() -> int:
     acc = 0
     for idx in range(1, 2_001):
@@ -139,6 +163,8 @@ CASES: dict[str, Callable[[], int]] = {
     "checked_ctor": py_checked_ctor,
     "collections_pipeline": py_collections_pipeline,
     "json_codec": py_json_codec,
+    "json_stringify": py_json_stringify,
+    "json_encode": py_json_encode,
     "text_regex": py_text_regex,
 }
 

@@ -1,0 +1,29 @@
+use std::value::{Value};
+use std::json as json;
+use std::string as string;
+
+type Record = struct {id: Int, name: String, tags: Array(String), score: Int};
+
+def inner: Fn(Int, Int) -> Int = fn(left, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let rec = {
+            id: 42 + left,
+            name: "alice",
+            tags: ["alpha", "beta", "gamma"],
+            score: 95,
+        }.ty!(Record);
+        inner(left - 1, acc + string::length(json::encode(rec)))
+    }
+};
+
+def outer: Fn(Int, Int) -> Int = fn(chunks, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, inner(100, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(20, 0));

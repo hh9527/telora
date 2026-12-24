@@ -7,8 +7,8 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::{
     mir::{
-        GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ModuleKind, PropertySite, Role,
-        StagedRuntimeTarget, SymbolId, TypeConstructor as T, TypeId,
+        GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ModuleKind, PropertySite,
+        ResolveState, Role, StagedRuntimeTarget, SymbolId, TypeConstructor as T, TypeId,
     },
     source::Location,
     syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
@@ -947,7 +947,202 @@ impl<'a> Emitter<'a> {
         Ok(fn_var)
     }
 
+    fn canonical_symbol(&self, mut sym: SymbolId) -> SymbolId {
+        for _ in 0..self.mir.symbols.len() {
+            match self.mir.symbols[sym.index()].resolution {
+                ResolveState::Bound(next) if next != sym => sym = next,
+                _ => break,
+            }
+        }
+        sym
+    }
+
+    fn resolve_js_module_def(&self, callee: HirId) -> Option<(SymbolId, HirId)> {
+        let mut target = callee;
+        while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {
+            target = child(self.mir, target, Role::Callee).ok()?;
+        }
+        let raw_sym = if let Some(inst) = self.key.reference(self.mir, target) {
+            self.mir.generic_instances[inst.index()].symbol
+        } else if matches!(
+            self.mir.hir[target.index()].kind,
+            HirKind::Variable(_) | HirKind::Field
+        ) {
+            symbol(self.mir, target).ok()?
+        } else {
+            return None;
+        };
+        let sym = self.canonical_symbol(raw_sym);
+        let sdef = &self.mir.symbols[sym.index()];
+        if sdef.module.is_none() {
+            return None;
+        }
+        let decl = *sdef.declarations.last()?;
+        Some((sym, decl))
+    }
+
+    fn js_type_allows_direct_json_encode(&self, ty: TypeId, visited: &mut BTreeSet<TypeId>) -> bool {
+        if !visited.insert(ty) {
+            return true;
+        }
+        if self.layout.is_value_type(ty) {
+            return true;
+        }
+        if let T::Nominal(sym) = self.mir.types[ty.index()].constructor
+            && self
+                .mir
+                .codec_attrs
+                .get(&sym)
+                .is_some_and(|a| a.encode_by_display)
+        {
+            return false;
+        }
+        let info = self.layout.info(ty);
+        match info.kind {
+            JsTypeKind::Int | JsTypeKind::Float | JsTypeKind::Bool | JsTypeKind::String => true,
+            JsTypeKind::Unit
+            | JsTypeKind::Bytes
+            | JsTypeKind::Never
+            | JsTypeKind::Function
+            | JsTypeKind::Meta
+            | JsTypeKind::Handle
+            | JsTypeKind::CompileTime
+            | JsTypeKind::Map => false,
+            JsTypeKind::Newtype | JsTypeKind::Tuple | JsTypeKind::Record => info
+                .field_types
+                .iter()
+                .all(|&ft| self.js_type_allows_direct_json_encode(ft, visited)),
+            JsTypeKind::Array | JsTypeKind::Dict => info
+                .elem
+                .is_some_and(|e| self.js_type_allows_direct_json_encode(e, visited)),
+            JsTypeKind::Option | JsTypeKind::Enum | JsTypeKind::Result | JsTypeKind::FoldControl => {
+                info.variant_payloads
+                    .iter()
+                    .flatten()
+                    .all(|&pt| self.js_type_allows_direct_json_encode(pt, visited))
+            }
+        }
+    }
+
+    fn js_has_custom_encode_impl(&self, ty: TypeId) -> bool {
+        self.mir.evidence.iter().any(|ev| {
+            if ev.subject != ty {
+                return false;
+            }
+            let bound = &self.mir.types[ev.bound.index()];
+            if bound.constructor != T::Meta || bound.arguments.len() != 1 {
+                return false;
+            }
+            let raw = &self.mir.types[bound.arguments[0].index()];
+            let T::Nominal(trait_sym) = raw.constructor else {
+                return false;
+            };
+            let tdef = &self.mir.symbols[trait_sym.index()];
+            let is_encode_trait = tdef.name == "Encode"
+                && tdef.module.is_some_and(|m| {
+                    self.mir.modules[m.index()]
+                        .native
+                        .as_ref()
+                        .is_some_and(|n| n.id == 13)
+                });
+            if !is_encode_trait {
+                return false;
+            }
+            ev.implementation.is_some_and(|imp| {
+                !self.mir.symbols[imp.index()].module.is_some_and(|m| {
+                    self.mir.modules[m.index()]
+                        .native
+                        .as_ref()
+                        .is_some_and(|n| n.id == 13)
+                })
+            })
+        })
+    }
+
+    fn try_emit_direct_json_encode(&mut self, node: HirId) -> Result<Option<String>, String> {
+        let Ok(callee) = child(self.mir, node, Role::Callee) else {
+            return Ok(None);
+        };
+        let Some((outer_sym, outer_decl)) = self.resolve_js_module_def(callee) else {
+            return Ok(None);
+        };
+        let outer_def = &self.mir.symbols[outer_sym.index()];
+        let outer_mod = outer_def
+            .module
+            .and_then(|m| self.mir.modules[m.index()].native.as_ref().map(|n| n.id));
+        if outer_mod != Some(17) {
+            return Ok(None);
+        }
+        let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+        let [arg] = arg_nodes.as_slice() else {
+            return Ok(None);
+        };
+
+        let (val_arg, src_ty) = if outer_def.name == "encode" {
+            let Ok(ty) = self.effective_ty(*arg) else {
+                return Ok(None);
+            };
+            if self.js_has_custom_encode_impl(ty) {
+                return Ok(None);
+            }
+            (*arg, ty)
+        } else if crate::plan::native_identity(self.mir, outer_decl) == Some((17, "stringify"))
+            && matches!(self.mir.hir[arg.index()].kind, HirKind::Call)
+        {
+            let Ok(inner_callee) = child(self.mir, *arg, Role::Callee) else {
+                return Ok(None);
+            };
+            let Some((inner_sym, inner_decl)) = self.resolve_js_module_def(inner_callee) else {
+                return Ok(None);
+            };
+            let inner_def = &self.mir.symbols[inner_sym.index()];
+            let inner_mod = inner_def
+                .module
+                .and_then(|m| self.mir.modules[m.index()].native.as_ref().map(|n| n.id));
+            if inner_mod != Some(13) {
+                return Ok(None);
+            }
+            let inner_args = children_with_role(self.mir, *arg, Role::Argument);
+            if crate::plan::native_identity(self.mir, inner_decl) == Some((13, "encode_with")) {
+                let [_, val_arg] = inner_args.as_slice() else {
+                    return Ok(None);
+                };
+                let Ok(ty) = self.effective_ty(*val_arg) else {
+                    return Ok(None);
+                };
+                (*val_arg, ty)
+            } else if inner_def.name == "encode" {
+                let [val_arg] = inner_args.as_slice() else {
+                    return Ok(None);
+                };
+                let Ok(ty) = self.effective_ty(*val_arg) else {
+                    return Ok(None);
+                };
+                if self.js_has_custom_encode_impl(ty) {
+                    return Ok(None);
+                }
+                (*val_arg, ty)
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        };
+
+        if !self.js_type_allows_direct_json_encode(src_ty, &mut BTreeSet::new()) {
+            return Ok(None);
+        }
+        let val_expr = self.emit_expr(val_arg)?;
+        let enc_expr = self.emit_encode_to_json_expr(src_ty, &val_expr)?;
+        let out = self.fresh("je");
+        self.push(format!("const {out} = JSON.stringify({enc_expr});"));
+        Ok(Some(out))
+    }
+
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
+        if let Some(fused) = self.try_emit_direct_json_encode(node)? {
+            return Ok(fused);
+        }
         let callee = self.emit_expr(child(self.mir, node, Role::Callee)?)?;
         let arg_nodes = children_with_role(self.mir, node, Role::Argument);
         let mut args = Vec::with_capacity(arg_nodes.len());

@@ -22,7 +22,8 @@ pub const TY_META: u32 = 7; // (struct i64 i32)
 pub const TY_HANDLE: u32 = 8; // (struct i64 i32)
 pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
 pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
-pub const REC_BASE: u32 = 11;
+pub const TY_JSON_BUF: u32 = 11; // (struct (mut (ref $Bytes)) (mut i32))
+pub const REC_BASE: u32 = 12;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataModuleInfo {
@@ -934,6 +935,11 @@ impl TypeRegistry {
             f_const(ValType::I32),
             f_const(ref_abstract(true, AbstractHeapType::Any)),
             f_const(ValType::I32),
+        ]);
+        // 11: $JsonBuf = (struct (mut (ref $Bytes)) (mut i32))
+        types.ty().struct_([
+            f_mut(ref_concrete(false, TY_BYTES)),
+            f_mut(ValType::I32),
         ]);
 
         if !self.rec_types.is_empty() {

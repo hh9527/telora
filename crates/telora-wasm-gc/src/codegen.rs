@@ -1036,6 +1036,30 @@ pub fn compile_with_mode_and_sdk(
             &plan.regex_dfas,
         ));
     }
+    if let (Some(fn_ensure), Some(fn_write_raw), Some(_fn_write_int), Some(fn_write_str)) = (
+        plan.fn_json_buf_ensure,
+        plan.fn_json_buf_write_raw,
+        plan.fn_json_buf_write_int,
+        plan.fn_json_buf_write_str,
+    ) {
+        internal_helpers.extend(crate::emit_json_encode::build_json_buf_helpers(
+            &mut types,
+            plan.fn_int_dec_len,
+            plan.fn_write_int_bytes,
+            fn_ensure,
+            fn_write_raw,
+        ));
+        if let Some(fn_val) = plan.fn_json_stringify_val {
+            internal_helpers.push(crate::emit_json_encode::build_json_stringify_value_helper(
+                &mut types,
+                fn_ensure,
+                fn_write_raw,
+                _fn_write_int,
+                fn_write_str,
+                fn_val,
+            )?);
+        }
+    }
 
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
@@ -1349,6 +1373,11 @@ fn function_type_index(
                 vec![b, ValType::I32, ValType::I32, ValType::I64],
                 vec![t, ValType::I32],
             ))
+        }
+        Special::JsonEncodeDirect(src) => {
+            let buf = ref_concrete(false, crate::types::TY_JSON_BUF);
+            let s = types.valtype(src, false);
+            Ok(types.alloc_fn_type(vec![buf, s, ValType::I64], vec![ValType::I32]))
         }
         Special::Equal(ty) => {
             let vt = types.valtype(ty, false);

@@ -92,9 +92,56 @@ impl Emitter<'_> {
         let a = self.param(0);
         match name {
             "length" => {
+                // Pure-WasmGC UTF-8 codepoint count: every valid Telora String counts bytes
+                // where `(b & 0xC0) != 0x80` (skips continuation bytes 0x80..=0xBF).
+                let arr = self.local(crate::types::ref_concrete(true, crate::types::TY_BYTES));
+                let i = self.local(ValType::I32);
+                let end = self.local(ValType::I32);
+                let count = self.local(ValType::I32);
                 let len = self.local(ValType::I64);
-                self.push_str_slice(a);
-                self.extend([I::Call(IMP_STR_LEN_CHARS), I::LocalSet(len)]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 1 },
+                    I::LocalSet(arr),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 2 },
+                    I::LocalSet(i),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 3 },
+                    I::LocalSet(end),
+                    I::I32Const(0),
+                    I::LocalSet(count),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(i),
+                    I::LocalGet(end),
+                    I::I32GeU,
+                    I::BrIf(1),
+                    I::LocalGet(count),
+                    I::LocalGet(arr),
+                    I::LocalGet(i),
+                    I::ArrayGetU(crate::types::TY_BYTES),
+                    I::I32Const(0xC0),
+                    I::I32And,
+                    I::I32Const(0x80),
+                    I::I32Ne,
+                    I::I32Add,
+                    I::LocalSet(count),
+                    I::LocalGet(i),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(i),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    I::LocalGet(count),
+                    I::I64ExtendI32U,
+                    I::LocalSet(len),
+                ]);
                 self.scalar_int_from(node, len)
             }
             "starts_with" | "ends_with" | "contains" => {
@@ -898,6 +945,9 @@ impl Emitter<'_> {
         }
 
         let val_param = self.param(0);
+        if name == "stringify" && self.plan.fn_json_stringify_val.is_some() {
+            return self.emit_json_stringify_value_call(val_param);
+        }
         let raw = self.local(ref_abstract(true, AbstractHeapType::Struct));
         self.push_local(val_param);
         if name == "stringify_pretty" {

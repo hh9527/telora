@@ -12,6 +12,9 @@ def decode: for(A: codec::Decode) Fn(String) -> Result(A, BlameError) = fn(text)
         Err(error) => Err(error),
     }
 };
+def encode: for(A: codec::Encode) Fn(A) -> String = fn(value) {
+    stringify(codec::encode(value))
+};
 def parse: Fn(String) -> Result(Value, BlameError) = fn(text) {
     parse_raw(Value.type, text)
 };
@@ -19,6 +22,7 @@ pub use self::{
     parse,
     BlameError,
     decode,
+    encode,
     stringify,
     stringify_pretty,
     RenameCase,

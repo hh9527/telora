@@ -1345,3 +1345,46 @@ try {{
         "expected mapped plan.telora lines 2 and 6 in stack, got:\n{stack}"
     );
 }
+
+#[test]
+fn direct_json_encode_and_custom_impl_work_in_node() {
+    let src = r#"
+use std::codec as codec;
+use std::json as json;
+use std::value::{ Value };
+
+@json::rename_all(json::RenameCase::CamelCase)
+type Item = struct { item_name: String, qty_count: Int };
+
+type Secret = struct { raw: Int };
+impl codec::Encode for Secret {
+    encode: fn(self) {
+        Value::Object({ masked: Value::Int(self.raw * 10) })
+    },
+};
+
+pub def answer: Value = {
+    let item: Item = { item_name: "pen", qty_count: 5 };
+    let secret: Secret = { raw: 7 };
+    Value::Object({
+        direct: Value::String(json::encode(item)),
+        fused: Value::String(json::stringify(codec::encode(item))),
+        custom_direct: Value::String(json::encode(secret)),
+        custom_fused: Value::String(json::stringify(codec::encode(secret))),
+    })
+};
+"#;
+    let out = eval_single_pure(src, "answer", None);
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "tag": "Object",
+            "value": {
+                "custom_direct": { "tag": "String", "value": "{\"masked\":70}" },
+                "custom_fused": { "tag": "String", "value": "{\"masked\":70}" },
+                "direct": { "tag": "String", "value": "{\"itemName\":\"pen\",\"qtyCount\":5}" },
+                "fused": { "tag": "String", "value": "{\"itemName\":\"pen\",\"qtyCount\":5}" },
+            }
+        })
+    );
+}

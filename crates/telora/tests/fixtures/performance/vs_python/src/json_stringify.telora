@@ -1,0 +1,27 @@
+use std::value::{Value};
+use std::json as json;
+use std::string as string;
+
+def inner: Fn(Int, Int) -> Int = fn(left, acc) {
+    if left == 0 {
+        acc
+    } else {
+        let v = Value::Object({
+            id: Value::Int(42 + left),
+            name: Value::String("alice"),
+            tags: Value::Array([Value::String("alpha"), Value::String("beta"), Value::String("gamma")]),
+            score: Value::Int(95),
+        });
+        inner(left - 1, acc + string::length(json::stringify(v)))
+    }
+};
+
+def outer: Fn(Int, Int) -> Int = fn(chunks, acc) {
+    if chunks == 0 {
+        acc
+    } else {
+        outer(chunks - 1, inner(100, acc))
+    }
+};
+
+pub def result: Value = Value::Int(outer(20, 0));

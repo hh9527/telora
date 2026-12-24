@@ -14,12 +14,14 @@ use telora_wasm_gc::auto_impl::runner::PluginResolver;
 use telora_wasm_gc::type_fn::WasmGcTypeFnEvaluator;
 use telora_wasm_gc::{GcCompiled, GcEngine, GcRuntimeConfig, GcSession, GcValue};
 
-const DEFAULT_CASES: [&str; 6] = [
+const DEFAULT_CASES: [&str; 8] = [
     "scalar_loop",
     "adt_records",
     "checked_ctor",
     "collections_pipeline",
     "json_codec",
+    "json_stringify",
+    "json_encode",
     "text_regex",
 ];
 

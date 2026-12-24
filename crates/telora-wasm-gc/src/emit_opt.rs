@@ -14,6 +14,9 @@ impl Emitter<'_> {
         if self.mir.staged_calls.contains_key(&call_node) {
             return self.emit_staged_call(call_node).map(Some);
         }
+        if let Some(v) = self.try_emit_fused_json_stringify(call_node)? {
+            return Ok(Some(v));
+        }
         if let Some(v) = self.try_emit_inline_array_hof(call_node)? {
             return Ok(Some(v));
         }
@@ -21,6 +24,25 @@ impl Emitter<'_> {
             return Ok(Some(v));
         }
         self.try_emit_direct_call(call_node)
+    }
+
+    fn try_emit_fused_json_stringify(&mut self, call_node: HirId) -> Result<Option<u32>, String> {
+        let Some((val_arg, src_ty)) = crate::emit_json_encode::match_fused_stringify_encode_arg(
+            self.mir,
+            self.key,
+            &self.plan.custom_encode_types,
+            call_node,
+        ) else {
+            return Ok(None);
+        };
+        let Some(&direct_fn) = self.plan.json_direct_encoders.get(&src_ty) else {
+            return Ok(None);
+        };
+        let val_l = self.expression(val_arg)?;
+        let actual_ty = self.effective_ty(val_arg)?;
+        let adapted = self.adapt(val_arg, actual_ty, src_ty, val_l)?;
+        self.emit_json_encode_buf_call(call_node, adapted, direct_fn)
+            .map(Some)
     }
 
     fn unwrap_type_apply(&self, mut node: HirId) -> Option<HirId> {

@@ -8,6 +8,7 @@ pub mod emit_codec_decode;
 pub mod emit_collections;
 pub mod emit_expr;
 mod emit_json_decode;
+mod emit_json_encode;
 mod emit_json_parse;
 pub mod emit_natives;
 pub mod emit_natives_coll;
