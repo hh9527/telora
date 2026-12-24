@@ -35,6 +35,12 @@ use std::value::{Value, ScalarValue};
 集合函数不修改输入值。可能缺失的读取返回 Option；可能失败的计算返回 Result 或带
 blame 的 failure，具体契约可通过 `telora query exports` 查看。
 
+`std/prelude` 已通过私有导入自动暴露 `Array`、`Array(Array(A))`、`Array(String)`、
+`String`、`Option`、`Result` 与 `Map`/`Dict` 的固有方法（如
+`xs.filter(p).map(f)`、`Array(String)::empty()`、`s.split(",").join("-")`、
+`Map(String, Int)::empty()`）；`std/fmt` 也为 `Fmt` 提供 `fmt::Fmt::empty().write_str("...").render()`。
+原有模块限定函数（`array::*`、`string::*`、`option::*`、`result::*`、`map::*`、`fmt::*`）全部保留。
+
 具名 struct 的局部更新使用语言运算符 `base <~ patch`，结果保持 base 的类型；
 更新字面量支持 `base <~ {field: value, ...patch}`。用法见
 [`Struct 合并更新`](TELORA.md#struct-合并更新)。`std::dict::merge` 则按 `Dict(A)`

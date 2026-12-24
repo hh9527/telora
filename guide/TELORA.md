@@ -36,8 +36,8 @@ use std::transform_service as service;
 use std::value::{Value};
 type MainService = struct {};
 impl service::TransformService for MainService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { Value::String("hello, telora") },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { Value::String("hello, telora") };
 };
 pub use self::{MainService};
 
@@ -314,6 +314,40 @@ let result = match Some("hi") {
 同一具名泛型 enum 的不同成员。嵌套参数逐层补全；不同枚举声明保持独立身份，
 已有的具体类型必须相容。始终没有证据的参数需要返回类型注解、`.ty!(Ty)` 或
 显式 `@[Ty]`。
+
+## Trait、固有 impl 与方法调用
+
+`trait`、`impl Trait for Target` 与固有 `impl[(P...)] Target` 统一使用 `decl` / `def` /
+`native` 加分号 `;` 的块语法：
+
+```telora
+trait Norm {
+    decl norm: Fn(Self) -> Int;
+};
+
+type Box(A) = struct { value: A };
+
+impl(A) Box(A) {
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
+    pub def get: Fn(Self) -> A = fn(b) { b.value };
+    pub def map_to: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) {
+        { value: f(b.value) }.ty!(Box(B))
+    };
+};
+
+let b = Box(Int)::wrap(20);
+let s = b.map_to@[String](fn(n) { `v=\{n}` }).get(); # "v=20"
+```
+
+- `impl Trait for Target` 不允许 `pub`；固有 `impl` 成员必须显式写出 `: TypeScheme`，且每个
+  `impl` 类型参数都必须出现在 `Target` 中；跨 package 遵守孤儿原则。
+- 值表达式 `a.f(...)` / `a.f@[T](...)` 一律按方法调用解析；调用 struct 闭包字段需显式加括号
+  `(a.f)(...)`。
+- 固有方法与作用域内 `trait` 方法同名同时命中时会报编译期歧义错误（禁止静默劫持），需改用
+  `Type::f(a, ...)`、`Trait::f(a, ...)` 或 `Trait(Type).f(a, ...)` 显式消歧。
+- 两层泛型参数严格分离：`impl` 参数写在类型构造器上（如 `Array(String)::empty()`），方法自身
+  `for(...)` 参数写在 `@[...]` 上（如 `xs.map@[String](f)` 或 `Array(Int)::map@[String](xs, f)`）。
+- `Trait(Type).member(...)` 元数据调用语义（如 `ServiceCollection(C).sources()`）保持不变。
 
 ## Struct、enum 与模式
 

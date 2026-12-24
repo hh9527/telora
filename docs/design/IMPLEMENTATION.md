@@ -53,7 +53,7 @@ codegen 消费 SealedExecutable，直接生成 WasmGC 字节码，无预链接 G
 
 ## 2. Frontend 与静态诊断
 
-`.telora` 编译器与格式化器已切换至纯 Rust 的 `crates/telora-cst/`（完整对齐 Tree-sitter 语法语义，零 C/Tree-sitter 构建依赖），`syntax/telora/{cst,ast,token}.rs` 负责复用平坦 CST 与借用语法视图。`tree-sitter-telora/` 仅保留供编辑器语法高亮/外部工具使用。
+`.telora` 编译器与格式化器已切换至纯 Rust 的 `crates/telora-cst/`（完整对齐 Tree-sitter 语法语义，零 C/Tree-sitter 构建依赖），`syntax/telora/{cst,ast,token}.rs` 负责复用平坦 CST 与借用语法视图。`tree-sitter-telora/` 仅保留供编辑器语法高亮/外部工具使用。在 RFC 0327 中，CST 与 `tree-sitter-telora` 同步支持统一 `trait` / `impl` 块语法（`decl`/`def`/`native` + `;`）、`MethodCallSuffix`（`a.f(...)` / `a.f@[T](...)`）与 `AssociatedPathExpr`（`Type(Args)::f(...)` / `Type::f@[T](...)`）。
 
 JSON 使用 `telora-data/src/json/` 中的 Logos 局部词法识别与显式状态栈，分为
 parse-0 / parse-1：前者建立只有原文范围的扁平结构并检查资源配额，后者验证数字、
@@ -244,6 +244,15 @@ TypeId) 去重，先登记 ID，再展开候选实现及其依赖。增量游标
 实例代入时，所有绑定到引用节点的泛型约束都会请求具体 evidence，不仅处理直接的
 trait member 调用。调用所选实现继续产生具体 impl 实例，代码生成消费实例中的
 implementation ID，不重新选择 trait。重复调用共享 evidence 和实现实例身份。
+
+RFC 0327 的固有 `impl` 与静态方法分派复用同一封闭求解管线：HIR 使用 `HirKind::MethodTarget`、
+`BindingKind::InherentImpl` 与 `Role::{PublicMember, PrivateMember}`，MIR 保存
+`inherent_implementations`、`trait_member_is_receiver` 与 `inherent_member_symbols`。
+`type_resolve/method_index.rs` 在声明期固定 receiver 资格并提供只读模式匹配（逐元素兼容
+`ArrayLiteral` / `TupleLiteral`），延迟 `Task::Member` / `Task::TypeApply` 完成无静默劫持候选收集与
+两层泛型作用域 `@[...]` 绑定，求解结果为 `MemberSelection::{InherentMethod, InherentAssoc, TraitMethod}`。
+`mir/executable.rs` 在 `InherentMethod` / `TraitMethod` 上遍历 `Role::Receiver` 以保持链式调用闭包完整；
+`telora-wasm-gc` 与 `telora-js` 均直接按静态实例或 evidence 发射调用（无运行期查表与 vtable）。
 
 旧的保守参数流增长拒绝及其符号匹配近似已经移除；不再仅因“无法证明有限展开”而
 拒绝实例。nominal 成员原有的确定性增长检测仍提供类型布局诊断。一般实例增长由
