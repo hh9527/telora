@@ -478,7 +478,7 @@ impl Parser<'_> {
                         // Shorthand `{ name }`
                         self.builder.finish(); // DictField
                     }
-                } else if self.at(Token::DoubleQuote) || self.at(Token::RawString) {
+                } else if self.at(Token::StringStart) || self.at(Token::RawStringStart) {
                     self.stack.push(Frame::DictFieldAfterStringKey);
                     self.stack.push(Frame::StringLiteral);
                 } else {
@@ -666,32 +666,23 @@ impl Parser<'_> {
             }
             Frame::StringLiteral => {
                 self.builder.start(Rule::StringLiteral);
-                if self.eat(Token::RawString) {
+                if self.eat(Token::RawStringStart) {
+                    while self.eat(Token::StringText) {}
+                    self.eat(Token::RawStringEnd);
                     self.builder.finish();
                     return;
                 }
-                self.expect(Token::DoubleQuote);
-                while matches!(
-                    self.current(),
-                    Token::StringText
-                        | Token::EscapeSequence
-                        | Token::UnknownEscapeSequence
-                        | Token::UnterminatedEscapeSequence
-                ) {
+                self.expect(Token::StringStart);
+                while is_string_content_token(self.current()) {
                     self.bump();
                 }
-                if !self.eat(Token::DoubleQuote) {
-                    self.err_here("unclosed string, expected '\"'");
-                }
+                self.eat(Token::StringEnd);
                 self.builder.finish();
             }
             Frame::ConcatParts => {
                 loop {
                     match self.current() {
-                        Token::StringText
-                        | Token::EscapeSequence
-                        | Token::UnknownEscapeSequence
-                        | Token::UnterminatedEscapeSequence => {
+                        tok if is_string_content_token(tok) => {
                             self.bump();
                         }
                         Token::InterpolationStart => {
@@ -702,13 +693,12 @@ impl Parser<'_> {
                             self.stack.push(Frame::Expr { min_bp: 0 });
                             return;
                         }
-                        Token::Backtick => {
+                        Token::ConcatEnd => {
                             self.bump();
                             self.builder.finish(); // ConcatExpression
                             return;
                         }
                         _ => {
-                            self.err_here("unclosed concat string, expected '`'");
                             self.builder.finish();
                             return;
                         }
@@ -740,17 +730,21 @@ impl Parser<'_> {
                 self.bump();
                 self.builder.finish();
             }
-            Token::Bytes => {
+            Token::BytesStart => {
                 self.builder.start(Rule::BytesExpr);
-                self.bump();
+                self.bump(); // BytesStart
+                while is_string_content_token(self.current()) {
+                    self.bump();
+                }
+                self.eat(Token::BytesEnd);
                 self.builder.finish();
             }
-            Token::DoubleQuote | Token::RawString => {
+            Token::StringStart | Token::RawStringStart => {
                 self.builder.start(Rule::StringExpr);
                 self.stack.push(Frame::Finish);
                 self.stack.push(Frame::StringLiteral);
             }
-            Token::Backtick => {
+            Token::ConcatStart => {
                 self.builder.start(Rule::StringExpr);
                 self.builder.start(Rule::ConcatExpression);
                 self.bump(); // `
@@ -900,4 +894,18 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+#[inline]
+fn is_string_content_token(tok: Token) -> bool {
+    matches!(
+        tok,
+        Token::StringText
+            | Token::EscChar
+            | Token::EscAscii
+            | Token::EscUnicode
+            | Token::EscWhitespace
+            | Token::EscUnknown
+            | Token::EscUnterminated
+    )
 }

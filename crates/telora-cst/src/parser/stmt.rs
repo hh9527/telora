@@ -127,7 +127,7 @@ impl Parser<'_> {
                         }
                     }
                     Token::Identifier
-                        if self.nth_text(0) == "decl"
+                        if self.contextual_word(0) == Some(Token::Decl)
                             && (is_pub
                                 || (is_ident_token(self.nth(1))
                                     && self.nth(2) == Token::Colon)) =>
@@ -198,7 +198,7 @@ impl Parser<'_> {
                         self.builder.finish();
                     }
                     Token::Identifier
-                        if self.nth_text(0) == "use"
+                        if self.contextual_word(0) == Some(Token::Use)
                             && (is_pub || is_ident_token(self.nth(1))) =>
                     {
                         self.builder.complete_at(cp, Rule::UseBinding);
@@ -208,7 +208,7 @@ impl Parser<'_> {
                     }
                     Token::Identifier
                         if is_module
-                            && self.nth_text(0) == "data"
+                            && self.contextual_word(0) == Some(Token::Data)
                             && (is_pub
                                 || is_ident_token(self.nth(1))
                                 || matches!(self.nth(1), Token::Colon | Token::Equal)) =>
@@ -626,7 +626,7 @@ impl Parser<'_> {
                     self.builder.finish(); // DataFormat
                     self.expect(Token::RParen);
                 }
-                if self.at(Token::DoubleQuote) || self.at(Token::RawString) {
+                if self.at(Token::StringStart) || self.at(Token::RawStringStart) {
                     self.stack.push(Frame::DeclAfterColon); // ; + finish DataBinding
                     self.stack.push(Frame::Finish); // DataImport
                     self.stack.push(Frame::StringLiteral);

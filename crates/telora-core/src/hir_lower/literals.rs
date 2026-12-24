@@ -77,6 +77,18 @@ impl Lower<'_> {
         Ok(text)
     }
 
+    pub(super) fn is_closed_string(&self, node: NodeRef) -> bool {
+        self.cst
+            .children(node)
+            .last()
+            .is_some_and(|child| {
+                matches!(
+                    self.cst.get(child),
+                    Node::Token(Token::StringEnd | Token::RawStringEnd, _)
+                ) && !self.cst.span(child).is_empty()
+            })
+    }
+
     fn string_components(&self, node: NodeRef) -> Vec<NodeRef> {
         let mut output = vec![];
         let mut cursor = node.0;
@@ -91,9 +103,14 @@ impl Lower<'_> {
                     output.push(current);
                     cursor += usize::from(offset);
                 }
-                Node::Token(Token::StringText | Token::EscapeSequence | Token::RawString, _) => {
-                    output.push(current)
-                }
+                Node::Token(
+                    Token::StringText
+                    | Token::EscChar
+                    | Token::EscAscii
+                    | Token::EscUnicode
+                    | Token::EscWhitespace,
+                    _,
+                ) => output.push(current),
                 _ => {}
             }
             cursor += 1;
@@ -105,25 +122,9 @@ impl Lower<'_> {
         let text = self.text(node);
         match self.cst.get(node) {
             Node::Token(Token::StringText, _) => Ok(normalize_newlines(&text)),
-            Node::Token(Token::RawString, _) => {
-                let hashes = text[1..].bytes().take_while(|byte| *byte == b'#').count();
-                if hashes > 255 {
-                    return Err(self.error(node, "raw String delimiter exceeds 255 # characters"));
-                }
-                let opener = hashes + 2;
-                let terminator = format!("\"{}", "#".repeat(hashes));
-                if text.len() < opener + terminator.len() || !text.ends_with(&terminator) {
-                    return Err(self.error(node, "unterminated raw String"));
-                }
-                Ok(normalize_newlines(
-                    &text[opener..text.len() - terminator.len()],
-                ))
-            }
-            Node::Token(Token::EscapeSequence, _) => {
+            Node::Token(Token::EscWhitespace, _) => Ok(String::new()),
+            Node::Token(Token::EscChar, _) => {
                 let escaped = &text[1..];
-                if !escaped.is_empty() && escaped.chars().all(char::is_whitespace) {
-                    return Ok(String::new());
-                }
                 Ok(match escaped {
                     "0" => "\0".into(),
                     "n" => "\n".into(),
@@ -132,55 +133,67 @@ impl Lower<'_> {
                     "\"" => "\"".into(),
                     "`" => "`".into(),
                     "\\" => "\\".into(),
-                    value if value.starts_with('x') => {
-                        let byte = u8::from_str_radix(&value[1..], 16)
-                            .map_err(|_| self.error(node, "invalid ASCII string escape"))?;
-                        if !byte.is_ascii() {
-                            return Err(self.error(node, "\\x string escape must be ASCII"));
-                        }
-                        char::from(byte).to_string()
-                    }
-                    value if value.starts_with("u{") && value.ends_with('}') => {
-                        let scalar = u32::from_str_radix(&value[2..value.len() - 1], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .ok_or_else(|| self.error(node, "invalid Unicode scalar escape"))?;
-                        scalar.to_string()
-                    }
                     _ => return Err(self.error(node, format!("unsupported escape \\{escaped}"))),
                 })
+            }
+            Node::Token(Token::EscAscii, _) => {
+                let digits = text
+                    .strip_prefix("\\x")
+                    .ok_or_else(|| self.error(node, "invalid ASCII string escape"))?;
+                let byte = u8::from_str_radix(digits, 16)
+                    .map_err(|_| self.error(node, "invalid ASCII string escape"))?;
+                if !byte.is_ascii() {
+                    return Err(self.error(node, "\\x string escape must be ASCII"));
+                }
+                Ok(char::from(byte).to_string())
+            }
+            Node::Token(Token::EscUnicode, _) => {
+                let digits = text
+                    .strip_prefix("\\u{")
+                    .and_then(|value| value.strip_suffix('}'))
+                    .ok_or_else(|| self.error(node, "invalid Unicode scalar escape"))?;
+                let scalar = u32::from_str_radix(digits, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| self.error(node, "invalid Unicode scalar escape"))?;
+                Ok(scalar.to_string())
             }
             _ => Err(self.error(node, "expected string text or escape")),
         }
     }
 
     pub(super) fn bytes(&self, node: NodeRef) -> Result<Shape, ()> {
-        let token = self.required_token(node, Token::Bytes)?;
-        let text = normalize_newlines(&self.text(token));
-        let quoted = text.strip_prefix('b').unwrap_or(&text);
-        if quoted.len() < 2 || !quoted.starts_with('"') || !quoted.ends_with('"') {
-            return Err(self.error(token, "unterminated bytes literal"));
-        }
-        let mut chars = quoted[1..quoted.len() - 1].chars();
-        let mut output = String::new();
-        while let Some(character) = chars.next() {
-            if character != '\\' {
-                output.push(character);
-                continue;
-            }
-            output.push(match chars.next() {
-                Some('n') => '\n',
-                Some('r') => '\r',
-                Some('t') => '\t',
-                Some('"') => '"',
-                Some('\\') => '\\',
-                Some(other) => {
-                    return Err(self.error(token, format!("unsupported escape \\{other}")));
+        let mut saw_start = false;
+        let mut output = Vec::new();
+        for child in self.cst.children(node) {
+            match self.cst.get(child) {
+                Node::Token(Token::BytesStart, _) => saw_start = true,
+                Node::Token(Token::BytesEnd, _) => {}
+                Node::Token(Token::StringText, _) => {
+                    output.extend_from_slice(normalize_newlines(&self.text(child)).as_bytes());
                 }
-                None => return Err(self.error(token, "unterminated string escape")),
-            });
+                Node::Token(Token::EscChar, _) => {
+                    let text = self.text(child);
+                    let byte = match &text[1..] {
+                        "n" => b'\n',
+                        "r" => b'\r',
+                        "t" => b'\t',
+                        "\"" => b'"',
+                        "\\" => b'\\',
+                        other => {
+                            return Err(self.error(child, format!("unsupported escape \\{other}")));
+                        }
+                    };
+                    output.push(byte);
+                }
+                Node::Token(Token::EscUnknown | Token::EscUnterminated, _) => {}
+                _ => {}
+            }
         }
-        Ok(Shape::Node(HirKind::Bytes(output.into_bytes()), vec![]))
+        if !saw_start {
+            return Err(self.error(node, "expected bytes literal"));
+        }
+        Ok(Shape::Node(HirKind::Bytes(output), vec![]))
     }
 }
 

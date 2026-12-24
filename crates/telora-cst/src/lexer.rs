@@ -1,4 +1,4 @@
-//! Stateful, lossless, pure-Rust lexer matching `tree-sitter-telora/grammar.js` & `scanner.c`.
+//! Stateful, lossless, copy-free pure-Rust lexer matching `tree-sitter-telora/grammar.js` & `scanner.c`.
 use crate::{ParseError, Span, Token};
 
 #[derive(Debug)]
@@ -6,6 +6,8 @@ pub struct Lexed {
     pub tokens: Vec<Token>,
     pub spans: Vec<Span>,
     pub errors: Vec<ParseError>,
+    pub source_len: usize,
+    pub contextual_words: Vec<(usize, Token)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +15,159 @@ enum LexMode {
     Normal,
     DoubleQuoted,
     ConcatString,
+    RawString { hashes: u8 },
+    Bytes,
     Interpolation { brace_depth: usize },
+}
+
+#[derive(Clone, Copy)]
+struct CursorPos {
+    chunk_idx: usize,
+    in_chunk: usize,
+    pos: usize,
+}
+
+/// Zero-copy cursor over one or more UTF-8 source chunks.
+struct ChunkCursor<'a> {
+    chunks: Vec<&'a str>,
+    chunk_idx: usize,
+    in_chunk: usize,
+    pos: usize,
+    total_len: usize,
+}
+
+impl<'a> ChunkCursor<'a> {
+    fn from_str(source: &'a str) -> Self {
+        let total_len = source.len();
+        let chunks = if source.is_empty() {
+            Vec::new()
+        } else {
+            vec![source]
+        };
+        Self {
+            chunks,
+            chunk_idx: 0,
+            in_chunk: 0,
+            pos: 0,
+            total_len,
+        }
+    }
+
+    fn from_chunks(
+        chunks: impl Iterator<Item = &'a str>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<Self> {
+        let mut list = Vec::new();
+        let mut total_len = 0usize;
+        for (idx, chunk) in chunks.enumerate() {
+            if idx % 256 == 0 && cancelled() {
+                return None;
+            }
+            if !chunk.is_empty() {
+                total_len += chunk.len();
+                list.push(chunk);
+            }
+        }
+        Some(Self {
+            chunks: list,
+            chunk_idx: 0,
+            in_chunk: 0,
+            pos: 0,
+            total_len,
+        })
+    }
+
+    #[inline]
+    fn save(&self) -> CursorPos {
+        CursorPos {
+            chunk_idx: self.chunk_idx,
+            in_chunk: self.in_chunk,
+            pos: self.pos,
+        }
+    }
+
+    #[inline]
+    fn restore(&mut self, saved: CursorPos) {
+        self.chunk_idx = saved.chunk_idx;
+        self.in_chunk = saved.in_chunk;
+        self.pos = saved.pos;
+    }
+
+    #[inline]
+    fn eof(&self) -> bool {
+        self.pos >= self.total_len
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.total_len
+    }
+
+    #[inline]
+    fn current_slice(&self) -> &'a str {
+        &self.chunks[self.chunk_idx][self.in_chunk..]
+    }
+
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> {
+        if self.chunk_idx < self.chunks.len() {
+            Some(self.chunks[self.chunk_idx].as_bytes()[self.in_chunk])
+        } else {
+            None
+        }
+    }
+
+    fn peek_byte_at(&self, mut delta: usize) -> Option<u8> {
+        let mut ci = self.chunk_idx;
+        let mut off = self.in_chunk;
+        while ci < self.chunks.len() {
+            let bytes = self.chunks[ci].as_bytes();
+            let rem = bytes.len() - off;
+            if delta < rem {
+                return Some(bytes[off + delta]);
+            }
+            delta -= rem;
+            ci += 1;
+            off = 0;
+        }
+        None
+    }
+
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        if self.chunk_idx < self.chunks.len() {
+            self.current_slice().chars().next()
+        } else {
+            None
+        }
+    }
+
+    fn advance_bytes(&mut self, mut n: usize) {
+        while n > 0 && self.chunk_idx < self.chunks.len() {
+            let rem = self.chunks[self.chunk_idx].len() - self.in_chunk;
+            if n < rem {
+                self.in_chunk += n;
+                self.pos += n;
+                return;
+            }
+            n -= rem;
+            self.pos += rem;
+            self.chunk_idx += 1;
+            self.in_chunk = 0;
+        }
+    }
+
+    #[inline]
+    fn advance_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.advance_bytes(ch.len_utf8());
+        Some(ch)
+    }
 }
 
 pub fn lex(source: &str) -> Lexed {
@@ -21,99 +175,147 @@ pub fn lex(source: &str) -> Lexed {
 }
 
 pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Option<Lexed> {
-    let bytes = source.as_bytes();
-    let mut pos = 0usize;
+    lex_cursor(ChunkCursor::from_str(source), cancelled)
+}
+
+pub fn lex_chunks_cancellable<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<Lexed> {
+    let cursor = ChunkCursor::from_chunks(chunks, cancelled)?;
+    lex_cursor(cursor, cancelled)
+}
+
+fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> Option<Lexed> {
     let mut tokens = Vec::new();
     let mut spans = Vec::new();
     let mut errors = Vec::new();
+    let mut contextual_words = Vec::new();
     let mut modes = vec![LexMode::Normal];
     let mut prev_non_trivia: Option<Token> = None;
     let mut steps = 0usize;
 
-    while pos < bytes.len() {
+    while let Some(b) = cur.peek_byte() {
         if steps % 256 == 0 && cancelled() {
             return None;
         }
         steps += 1;
 
+        let start = cur.pos();
         let mode = *modes.last().expect("mode stack non-empty");
         match mode {
             LexMode::DoubleQuoted => {
-                if bytes[pos] == b'"' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::DoubleQuote, pos..pos + 1);
-                    pos += 1;
+                if b == b'"' {
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringEnd, start..cur.pos());
                     modes.pop();
-                } else if bytes[pos] == b'\\' {
-                    let (tok, end, err) = scan_escape(source, pos, false, cancelled)?;
+                } else if b == b'\\' {
+                    let (tok, err) = scan_escape(&mut cur, false, cancelled)?;
+                    let end = cur.pos();
                     if let Some(msg) = err {
-                        errors.push(ParseError::new(pos..end, msg));
+                        errors.push(ParseError::new(start..end, msg));
                     }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..end);
-                    pos = end;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..end);
                 } else {
-                    let end = scan_string_text(bytes, pos, b'"', cancelled)?;
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, pos..end);
-                    pos = end;
+                    scan_string_text(&mut cur, b'"', cancelled)?;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, start..cur.pos());
                 }
             }
             LexMode::ConcatString => {
-                if bytes[pos] == b'`' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Backtick, pos..pos + 1);
-                    pos += 1;
+                if b == b'`' {
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::ConcatEnd, start..cur.pos());
                     modes.pop();
-                } else if bytes[pos] == b'\\' && pos + 1 < bytes.len() && bytes[pos + 1] == b'{' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::InterpolationStart, pos..pos + 2);
-                    pos += 2;
+                } else if b == b'\\' && cur.peek_byte_at(1) == Some(b'{') {
+                    cur.advance_bytes(2);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::InterpolationStart,
+                        start..cur.pos(),
+                    );
                     modes.push(LexMode::Interpolation { brace_depth: 0 });
-                } else if bytes[pos] == b'\\' {
-                    let (tok, end, err) = scan_escape(source, pos, true, cancelled)?;
+                } else if b == b'\\' {
+                    let (tok, err) = scan_escape(&mut cur, true, cancelled)?;
+                    let end = cur.pos();
                     if let Some(msg) = err {
-                        errors.push(ParseError::new(pos..end, msg));
+                        errors.push(ParseError::new(start..end, msg));
                     }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..end);
-                    pos = end;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..end);
                 } else {
-                    let end = scan_string_text(bytes, pos, b'`', cancelled)?;
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, pos..end);
-                    pos = end;
+                    scan_string_text(&mut cur, b'`', cancelled)?;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, start..cur.pos());
+                }
+            }
+            LexMode::RawString { hashes } => {
+                if let Some(len) = raw_close_len(&cur, hashes) {
+                    cur.advance_bytes(len);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::RawStringEnd, start..cur.pos());
+                    modes.pop();
+                } else {
+                    scan_raw_text(&mut cur, hashes, cancelled)?;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, start..cur.pos());
+                }
+            }
+            LexMode::Bytes => {
+                if b == b'"' {
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::BytesEnd, start..cur.pos());
+                    modes.pop();
+                } else if b == b'\\' {
+                    let (tok, err) = scan_bytes_escape(&mut cur);
+                    let end = cur.pos();
+                    if let Some(msg) = err {
+                        errors.push(ParseError::new(start..end, msg));
+                    }
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..end);
+                } else {
+                    scan_string_text(&mut cur, b'"', cancelled)?;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringText, start..cur.pos());
                 }
             }
             LexMode::Normal | LexMode::Interpolation { .. } => {
-                let b = bytes[pos];
-
-                // Whitespace extras
+                // Fine-grained length-reconstructible whitespace runs
                 if b == b' ' {
-                    let end = scan_byte_run(bytes, pos, b' ', cancelled)?;
-                    push_trivia(&mut tokens, &mut spans, Token::Whitespace, pos..end);
-                    pos = end;
+                    scan_byte_run(&mut cur, b' ', cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::Spaces, start..cur.pos());
                     continue;
                 }
                 if b == b'\t' {
-                    let end = scan_byte_run(bytes, pos, b'\t', cancelled)?;
-                    push_trivia(&mut tokens, &mut spans, Token::Whitespace, pos..end);
-                    pos = end;
+                    scan_byte_run(&mut cur, b'\t', cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::Tabs, start..cur.pos());
                     continue;
                 }
                 if b == b'\r' {
-                    let end = if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                        pos + 2
+                    if cur.peek_byte_at(1) == Some(b'\n') {
+                        scan_crlf_run(&mut cur, cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Crlf, start..cur.pos());
                     } else {
-                        pos + 1
-                    };
-                    push_trivia(&mut tokens, &mut spans, Token::Whitespace, pos..end);
-                    pos = end;
+                        scan_cr_run(&mut cur, cancelled)?;
+                        push_trivia(&mut tokens, &mut spans, Token::Cr, start..cur.pos());
+                    }
                     continue;
                 }
-                if b == b'\n' || b == 0x0B || b == 0x0C {
-                    push_trivia(&mut tokens, &mut spans, Token::Whitespace, pos..pos + 1);
-                    pos += 1;
+                if b == b'\n' {
+                    scan_byte_run(&mut cur, b'\n', cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::Lf, start..cur.pos());
+                    continue;
+                }
+                if b == 0x0B {
+                    scan_byte_run(&mut cur, 0x0B, cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::VTab, start..cur.pos());
+                    continue;
+                }
+                if b == 0x0C {
+                    scan_byte_run(&mut cur, 0x0C, cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::FormFeed, start..cur.pos());
                     continue;
                 }
                 // Line comment
                 if b == b'#' {
-                    let end = scan_comment(bytes, pos, cancelled)?;
-                    push_trivia(&mut tokens, &mut spans, Token::Comment, pos..end);
-                    pos = end;
+                    scan_comment(&mut cur, cancelled)?;
+                    push_trivia(&mut tokens, &mut spans, Token::Comment, start..cur.pos());
                     continue;
                 }
 
@@ -122,8 +324,8 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                     if let Some(LexMode::Interpolation { brace_depth }) = modes.last_mut() {
                         *brace_depth += 1;
                     }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::LBrace, pos..pos + 1);
-                    pos += 1;
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::LBrace, start..cur.pos());
                     continue;
                 }
                 if b == b'}' {
@@ -134,89 +336,144 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
                             *brace_depth -= 1;
                         }
                     }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::RBrace, pos..pos + 1);
-                    pos += 1;
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::RBrace, start..cur.pos());
                     continue;
                 }
 
                 // Strings
                 if b == b'"' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::DoubleQuote, pos..pos + 1);
-                    pos += 1;
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::StringStart, start..cur.pos());
                     modes.push(LexMode::DoubleQuoted);
                     continue;
                 }
                 if b == b'`' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Backtick, pos..pos + 1);
-                    pos += 1;
+                    cur.advance_bytes(1);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::ConcatStart, start..cur.pos());
                     modes.push(LexMode::ConcatString);
                     continue;
                 }
 
                 // Raw string `r"..."`, `r#"..."#`, ... (up to 255 hashes)
                 if b == b'r'
-                    && let Some(hashes) = probe_raw_start(bytes, pos)
+                    && let Some(hashes) = probe_raw_start(&cur)
                 {
-                    let (end, closed) = scan_raw_string(bytes, pos, hashes, cancelled)?;
-                    if !closed {
-                        errors.push(ParseError::new(end..end, "unclosed raw string"));
-                    }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::RawString, pos..end);
-                    pos = end;
+                    let opener_len = 1 + usize::from(hashes) + 1;
+                    cur.advance_bytes(opener_len);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::RawStringStart,
+                        start..cur.pos(),
+                    );
+                    modes.push(LexMode::RawString { hashes });
                     continue;
                 }
 
                 // Bytes literal `b"..."`
-                if b == b'b' && pos + 1 < bytes.len() && bytes[pos + 1] == b'"' {
-                    let (end, closed) = scan_bytes_literal(bytes, pos, cancelled)?;
-                    if !closed {
-                        errors.push(ParseError::new(end..end, "unclosed bytes literal"));
-                    }
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Bytes, pos..end);
-                    pos = end;
+                if b == b'b' && cur.peek_byte_at(1) == Some(b'"') {
+                    cur.advance_bytes(2);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::BytesStart, start..cur.pos());
+                    modes.push(LexMode::Bytes);
                     continue;
                 }
 
                 // Section LParen `\(`
-                if b == b'\\' && pos + 1 < bytes.len() && bytes[pos + 1] == b'(' {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::SectionLParen, pos..pos + 2);
-                    pos += 2;
+                if b == b'\\' && cur.peek_byte_at(1) == Some(b'(') {
+                    cur.advance_bytes(2);
+                    push(
+                        &mut tokens,
+                        &mut spans,
+                        &mut prev_non_trivia,
+                        Token::SectionLParen,
+                        start..cur.pos(),
+                    );
                     continue;
                 }
 
                 // Numbers
                 if b.is_ascii_digit() {
                     let allow_float = prev_non_trivia != Some(Token::Dot);
-                    let (tok, end) = scan_number(bytes, pos, allow_float, cancelled)?;
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..end);
-                    pos = end;
+                    let tok = scan_number(&mut cur, allow_float, cancelled)?;
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..cur.pos());
                     continue;
                 }
 
                 // Identifiers, placeholders, keywords
                 if b.is_ascii_alphabetic() || b == b'_' {
-                    let end = scan_ident_run(bytes, pos, cancelled)?;
-                    let word = &source[pos..end];
-                    let tok = classify_word(word);
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..end);
-                    pos = end;
+                    let (tok, contextual) = scan_ident_and_classify(&mut cur, cancelled)?;
+                    if let Some(ctx_tok) = contextual {
+                        contextual_words.push((tokens.len(), ctx_tok));
+                    }
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..cur.pos());
                     continue;
                 }
 
                 // Multi-char & single-char operators/punctuation
-                if let Some((tok, len)) = scan_operator(bytes, pos) {
-                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, pos..pos + len);
-                    pos += len;
+                if let Some((tok, len)) = scan_operator(&cur) {
+                    cur.advance_bytes(len);
+                    push(&mut tokens, &mut spans, &mut prev_non_trivia, tok, start..cur.pos());
                     continue;
                 }
 
                 // Invalid character: consume one UTF-8 scalar
-                let ch_len = source[pos..].chars().next().map_or(1, char::len_utf8);
-                let end = pos + ch_len;
-                errors.push(ParseError::new(pos..end, "invalid token"));
-                push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Error, pos..end);
-                pos = end;
+                let _ = cur.advance_char();
+                let end = cur.pos();
+                errors.push(ParseError::new(start..end, "invalid token"));
+                push(&mut tokens, &mut spans, &mut prev_non_trivia, Token::Error, start..end);
             }
+        }
+    }
+
+    let eof = cur.total_len();
+    while let Some(mode) = modes.pop() {
+        match mode {
+            LexMode::DoubleQuoted => {
+                errors.push(ParseError::new(eof..eof, "unclosed string, expected '\"'"));
+                push(
+                    &mut tokens,
+                    &mut spans,
+                    &mut prev_non_trivia,
+                    Token::StringEnd,
+                    eof..eof,
+                );
+            }
+            LexMode::ConcatString => {
+                errors.push(ParseError::new(
+                    eof..eof,
+                    "unclosed concat string, expected '`'",
+                ));
+                push(
+                    &mut tokens,
+                    &mut spans,
+                    &mut prev_non_trivia,
+                    Token::ConcatEnd,
+                    eof..eof,
+                );
+            }
+            LexMode::RawString { .. } => {
+                errors.push(ParseError::new(eof..eof, "unclosed raw string"));
+                push(
+                    &mut tokens,
+                    &mut spans,
+                    &mut prev_non_trivia,
+                    Token::RawStringEnd,
+                    eof..eof,
+                );
+            }
+            LexMode::Bytes => {
+                errors.push(ParseError::new(eof..eof, "unclosed bytes literal"));
+                push(
+                    &mut tokens,
+                    &mut spans,
+                    &mut prev_non_trivia,
+                    Token::BytesEnd,
+                    eof..eof,
+                );
+            }
+            LexMode::Normal | LexMode::Interpolation { .. } => {}
         }
     }
 
@@ -224,6 +481,8 @@ pub fn lex_cancellable(source: &str, cancelled: &mut dyn FnMut() -> bool) -> Opt
         tokens,
         spans,
         errors,
+        source_len: eof,
+        contextual_words,
     })
 }
 
@@ -247,162 +506,15 @@ fn push(
 }
 
 fn scan_byte_run(
-    bytes: &[u8],
-    mut pos: usize,
+    cur: &mut ChunkCursor<'_>,
     needle: u8,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Option<usize> {
+) -> Option<()> {
     let mut n = 0usize;
-    while pos < bytes.len() && bytes[pos] == needle {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        pos += 1;
-    }
-    Some(pos)
-}
-
-fn scan_comment(
-    bytes: &[u8],
-    mut pos: usize,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<usize> {
-    pos += 1; // '#'
-    let mut n = 0usize;
-    while pos < bytes.len() && bytes[pos] != b'\r' && bytes[pos] != b'\n' {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        pos += 1;
-    }
-    Some(pos)
-}
-
-fn scan_string_text(
-    bytes: &[u8],
-    mut pos: usize,
-    delim: u8,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<usize> {
-    let mut n = 0usize;
-    while pos < bytes.len() && bytes[pos] != delim && bytes[pos] != b'\\' {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        pos += 1;
-    }
-    Some(pos)
-}
-
-fn probe_raw_start(bytes: &[u8], pos: usize) -> Option<u8> {
-    let mut i = pos + 1;
-    let mut hashes = 0u8;
-    while i < bytes.len() && bytes[i] == b'#' {
-        if hashes == 255 {
-            return None;
-        }
-        hashes += 1;
-        i += 1;
-    }
-    (i < bytes.len() && bytes[i] == b'"').then_some(hashes)
-}
-
-fn scan_raw_string(
-    bytes: &[u8],
-    pos: usize,
-    hashes: u8,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<(usize, bool)> {
-    let mut i = pos + 1 + usize::from(hashes) + 1; // r + hashes + '"'
-    let mut n = 0usize;
-    while i < bytes.len() {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        if bytes[i] == b'"' {
-            let mut seen = 0u8;
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' && seen < hashes {
-                seen += 1;
-                j += 1;
-            }
-            if seen == hashes {
-                return Some((j, true));
-            }
-            // Advance past the '"' only; re-check any '#' if needed (though '#' != '"').
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-    Some((bytes.len(), false))
-}
-
-fn scan_bytes_literal(
-    bytes: &[u8],
-    pos: usize,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<(usize, bool)> {
-    let mut i = pos + 2; // b"
-    let mut n = 0usize;
-    while i < bytes.len() {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        match bytes[i] {
-            b'"' => return Some((i + 1, true)),
-            b'\\' => {
-                if i + 1 >= bytes.len() {
-                    return Some((bytes.len(), false));
-                }
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    Some((bytes.len(), false))
-}
-
-fn scan_escape(
-    source: &str,
-    pos: usize,
-    concat: bool,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<(Token, usize, Option<&'static str>)> {
-    let rest = &source[pos + 1..];
-    let mut chars = rest.chars();
-    let Some(first) = chars.next() else {
-        return Some((
-            Token::UnterminatedEscapeSequence,
-            source.len(),
-            Some("unterminated string escape"),
-        ));
-    };
-    let delim = if concat { '`' } else { '"' };
-    let end = if first == 'u' && chars.as_str().starts_with('{') {
-        let mut cursor = pos + 1 + 1 + 1; // \u{
-        let mut n = 0usize;
-        for ch in source[cursor..].chars() {
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i] == needle {
             if n == 1024 {
                 if cancelled() {
                     return None;
@@ -410,28 +522,211 @@ fn scan_escape(
                 n = 0;
             }
             n += 1;
-            if ch == '}' {
-                cursor += 1;
-                break;
-            }
-            if ch == delim || ch == '\r' || ch == '\n' {
-                break;
-            }
-            cursor += ch.len_utf8();
+            i += 1;
         }
-        cursor
-    } else if first == 'x' {
-        let mut cursor = pos + 2; // \x
-        let mut count = 0;
-        while count < 2 && cursor < source.len() && source.as_bytes()[cursor].is_ascii_hexdigit() {
-            cursor += 1;
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn scan_crlf_run(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> Option<()> {
+    let mut n = 0usize;
+    while cur.peek_byte() == Some(b'\r') && cur.peek_byte_at(1) == Some(b'\n') {
+        if n == 1024 {
+            if cancelled() {
+                return None;
+            }
+            n = 0;
+        }
+        n += 1;
+        cur.advance_bytes(2);
+    }
+    Some(())
+}
+
+fn scan_cr_run(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> Option<()> {
+    let mut n = 0usize;
+    while cur.peek_byte() == Some(b'\r') && cur.peek_byte_at(1) != Some(b'\n') {
+        if n == 1024 {
+            if cancelled() {
+                return None;
+            }
+            n = 0;
+        }
+        n += 1;
+        cur.advance_bytes(1);
+    }
+    Some(())
+}
+
+fn scan_comment(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> Option<()> {
+    cur.advance_bytes(1); // '#'
+    let mut n = 0usize;
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i] != b'\r' && slice[i] != b'\n' {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
+            i += 1;
+        }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn scan_string_text(
+    cur: &mut ChunkCursor<'_>,
+    delim: u8,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    let mut n = 0usize;
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i] != delim && slice[i] != b'\\' {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
+            i += 1;
+        }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn probe_raw_start(cur: &ChunkCursor<'_>) -> Option<u8> {
+    let mut delta = 1usize;
+    let mut hashes = 0u8;
+    while cur.peek_byte_at(delta) == Some(b'#') {
+        if hashes == 255 {
+            return None;
+        }
+        hashes += 1;
+        delta += 1;
+    }
+    (cur.peek_byte_at(delta) == Some(b'"')).then_some(hashes)
+}
+
+fn raw_close_len(cur: &ChunkCursor<'_>, hashes: u8) -> Option<usize> {
+    if cur.peek_byte() != Some(b'"') {
+        return None;
+    }
+    let hashes_len = usize::from(hashes);
+    for k in 1..=hashes_len {
+        if cur.peek_byte_at(k) != Some(b'#') {
+            return None;
+        }
+    }
+    Some(1 + hashes_len)
+}
+
+fn scan_raw_text(
+    cur: &mut ChunkCursor<'_>,
+    hashes: u8,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    let mut n = 0usize;
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() {
+            if n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            n += 1;
+            if slice[i] == b'"' {
+                cur.advance_bytes(i);
+                if raw_close_len(cur, hashes).is_some() {
+                    return Some(());
+                }
+                cur.advance_bytes(1);
+                i = 0;
+                break;
+            }
+            i += 1;
+        }
+        if i > 0 {
+            cur.advance_bytes(i);
+        }
+    }
+    Some(())
+}
+
+fn scan_bytes_escape(cur: &mut ChunkCursor<'_>) -> (Token, Option<&'static str>) {
+    cur.advance_bytes(1); // '\\'
+    let Some(first) = cur.peek_char() else {
+        return (Token::EscUnterminated, Some("unterminated bytes escape"));
+    };
+    if matches!(first, 'n' | 'r' | 't' | '"' | '\\') {
+        cur.advance_bytes(1);
+        (Token::EscChar, None)
+    } else {
+        (Token::EscUnknown, Some("unsupported bytes escape"))
+    }
+}
+
+fn scan_escape(
+    cur: &mut ChunkCursor<'_>,
+    concat: bool,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<(Token, Option<&'static str>)> {
+    cur.advance_bytes(1); // '\\'
+    let after_slash = cur.save();
+    let Some(first) = cur.advance_char() else {
+        return Some((Token::EscUnterminated, Some("unterminated string escape")));
+    };
+    let delim = if concat { '`' } else { '"' };
+    if first == 'u' && cur.peek_byte() == Some(b'{') {
+        cur.advance_bytes(1); // '{'
+        let mut count = 0usize;
+        while count < 6 && cur.peek_byte().is_some_and(|b| b.is_ascii_hexdigit()) {
+            cur.advance_bytes(1);
             count += 1;
         }
-        cursor
-    } else if is_escape_whitespace(first) {
-        let mut cursor = pos + 1 + first.len_utf8();
+        if count >= 1 && cur.peek_byte() == Some(b'}') {
+            cur.advance_bytes(1);
+            return Some((Token::EscUnicode, None));
+        }
+        cur.restore(after_slash);
+        return Some((Token::EscUnknown, Some("unsupported string escape")));
+    }
+    if first == 'x' {
+        let mut count = 0usize;
+        while count < 2 && cur.peek_byte().is_some_and(|b| b.is_ascii_hexdigit()) {
+            cur.advance_bytes(1);
+            count += 1;
+        }
+        if count == 2 {
+            return Some((Token::EscAscii, None));
+        }
+        cur.restore(after_slash);
+        return Some((Token::EscUnknown, Some("unsupported string escape")));
+    }
+    if is_escape_whitespace(first) {
         let mut n = 0usize;
-        for ch in source[cursor..].chars() {
+        while let Some(ch) = cur.peek_char() {
             if n == 1024 {
                 if cancelled() {
                     return None;
@@ -442,35 +737,16 @@ fn scan_escape(
             if !is_escape_whitespace(ch) {
                 break;
             }
-            cursor += ch.len_utf8();
+            cur.advance_bytes(ch.len_utf8());
         }
-        cursor
+        return Some((Token::EscWhitespace, None));
+    }
+    if matches!(first, '0' | 'n' | 'r' | 't' | '\\') || first == delim {
+        Some((Token::EscChar, None))
     } else {
-        pos + 1 + first.len_utf8()
-    };
-
-    let value = &source[pos + 1..end];
-    let valid = matches!(value, "0" | "n" | "r" | "t" | "\\")
-        || value == if concat { "`" } else { "\"" }
-        || (!value.is_empty() && value.chars().all(is_escape_whitespace))
-        || value
-            .strip_prefix('x')
-            .is_some_and(|digits| digits.len() == 2 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        || value
-            .strip_prefix("u{")
-            .and_then(|v| v.strip_suffix('}'))
-            .is_some_and(|digits| {
-                (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-    Some(if valid {
-        (Token::EscapeSequence, end, None)
-    } else {
-        (
-            Token::UnknownEscapeSequence,
-            end,
-            Some("unsupported string escape"),
-        )
-    })
+        cur.restore(after_slash);
+        Some((Token::EscUnknown, Some("unsupported string escape")))
+    }
 }
 
 #[inline]
@@ -491,32 +767,83 @@ fn is_escape_whitespace(ch: char) -> bool {
     )
 }
 
+fn scan_digits(
+    cur: &mut ChunkCursor<'_>,
+    n: &mut usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() && slice[i].is_ascii_digit() {
+            if *n == 1024 {
+                if cancelled() {
+                    return None;
+                }
+                *n = 0;
+            }
+            *n += 1;
+            i += 1;
+        }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
+        }
+    }
+    Some(())
+}
+
 fn scan_number(
-    bytes: &[u8],
-    pos: usize,
+    cur: &mut ChunkCursor<'_>,
     allow_float: bool,
     cancelled: &mut dyn FnMut() -> bool,
-) -> Option<(Token, usize)> {
-    let mut i = pos;
+) -> Option<Token> {
     let mut n = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        i += 1;
-    }
+    scan_digits(cur, &mut n, cancelled)?;
     if !allow_float {
-        return Some((Token::Int, i));
+        return Some(Token::Int);
     }
     let mut is_float = false;
-    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+    if cur.peek_byte() == Some(b'.') && cur.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) {
         is_float = true;
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        cur.advance_bytes(1); // '.'
+        scan_digits(cur, &mut n, cancelled)?;
+    }
+    if matches!(cur.peek_byte(), Some(b'e' | b'E')) {
+        let sign = matches!(cur.peek_byte_at(1), Some(b'+' | b'-'));
+        let digit_delta = if sign { 2 } else { 1 };
+        if cur
+            .peek_byte_at(digit_delta)
+            .is_some_and(|b| b.is_ascii_digit())
+        {
+            is_float = true;
+            cur.advance_bytes(digit_delta);
+            scan_digits(cur, &mut n, cancelled)?;
+        }
+    }
+    Some(if is_float { Token::Float } else { Token::Int })
+}
+
+fn scan_ident_and_classify(
+    cur: &mut ChunkCursor<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<(Token, Option<Token>)> {
+    let mut buf = [0u8; 12];
+    let mut buf_len = 0usize;
+    let mut overflow = false;
+    let mut seen_first = false;
+    let mut starts_underscore = false;
+    let mut all_digits_after_first = true;
+    let mut n = 0usize;
+
+    while !cur.eof() {
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 0usize;
+        while i < slice.len() {
+            let b = slice[i];
+            if !(b.is_ascii_alphanumeric() || b == b'_') {
+                break;
+            }
             if n == 1024 {
                 if cancelled() {
                     return None;
@@ -524,91 +851,78 @@ fn scan_number(
                 n = 0;
             }
             n += 1;
+            if !seen_first {
+                seen_first = true;
+                starts_underscore = b == b'_';
+            } else if !b.is_ascii_digit() {
+                all_digits_after_first = false;
+            }
+            if buf_len < buf.len() {
+                buf[buf_len] = b;
+                buf_len += 1;
+            } else {
+                overflow = true;
+            }
             i += 1;
         }
-    }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        let mut j = i + 1;
-        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j].is_ascii_digit() {
-            is_float = true;
-            i = j;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                if n == 1024 {
-                    if cancelled() {
-                        return None;
-                    }
-                    n = 0;
-                }
-                n += 1;
-                i += 1;
-            }
+        cur.advance_bytes(i);
+        if i < slice.len() {
+            break;
         }
     }
-    Some((if is_float { Token::Float } else { Token::Int }, i))
+
+    if starts_underscore {
+        if !overflow && buf_len == 1 {
+            return Some((Token::Placeholder, None));
+        }
+        if buf_len >= 2 && all_digits_after_first {
+            return Some((Token::IndexedPlaceholder, None));
+        }
+    }
+    if overflow {
+        return Some((Token::Identifier, None));
+    }
+    let word = core::str::from_utf8(&buf[..buf_len]).expect("ASCII identifier");
+    Some(classify_word(word))
 }
 
-fn scan_ident_run(
-    bytes: &[u8],
-    mut pos: usize,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Option<usize> {
-    let mut n = 0usize;
-    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
-        if n == 1024 {
-            if cancelled() {
-                return None;
-            }
-            n = 0;
-        }
-        n += 1;
-        pos += 1;
-    }
-    Some(pos)
-}
-
-fn classify_word(word: &str) -> Token {
-    if word == "_" {
-        return Token::Placeholder;
-    }
-    if let Some(rest) = word.strip_prefix('_')
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Token::IndexedPlaceholder;
-    }
+fn classify_word(word: &str) -> (Token, Option<Token>) {
     match word {
-        "let" => Token::Let,
-        "def" => Token::Def,
-        "do" => Token::Do,
-        "native" => Token::Native,
-        "for" => Token::For,
-        "type" => Token::Type,
-        "trait" => Token::Trait,
-        "impl" => Token::Impl,
-        "fn" => Token::Fn,
-        "Fn" => Token::FunctionType,
-        "interpreter" => Token::Interpreter,
-        "if" => Token::If,
-        "else" => Token::Else,
-        "match" => Token::Match,
-        "return" => Token::Return,
-        "mod" => Token::Mod,
-        "pub" => Token::Pub,
-        "import" => Token::Import,
-        "as" => Token::As,
-        "struct" => Token::StructInitializer,
-        "enum" => Token::EnumInitializer,
-        _ => Token::Identifier,
+        "let" => (Token::Let, None),
+        "def" => (Token::Def, None),
+        "do" => (Token::Do, None),
+        "native" => (Token::Native, None),
+        "for" => (Token::For, None),
+        "type" => (Token::Type, None),
+        "trait" => (Token::Trait, None),
+        "impl" => (Token::Impl, None),
+        "fn" => (Token::Fn, None),
+        "Fn" => (Token::FunctionType, None),
+        "interpreter" => (Token::Interpreter, None),
+        "if" => (Token::If, None),
+        "else" => (Token::Else, None),
+        "match" => (Token::Match, None),
+        "return" => (Token::Return, None),
+        "mod" => (Token::Mod, None),
+        "pub" => (Token::Pub, None),
+        "import" => (Token::Import, None),
+        "as" => (Token::As, None),
+        "struct" => (Token::StructInitializer, None),
+        "enum" => (Token::EnumInitializer, None),
+        "decl" => (Token::Identifier, Some(Token::Decl)),
+        "use" => (Token::Identifier, Some(Token::Use)),
+        "data" => (Token::Identifier, Some(Token::Data)),
+        "json" => (Token::Identifier, Some(Token::Json)),
+        "yaml" => (Token::Identifier, Some(Token::Yaml)),
+        "toml" => (Token::Identifier, Some(Token::Toml)),
+        _ => (Token::Identifier, None),
     }
 }
 
-fn scan_operator(bytes: &[u8], pos: usize) -> Option<(Token, usize)> {
-    let b = bytes[pos];
-    let next = bytes.get(pos + 1).copied();
-    let next2 = bytes.get(pos + 2).copied();
+fn scan_operator(cur: &ChunkCursor<'_>) -> Option<(Token, usize)> {
+    let b = cur.peek_byte()?;
+    let next = cur.peek_byte_at(1);
+    let next2 = cur.peek_byte_at(2);
     Some(match (b, next, next2) {
         (b'.', Some(b'.'), Some(b'.')) => (Token::Ellipsis, 3),
         (b':', Some(b':'), _) => (Token::DoubleColon, 2),

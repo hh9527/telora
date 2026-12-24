@@ -42,7 +42,7 @@ pub fn format(source: &str, width: usize) -> Result<String, String> {
 }
 
 fn trivia(cst: &CstData, node: NodeRef) -> bool {
-    matches!(cst.get(node), Node::Token(Token::Whitespace, _))
+    matches!(cst.get(node), Node::Token(tok, _) if tok.is_whitespace())
 }
 
 fn is_comment(cst: &CstData, node: NodeRef) -> bool {

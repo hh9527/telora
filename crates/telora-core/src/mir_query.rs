@@ -257,7 +257,7 @@ impl<'a> MirQuery<'a> {
                 let range = token.range();
                 (token.kind(), range.start as usize..range.end as usize)
             })
-            .filter(|(token, _)| !matches!(token, Token::Whitespace | Token::Comment | Token::EOF))
+            .filter(|(token, _)| !token.is_trivia() && *token != Token::EOF)
             .take_while(|(_, span)| span.end <= cursor)
             .collect::<Vec<_>>();
         let (dot, replacement, prefix) = match significant.as_slice() {

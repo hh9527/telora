@@ -487,10 +487,12 @@ impl<'tree> StringLiteral<'tree> {
                 child.token().map(SyntaxToken::kind),
                 Some(
                     Token::StringText
-                        | Token::EscapeSequence
-                        | Token::UnknownEscapeSequence
-                        | Token::UnterminatedEscapeSequence
-                        | Token::RawString
+                        | Token::EscChar
+                        | Token::EscAscii
+                        | Token::EscUnicode
+                        | Token::EscWhitespace
+                        | Token::EscUnknown
+                        | Token::EscUnterminated
                 )
             ) || child.rule() == Some(Rule::Interpolation)
         })
@@ -715,7 +717,7 @@ fn missing_after_keyword(source: SourceId, binding: Binding<'_>) -> SyntaxIssue 
         if token.kind() == keyword {
             found_keyword = true;
             offset = token.range().end;
-        } else if found_keyword && !matches!(token.kind(), Token::Whitespace | Token::Comment) {
+        } else if found_keyword && !token.kind().is_trivia() {
             offset = token.range().start;
             break;
         }

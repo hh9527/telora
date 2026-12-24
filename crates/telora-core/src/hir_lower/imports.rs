@@ -195,6 +195,9 @@ impl Lower<'_> {
         let name = self.required_token(node, Token::Identifier)?;
         let import = self.child(node, Rule::DataImport)?;
         let source = self.child(import, Rule::StringLiteral)?;
+        if !self.is_closed_string(source) {
+            return Err(());
+        }
         let source = self.plain_string(source)?;
         let owner = self
             .mir

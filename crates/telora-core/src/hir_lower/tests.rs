@@ -228,7 +228,11 @@ fn qualified_trait_bounds_lower_as_static_identity_paths() {
 
 #[test]
 fn unterminated_bytes_and_empty_pattern_let_recover_without_panic() {
-    for src in ["def x = b\";", "def x = b\"abc;"] {
+    for (src, expected_error, expect_bytes) in [
+        ("def x = b\";", "unclosed bytes literal", true),
+        ("def x = b\"abc;", "unclosed bytes literal", true),
+        ("def x = r#\"abc;", "unclosed raw string", false),
+    ] {
         let mut mir = Mir::default();
         let source = mir.sources.add("test", src);
         let parsed = crate::syntax::telora::parse_document(
@@ -239,6 +243,14 @@ fn unterminated_bytes_and_empty_pattern_let_recover_without_panic() {
                 .document()
                 .expect("code source"),
         );
+        assert!(
+            parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(expected_error)),
+            "src={src:?}, parse diags={:?}",
+            parsed.diagnostics
+        );
         mir.modules.push(Module {
             native: None,
             name: "test".into(),
@@ -248,14 +260,68 @@ fn unterminated_bytes_and_empty_pattern_let_recover_without_panic() {
         });
         let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
         assert!(
-            lowered
-                .diagnostics
-                .iter()
-                .any(|d| d.message.contains("unterminated bytes literal")),
-            "src={src:?}, diags={:?}",
+            lowered.diagnostics.is_empty(),
+            "unexpected duplicate HIR diags for {src:?}: {:?}",
             lowered.diagnostics
         );
+        if expect_bytes {
+            assert!(
+                mir.hir.iter().any(|n| matches!(n.kind, HirKind::Bytes(_))),
+                "expected recovered HirKind::Bytes for {src:?}: {}",
+                mir.dump()
+            );
+        } else {
+            assert!(
+                mir.hir.iter().any(|n| matches!(n.kind, HirKind::String(_))),
+                "expected recovered HirKind::String for {src:?}: {}",
+                mir.dump()
+            );
+        }
     }
+
+    let data_src = "data x = import(json) \"unclosed\ndef y = 1;";
+    let mut mir = Mir::default();
+    let source = mir.sources.add("test", data_src);
+    let parsed = crate::syntax::telora::parse_document(
+        source,
+        mir.sources
+            .get(source)
+            .text()
+            .document()
+            .expect("code source"),
+    );
+    assert!(
+        parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unclosed string")),
+        "data parse diags={:?}",
+        parsed.diagnostics
+    );
+    mir.modules.push(Module {
+        native: None,
+        name: "test".into(),
+        kind: ModuleKind::Source,
+        state: ModuleState::Unloaded,
+        imports: vec![],
+    });
+    let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+    assert!(
+        lowered.diagnostics.is_empty(),
+        "unexpected HIR diags for unclosed data import: {:?}",
+        lowered.diagnostics
+    );
+    assert!(
+        !mir.hir.iter().any(|n| matches!(
+            n.kind,
+            HirKind::Binding {
+                kind: crate::syntax::kinds::BindingKind::Import,
+                ..
+            }
+        )),
+        "did not expect bogus Import binding in {}",
+        mir.dump()
+    );
 
     let text = "do { let (a, b) = ; a }";
     let mut mir = Mir::default();

@@ -1,4 +1,4 @@
-use crate::{CstData, Node, NodeRef, Rule, Token, lexer, parse, parse_cancellable};
+use crate::{CstData, Node, NodeRef, Rule, Token, lexer, parse, parse_cancellable, parse_chunks_cancellable};
 
 fn reconstruct(cst: &CstData, source: &str) -> String {
     let mut out = String::with_capacity(source.len());
@@ -17,7 +17,7 @@ fn non_trivia_tokens(source: &str) -> Vec<(Token, &str)> {
         .tokens
         .into_iter()
         .zip(lexed.spans)
-        .filter(|(t, _)| !matches!(t, Token::Whitespace | Token::Comment))
+        .filter(|(t, _)| !t.is_trivia())
         .map(|(t, s)| (t, &source[s]))
         .collect()
 }
@@ -35,9 +35,14 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
     assert_eq!(
         toks,
         vec![
-            (Token::RawString, "r\"\""),
-            (Token::RawString, "r#\"a\"b\"#"),
-            (Token::RawString, "r##\"x\"#y\"##"),
+            (Token::RawStringStart, "r\""),
+            (Token::RawStringEnd, "\""),
+            (Token::RawStringStart, "r#\""),
+            (Token::StringText, "a\"b"),
+            (Token::RawStringEnd, "\"#"),
+            (Token::RawStringStart, "r##\""),
+            (Token::StringText, "x\"#y"),
+            (Token::RawStringEnd, "\"##"),
         ]
     );
 
@@ -46,20 +51,20 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
     assert_eq!(
         toks.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
         vec![
-            Token::Backtick,
+            Token::ConcatStart,
             Token::StringText,
             Token::InterpolationStart,
             Token::Identifier,
             Token::Plus,
-            Token::Backtick,
+            Token::ConcatStart,
             Token::StringText,
             Token::InterpolationStart,
             Token::Identifier,
             Token::RBrace,
-            Token::Backtick,
+            Token::ConcatEnd,
             Token::RBrace,
             Token::StringText,
-            Token::Backtick,
+            Token::ConcatEnd,
         ]
     );
 
@@ -68,14 +73,17 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
     assert_eq!(
         lexed.tokens,
         vec![
-            Token::DoubleQuote,
-            Token::EscapeSequence,
-            Token::EscapeSequence,
-            Token::EscapeSequence,
-            Token::UnknownEscapeSequence,
-            Token::DoubleQuote,
+            Token::StringStart,
+            Token::EscChar,
+            Token::EscAscii,
+            Token::EscUnicode,
+            Token::EscUnknown,
+            Token::StringText,
+            Token::StringEnd,
         ]
     );
+    assert_eq!(&esc[lexed.spans[4].clone()], "\\");
+    assert_eq!(&esc[lexed.spans[5].clone()], "q");
     assert_eq!(lexed.errors.len(), 1);
     assert!(lexed.errors[0].message.contains("unsupported string escape"));
 
@@ -83,9 +91,12 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
     let lexed = lexer::lex(unterm);
     assert_eq!(
         lexed.tokens,
-        vec![Token::DoubleQuote, Token::UnterminatedEscapeSequence]
+        vec![Token::StringStart, Token::EscUnterminated, Token::StringEnd]
     );
-    assert_eq!(lexed.errors.len(), 1);
+    assert_eq!(lexed.spans[2], 2..2);
+    assert_eq!(lexed.errors.len(), 2);
+    assert!(lexed.errors[0].message.contains("unterminated string escape"));
+    assert!(lexed.errors[1].message.contains("unclosed string"));
 
     let proj = "t.0.1 + 0.1";
     let toks = non_trivia_tokens(proj);
@@ -103,7 +114,15 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
     );
 
     let bytes = r#"b"hi\n""#;
-    assert_eq!(non_trivia_tokens(bytes), vec![(Token::Bytes, r#"b"hi\n""#)]);
+    assert_eq!(
+        non_trivia_tokens(bytes),
+        vec![
+            (Token::BytesStart, "b\""),
+            (Token::StringText, "hi"),
+            (Token::EscChar, "\\n"),
+            (Token::BytesEnd, "\""),
+        ]
+    );
 
     let words = "json yaml toml";
     assert_eq!(
@@ -283,27 +302,159 @@ fn contextual_keywords_work_as_identifiers_without_breaking_syntax() {
 
 #[test]
 fn unclosed_bytes_and_escaped_newline_preserve_bytes_token() {
-    for src in ["b\"abc", "b\""] {
+    let expected = [
+        (
+            "b\"abc",
+            vec![
+                (Token::BytesStart, "b\""),
+                (Token::StringText, "abc"),
+                (Token::BytesEnd, ""),
+            ],
+        ),
+        (
+            "b\"",
+            vec![(Token::BytesStart, "b\""), (Token::BytesEnd, "")],
+        ),
+    ];
+    for (src, tokens) in expected {
+        let lexed = lexer::lex(src);
+        assert_eq!(lexed.errors.len(), 1, "lexer errors for {src:?}: {:?}", lexed.errors);
         let parsed = parse(src);
         assert_eq!(reconstruct(&parsed.syntax, src), src);
+        let mut rebuilt = String::new();
+        for i in 0..parsed.syntax.node_count() {
+            let nr = NodeRef(i);
+            if let Node::Token(tok, _) = parsed.syntax.get(nr) {
+                let span = parsed.syntax.span(nr);
+                if !tok.write_from_len(span.end - span.start, &mut rebuilt) {
+                    rebuilt.push_str(&src[span]);
+                }
+            }
+        }
+        assert_eq!(rebuilt, src);
+        assert_eq!(parsed.errors.len(), 1, "errors for {src:?}: {:?}", parsed.errors);
         assert!(
-            parsed
-                .errors
-                .iter()
-                .any(|e| e.message.contains("unclosed bytes literal")),
+            parsed.errors[0].message.contains("unclosed bytes literal"),
             "errors for {src:?}: {:?}",
             parsed.errors
         );
-        assert_eq!(non_trivia_tokens(src), vec![(Token::Bytes, src)]);
+        assert_eq!(non_trivia_tokens(src), tokens);
     }
 
     let escaped_nl = "b\"a\\\nb\"";
     let parsed = parse(escaped_nl);
-    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     assert_eq!(reconstruct(&parsed.syntax, escaped_nl), escaped_nl);
+    assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
+    assert!(
+        parsed.errors[0].message.contains("unsupported bytes escape"),
+        "{:?}",
+        parsed.errors
+    );
     assert_eq!(
         non_trivia_tokens(escaped_nl),
-        vec![(Token::Bytes, escaped_nl)]
+        vec![
+            (Token::BytesStart, "b\""),
+            (Token::StringText, "a"),
+            (Token::EscUnknown, "\\"),
+            (Token::StringText, "\nb"),
+            (Token::BytesEnd, "\""),
+        ]
+    );
+}
+
+#[test]
+fn unclosed_raw_strings_report_single_parser_error() {
+    let cases = [
+        (
+            "r\"",
+            vec![(Token::RawStringStart, "r\""), (Token::RawStringEnd, "")],
+        ),
+        (
+            "r#\"abc",
+            vec![
+                (Token::RawStringStart, "r#\""),
+                (Token::StringText, "abc"),
+                (Token::RawStringEnd, ""),
+            ],
+        ),
+        (
+            "r##\"a\"#b",
+            vec![
+                (Token::RawStringStart, "r##\""),
+                (Token::StringText, "a\"#b"),
+                (Token::RawStringEnd, ""),
+            ],
+        ),
+    ];
+    for (src, tokens) in cases {
+        let lexed = lexer::lex(src);
+        assert_eq!(lexed.errors.len(), 1, "lexer errors for {src:?}: {:?}", lexed.errors);
+        let parsed = parse(src);
+        assert_eq!(reconstruct(&parsed.syntax, src), src);
+        let mut rebuilt = String::new();
+        for i in 0..parsed.syntax.node_count() {
+            let nr = NodeRef(i);
+            if let Node::Token(tok, _) = parsed.syntax.get(nr) {
+                let span = parsed.syntax.span(nr);
+                if !tok.write_from_len(span.end - span.start, &mut rebuilt) {
+                    rebuilt.push_str(&src[span]);
+                }
+            }
+        }
+        assert_eq!(rebuilt, src);
+        assert_eq!(parsed.errors.len(), 1, "errors for {src:?}: {:?}", parsed.errors);
+        assert!(
+            parsed.errors[0].message.contains("unclosed raw string"),
+            "errors for {src:?}: {:?}",
+            parsed.errors
+        );
+        assert_eq!(non_trivia_tokens(src), tokens);
+    }
+
+    // Nested unclosed string inside unclosed concat interpolation unwinds both cleanly.
+    let nested = "`outer \\{ \"inner";
+    let nested_toks = non_trivia_tokens(nested);
+    assert!(nested_toks.contains(&(Token::StringEnd, "")));
+    assert!(nested_toks.contains(&(Token::ConcatEnd, "")));
+    let nested_parsed = parse(nested);
+    assert_eq!(reconstruct(&nested_parsed.syntax, nested), nested);
+    assert!(
+        nested_parsed
+            .errors
+            .iter()
+            .any(|e| e.message.contains("unclosed string")),
+        "{:?}",
+        nested_parsed.errors
+    );
+    assert!(
+        nested_parsed
+            .errors
+            .iter()
+            .any(|e| e.message.contains("expected '}'")),
+        "{:?}",
+        nested_parsed.errors
+    );
+    assert!(
+        nested_parsed
+            .errors
+            .iter()
+            .any(|e| e.message.contains("unclosed concat string")),
+        "{:?}",
+        nested_parsed.errors
+    );
+
+    // Repeated quotes immediately before the closing delimiter must not swallow or prematurely close.
+    let repeated = r##"r#"a""#"##;
+    let parsed = parse(repeated);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(reconstruct(&parsed.syntax, repeated), repeated);
+    assert_eq!(
+        non_trivia_tokens(repeated),
+        vec![
+            (Token::RawStringStart, "r#\""),
+            (Token::StringText, "a\""),
+            (Token::RawStringEnd, "\"#"),
+        ]
     );
 }
 
@@ -325,4 +476,142 @@ fn empty_rhs_pattern_let_completes_as_let_pattern_binding() {
     }
     assert!(found_pattern, "expected Rule::LetPatternBinding");
     assert!(!found_plain, "did not expect Rule::LetBinding");
+}
+
+#[test]
+fn whitespace_tokens_split_runs_and_reconstruct_from_length() {
+    let ws = "   \t\t\r\n\r\n\r\r\n\n\n\x0B\x0C";
+    let lexed = lexer::lex(ws);
+    assert!(lexed.errors.is_empty(), "{:?}", lexed.errors);
+    let pairs: Vec<(Token, usize)> = lexed
+        .tokens
+        .iter()
+        .zip(lexed.spans.iter())
+        .map(|(&t, s)| (t, s.end - s.start))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (Token::Spaces, 3),
+            (Token::Tabs, 2),
+            (Token::Crlf, 4),
+            (Token::Cr, 1),
+            (Token::Crlf, 2),
+            (Token::Lf, 2),
+            (Token::VTab, 1),
+            (Token::FormFeed, 1),
+        ]
+    );
+    let mut rebuilt = String::new();
+    for (tok, len) in pairs {
+        assert!(tok.write_from_len(len, &mut rebuilt), "expected length-reconstructible {tok:?}");
+    }
+    assert_eq!(rebuilt, ws);
+
+    // Verify full mixed snippet reconstructs identically via write_from_len fallback.
+    let snippet = concat!(
+        "use std::json as j;\r\n\r\n",
+        "\t# comment\r\r\n",
+        "data cfg = import(json) \"./a.json\";\n",
+        "def s = `hi \\{x} \"ok\"\\n\\x41\\u{1F600}`;\n",
+        "def r = r##\"a\"#b\"##;\n",
+        "def b = b\"hi\\n\";\n",
+    );
+    let parsed = parse(snippet);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let mut out = String::with_capacity(snippet.len());
+    for i in 0..parsed.syntax.node_count() {
+        let nr = NodeRef(i);
+        if let Node::Token(tok, _) = parsed.syntax.get(nr) {
+            let span = parsed.syntax.span(nr);
+            if !tok.write_from_len(span.end - span.start, &mut out) {
+                out.push_str(&snippet[span]);
+            }
+        }
+    }
+    assert_eq!(out, snippet);
+}
+
+#[test]
+fn chunked_parse_matches_contiguous_across_every_boundary() {
+    let source = concat!(
+        "use std::json as j;\r\n\r\n",
+        "decl foo: Fn(Int) -> Int;\r\r\n",
+        "data cfg = import(json) \"./a.json\";\n",
+        "data y = import(yaml) \"./b.yaml\";\n",
+        "data t = import(toml) \"./c.toml\";\n",
+        "def f = fn(x) { [ ...x ] |> g\\(_0, _1234567890123) };\n",
+        "def i = interpreter!(1);\n",
+        "def u = a <~ { k: 1 };\n",
+        "def r = r##\"a\"#\"\"##;\n",
+        "def b = b\"hi\\n\";\n",
+        "def c = `a \\{b} c`;\n",
+        "def e = \"\\u{1F600}\\x41\\   \\n\";\n",
+        "def n = 123.45e-6;\n",
+        "# trailing comment",
+    );
+    let fingerprint = |cst: &CstData| {
+        (0..cst.node_count())
+            .map(|i| {
+                let nr = NodeRef(i);
+                match cst.get(nr) {
+                    Node::Rule(r, off) => (Some(r), None, usize::from(off), cst.span(nr)),
+                    Node::Token(t, _) => (None, Some(t), 0, cst.span(nr)),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let contiguous = parse(source);
+    assert!(contiguous.errors.is_empty(), "{:?}", contiguous.errors);
+    let expected_fp = fingerprint(&contiguous.syntax);
+
+    for step in [1usize, 2, 3, 5] {
+        let mut chunks = Vec::new();
+        let mut chars = source.char_indices().peekable();
+        while let Some(&(start, _)) = chars.peek() {
+            let mut end = source.len();
+            for _ in 0..step {
+                chars.next();
+            }
+            if let Some(&(next_start, _)) = chars.peek() {
+                end = next_start;
+            }
+            chunks.push(&source[start..end]);
+        }
+        let chunked = parse_chunks_cancellable(chunks.into_iter(), &mut || false)
+            .expect("uncancelled chunked parse");
+        assert_eq!(chunked.errors, contiguous.errors, "step={step}");
+        assert_eq!(fingerprint(&chunked.syntax), expected_fp, "step={step}");
+    }
+
+    // Also verify unclosed literals & escapes across 1-char chunks match contiguous parse.
+    for broken in [
+        "def x = \"abc",
+        "def x = r##\"a\"#b",
+        "def x = b\"hi\\",
+        "def x = \"\\u{12",
+        "def x = \"\\u{1234567}\"",
+        "def x = \"\\x4",
+        "def x = \"\\x4g\"",
+        "def x = \"\\q\"",
+        "def x = \"\\",
+    ] {
+        let base = parse(broken);
+        for i in 0..base.syntax.node_count() {
+            let nr = NodeRef(i);
+            if matches!(base.syntax.get(nr), Node::Token(Token::EscUnknown, _)) {
+                let span = base.syntax.span(nr);
+                assert_eq!(span.end - span.start, 1, "EscUnknown len != 1 in {broken:?}: {span:?}");
+            }
+        }
+        let chunks: Vec<&str> = broken
+            .char_indices()
+            .map(|(i, c)| &broken[i..i + c.len_utf8()])
+            .collect();
+        let chunked = parse_chunks_cancellable(chunks.into_iter(), &mut || false)
+            .expect("uncancelled chunked parse");
+        assert_eq!(chunked.errors, base.errors, "broken={broken:?}");
+        assert_eq!(fingerprint(&chunked.syntax), fingerprint(&base.syntax), "broken={broken:?}");
+    }
 }

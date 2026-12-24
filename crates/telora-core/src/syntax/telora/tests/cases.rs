@@ -124,7 +124,7 @@ fn unknown_escape_remains_inside_a_queryable_string() {
     let id = sources.add("escape.telora", source);
     let parsed = parse(id, source);
     assert_eq!(parsed.diagnostics.len(), 1);
-    assert_eq!(parsed.diagnostics[0].locs[0].range(), 2..4);
+    assert_eq!(parsed.diagnostics[0].locs[0].range(), 2..3);
     let string_node = find_rule(&parsed.syntax, NodeRef::ROOT, cst::Rule::StringLiteral)
         .expect("string literal remains in CST");
     let string = StringLiteral::cast(&parsed.syntax, string_node).unwrap();
@@ -136,7 +136,7 @@ fn unknown_escape_remains_inside_a_queryable_string() {
         parts,
         [
             Token::StringText,
-            Token::UnknownEscapeSequence,
+            Token::EscUnknown,
             Token::StringText
         ]
     );

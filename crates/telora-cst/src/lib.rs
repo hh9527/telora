@@ -43,7 +43,7 @@ pub fn parse_cancellable(
     if cancelled() {
         return None;
     }
-    parser::parse_cancellable(source, lexed, cancelled)
+    parser::parse_cancellable(lexed, cancelled)
 }
 
 pub fn parse_chunks_cancellable<'a>(
@@ -53,14 +53,11 @@ pub fn parse_chunks_cancellable<'a>(
     if cancelled() {
         return None;
     }
-    let mut source = String::new();
-    for (idx, chunk) in chunks.enumerate() {
-        if idx % 256 == 0 && cancelled() {
-            return None;
-        }
-        source.push_str(chunk);
+    let lexed = lexer::lex_chunks_cancellable(chunks, cancelled)?;
+    if cancelled() {
+        return None;
     }
-    parse_cancellable(&source, cancelled)
+    parser::parse_cancellable(lexed, cancelled)
 }
 
 #[cfg(test)]

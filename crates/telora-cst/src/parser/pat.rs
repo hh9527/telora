@@ -66,7 +66,7 @@ impl Parser<'_> {
                     self.bump();
                     self.builder.finish();
                 }
-                Token::DoubleQuote | Token::RawString => {
+                Token::StringStart | Token::RawStringStart => {
                     self.builder.start(Rule::StringPattern);
                     self.stack.push(Frame::Finish);
                     self.stack.push(Frame::StringLiteral);

@@ -10,7 +10,6 @@ use crate::{ParseError, ParseOutput, Rule, Token};
 use builder::{Checkpoint, EventBuilder};
 
 pub(crate) fn parse_cancellable(
-    source: &str,
     lexed: Lexed,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<ParseOutput> {
@@ -18,17 +17,20 @@ pub(crate) fn parse_cancellable(
         tokens,
         spans,
         errors,
+        source_len,
+        contextual_words,
     } = lexed;
     let non_trivia: Vec<usize> = tokens
         .iter()
         .enumerate()
-        .filter_map(|(i, t)| (!matches!(t, Token::Whitespace | Token::Comment)).then_some(i))
+        .filter_map(|(i, t)| (!t.is_trivia()).then_some(i))
         .collect();
 
     let mut p = Parser {
-        source,
+        source_len,
         tokens: &tokens,
         spans: &spans,
+        contextual_words,
         non_trivia,
         cursor: 0,
         builder: EventBuilder::new(),
@@ -228,9 +230,10 @@ pub(crate) enum Frame {
 }
 
 pub(crate) struct Parser<'a> {
-    pub(crate) source: &'a str,
+    pub(crate) source_len: usize,
     pub(crate) tokens: &'a [Token],
     pub(crate) spans: &'a [crate::Span],
+    pub(crate) contextual_words: Vec<(usize, Token)>,
     pub(crate) non_trivia: Vec<usize>,
     pub(crate) cursor: usize,
     pub(crate) builder: EventBuilder,
@@ -357,14 +360,19 @@ impl<'a> Parser<'a> {
     pub(crate) fn cur_pos(&self) -> usize {
         self.non_trivia
             .get(self.cursor)
-            .map_or(self.source.len(), |&i| self.spans[i].start)
+            .map_or(self.source_len, |&i| self.spans[i].start)
     }
 
     #[inline]
-    pub(crate) fn nth_text(&self, offset: usize) -> &'a str {
-        self.non_trivia
-            .get(self.cursor + offset)
-            .map_or("", |&i| &self.source[self.spans[i].clone()])
+    pub(crate) fn contextual_word(&self, offset: usize) -> Option<Token> {
+        let &tok_idx = self.non_trivia.get(self.cursor + offset)?;
+        if self.tokens[tok_idx] != Token::Identifier {
+            return None;
+        }
+        self.contextual_words
+            .binary_search_by_key(&tok_idx, |&(idx, _)| idx)
+            .ok()
+            .map(|pos| self.contextual_words[pos].1)
     }
 
     #[inline]
@@ -449,10 +457,10 @@ impl<'a> Parser<'a> {
             Token::Pub => is_ident_token(self.nth(1)),
             Token::At => true,
             Token::Mod => is_module && (is_ident_token(self.nth(1)) || self.nth(1) == Token::Semicolon),
-            Token::Identifier => match self.nth_text(0) {
-                "use" => is_ident_token(self.nth(1)),
-                "decl" => is_ident_token(self.nth(1)) && self.nth(2) == Token::Colon,
-                "data" => {
+            Token::Identifier => match self.contextual_word(0) {
+                Some(Token::Use) => is_ident_token(self.nth(1)),
+                Some(Token::Decl) => is_ident_token(self.nth(1)) && self.nth(2) == Token::Colon,
+                Some(Token::Data) => {
                     is_module
                         && (is_ident_token(self.nth(1))
                             || matches!(self.nth(1), Token::Colon | Token::Equal))
@@ -494,10 +502,10 @@ impl<'a> Parser<'a> {
             self.current(),
             Token::Int
                 | Token::Float
-                | Token::DoubleQuote
-                | Token::Backtick
-                | Token::RawString
-                | Token::Bytes
+                | Token::StringStart
+                | Token::ConcatStart
+                | Token::RawStringStart
+                | Token::BytesStart
                 | Token::Identifier
                 | Token::Interpreter
                 | Token::Do
@@ -523,22 +531,23 @@ impl<'a> Parser<'a> {
         match t1 {
             Token::RBrace | Token::Ellipsis | Token::At => true,
             tok if is_ident_token(tok) => matches!(t2, Token::Colon | Token::Comma | Token::RBrace),
-            Token::DoubleQuote => self.after_string_is_colon(1),
-            Token::RawString => t2 == Token::Colon,
+            Token::StringStart | Token::RawStringStart => self.after_string_is_colon(1),
             _ => false,
         }
     }
 
     fn after_string_is_colon(&self, start_offset: usize) -> bool {
         let mut k = start_offset;
-        if self.nth(k) != Token::DoubleQuote {
-            return false;
-        }
+        let end_tok = match self.nth(k) {
+            Token::StringStart => Token::StringEnd,
+            Token::RawStringStart => Token::RawStringEnd,
+            _ => return false,
+        };
         k += 1;
-        while !matches!(self.nth(k), Token::DoubleQuote | Token::EOF) {
+        while self.nth(k) != end_tok && self.nth(k) != Token::EOF {
             k += 1;
         }
-        if self.nth(k) == Token::DoubleQuote {
+        if self.nth(k) == end_tok {
             k += 1;
         }
         self.nth(k) == Token::Colon
@@ -581,13 +590,8 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn is_data_format_word(&self) -> Option<Token> {
-        if !self.at(Token::Identifier) {
-            return None;
-        }
-        match self.nth_text(0) {
-            "json" => Some(Token::Json),
-            "yaml" => Some(Token::Yaml),
-            "toml" => Some(Token::Toml),
+        match self.contextual_word(0) {
+            Some(tok @ (Token::Json | Token::Yaml | Token::Toml)) => Some(tok),
             _ => None,
         }
     }
@@ -656,8 +660,10 @@ pub(crate) fn token_label(kind: Token) -> &'static str {
         Token::Equal => "'='",
         Token::Arrow => "'->'",
         Token::FatArrow => "'=>'",
-        Token::DoubleQuote => "'\"'",
-        Token::Backtick => "'`'",
+        Token::StringStart | Token::StringEnd => "'\"'",
+        Token::ConcatStart | Token::ConcatEnd => "'`'",
+        Token::RawStringStart | Token::RawStringEnd => "raw string delimiter",
+        Token::BytesStart | Token::BytesEnd => "bytes literal delimiter",
         Token::DoubleColon => "'::'",
         Token::For => "'for'",
         Token::Else => "'else'",

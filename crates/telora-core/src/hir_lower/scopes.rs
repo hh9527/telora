@@ -66,7 +66,7 @@ impl Lower<'_> {
                     next = Some(child);
                 } else if !matches!(
                     self.cst.get(child),
-                    Node::Token(Token::Whitespace | Token::Comment, _)
+                    Node::Token(tok, _) if tok.is_trivia()
                 ) {
                     entries.push(child);
                 }
