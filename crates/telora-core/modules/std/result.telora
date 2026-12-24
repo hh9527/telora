@@ -13,6 +13,16 @@ def unwrap_or: for(A, E) Fn(Result(A, E), A) -> A = fn(result, fallback) {
 def is_ok: for(A, E) Fn(Result(A, E)) -> Bool = fn(result) {
     match result { Ok(_) => True, Err(_) => False }
 };
+
+impl(A, E) Result(A, E) {
+    pub def map: for(B) Fn(Self, Fn(A) -> B) -> Result(B, E) = fn(result, function) { map(result, function) };
+    pub def flat_map: for(B) Fn(Self, Fn(A) -> Result(B, E)) -> Result(B, E) = fn(result, function) { flat_map(result, function) };
+    pub def map_err: for(F) Fn(Self, Fn(E) -> F) -> Result(A, F) = fn(result, function) { map_err(result, function) };
+    pub def unwrap_or: Fn(Self, A) -> A = fn(result, fallback) { unwrap_or(result, fallback) };
+    pub def is_ok: Fn(Self) -> Bool = fn(result) { is_ok(result) };
+    pub def is_err: Fn(Self) -> Bool = fn(result) { !is_ok(result) };
+};
+
 pub use self::{
     map,
     flat_map,

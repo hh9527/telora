@@ -43,6 +43,14 @@ pub(super) enum MatchOutcome {
     NoMatch,
 }
 
+fn normalize_match_constructor(c: &TypeConstructor) -> &TypeConstructor {
+    match c {
+        TypeConstructor::ArrayLiteral => &TypeConstructor::Array,
+        TypeConstructor::TupleLiteral => &TypeConstructor::Tuple,
+        other => other,
+    }
+}
+
 impl Solver<'_> {
     pub(super) fn slot_type_owner_package(&self, slot: TypeSlotId) -> Option<&str> {
         let term = self.term(slot)?;
@@ -65,6 +73,7 @@ impl Solver<'_> {
             | TypeConstructor::Never
             | TypeConstructor::Type
             | TypeConstructor::Array
+            | TypeConstructor::ArrayLiteral
             | TypeConstructor::Dict
             | TypeConstructor::Option
             | TypeConstructor::Result
@@ -103,7 +112,38 @@ impl Solver<'_> {
         let (Some(ta), Some(tb)) = (self.term(ra), self.term(rb)) else {
             return false;
         };
-        if ta.constructor != tb.constructor || ta.arguments.len() != tb.arguments.len() {
+        if let (Some(elem), items) = match (&ta.constructor, &tb.constructor) {
+            (TypeConstructor::Array, TypeConstructor::ArrayLiteral) => {
+                (Some(ta.arguments[0]), tb.arguments.as_slice())
+            }
+            (TypeConstructor::ArrayLiteral, TypeConstructor::Array) => {
+                (Some(tb.arguments[0]), ta.arguments.as_slice())
+            }
+            _ => (None, &[][..]),
+        } {
+            return !items.is_empty()
+                && items
+                    .iter()
+                    .all(|&item| self.slots_definitionally_equal(elem, item));
+        }
+        if ta.constructor == TypeConstructor::ArrayLiteral
+            && tb.constructor == TypeConstructor::ArrayLiteral
+        {
+            return !ta.arguments.is_empty()
+                && !tb.arguments.is_empty()
+                && tb
+                    .arguments
+                    .iter()
+                    .all(|&item| self.slots_definitionally_equal(ta.arguments[0], item))
+                && ta
+                    .arguments
+                    .iter()
+                    .all(|&item| self.slots_definitionally_equal(ta.arguments[0], item));
+        }
+        if normalize_match_constructor(&ta.constructor)
+            != normalize_match_constructor(&tb.constructor)
+            || ta.arguments.len() != tb.arguments.len()
+        {
             return false;
         }
         ta.arguments
@@ -318,7 +358,31 @@ impl Solver<'_> {
         let Some(aterm) = self.term(actual) else {
             return MatchOutcome::Deferred;
         };
-        if pterm.constructor != aterm.constructor || pterm.arguments.len() != aterm.arguments.len() {
+        if pterm.constructor == TypeConstructor::Array
+            && aterm.constructor == TypeConstructor::ArrayLiteral
+        {
+            if aterm.arguments.is_empty() {
+                return MatchOutcome::Deferred;
+            }
+            let pa = pterm.arguments[0];
+            let mut deferred = false;
+            for &aa in &aterm.arguments {
+                match self.match_slot_pattern(pa, aa, pattern_params, bindings) {
+                    MatchOutcome::Matched => {}
+                    MatchOutcome::Deferred => deferred = true,
+                    MatchOutcome::NoMatch => return MatchOutcome::NoMatch,
+                }
+            }
+            return if deferred {
+                MatchOutcome::Deferred
+            } else {
+                MatchOutcome::Matched
+            };
+        }
+        if normalize_match_constructor(&pterm.constructor)
+            != normalize_match_constructor(&aterm.constructor)
+            || pterm.arguments.len() != aterm.arguments.len()
+        {
             return MatchOutcome::NoMatch;
         }
         let mut deferred = false;

@@ -36,7 +36,13 @@ pub def ok: Int = 0;
     let mut mir = graph(&[("@src/main", main_src), ("@src/types", types_src)]);
     resolve(&mut mir);
     assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
-    assert_eq!(mir.inherent_implementations.len(), 3);
+    assert_eq!(
+        mir.inherent_implementations
+            .iter()
+            .filter(|imp| mir.modules[imp.module.index()].name == "@src")
+            .count(),
+        3
+    );
 
     let box_impl = mir
         .inherent_implementations
@@ -456,5 +462,37 @@ pub def bad: Int = {
             .any(|d| d.message.contains("no method named `hidden`")),
         "{:?}",
         priv_mir.diagnostics
+    );
+}
+
+#[test]
+fn std_prelude_inherent_methods_and_two_scope_errors_resolve() {
+    let valid_src = r#"
+pub def a1: Array(String) = Array(String)::empty();
+pub def a2: String = Array::join(["a", "b"], "-");
+pub def m1: Map(String, Int) = Map(String, Int)::empty();
+pub def d1: Dict(Int) = Dict(Int)::empty();
+pub def p1: Int = String::parse@[Int]("42").unwrap_or(0);
+pub def p2: Int = "42".parse@[Int]().unwrap_or(0);
+pub def o1: Bool = None.ty!(Option(Int)).is_none();
+pub def r1: Bool = Err("x").ty!(Result(Int, String)).is_err();
+"#;
+    let mut mir = graph(&[("@src/main", valid_src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    mir.seal().unwrap_or_else(|d| panic!("{d:?}"));
+
+    let arity_src = r#"
+pub def bad: Array(String) = Array::empty@[String]();
+"#;
+    let mut arity_mir = graph(&[("@src/main", arity_src)]);
+    resolve(&mut arity_mir);
+    assert!(
+        arity_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("expects 0 method type arguments")),
+        "{:?}",
+        arity_mir.diagnostics
     );
 }

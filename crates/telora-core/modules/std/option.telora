@@ -10,4 +10,13 @@ def unwrap_or: for(A) Fn(Option(A), A) -> A = fn(option, fallback) {
 def is_some: for(A) Fn(Option(A)) -> Bool = fn(option) {
     match option { None => False, Some(_) => True }
 };
+
+impl(A) Option(A) {
+    pub def map: for(B) Fn(Self, Fn(A) -> B) -> Option(B) = fn(option, function) { map(option, function) };
+    pub def flat_map: for(B) Fn(Self, Fn(A) -> Option(B)) -> Option(B) = fn(option, function) { flat_map(option, function) };
+    pub def unwrap_or: Fn(Self, A) -> A = fn(option, fallback) { unwrap_or(option, fallback) };
+    pub def is_some: Fn(Self) -> Bool = fn(option) { is_some(option) };
+    pub def is_none: Fn(Self) -> Bool = fn(option) { !is_some(option) };
+};
+
 pub use self::{ map, flat_map, unwrap_or, is_some };

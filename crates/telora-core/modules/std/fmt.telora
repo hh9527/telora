@@ -44,6 +44,17 @@ def to_string: for(A: Display) Fn(A) -> String = fn(value) {
     render(Display::fmt(value, empty()))
 };
 
+impl Fmt {
+    pub def empty: Fn() -> Self = fn() { empty() };
+    pub def write_str: Fn(Self, String) -> Self = fn(f, s) { write_str(f, s) };
+    pub def write_int: Fn(Self, Int) -> Self = fn(f, n) { write_int(f, n) };
+    pub def write_float: Fn(Self, Float) -> Self = fn(f, x) { write_float(f, x) };
+    pub def encode_json_string: Fn(Self, String) -> Self = fn(f, s) { encode_json_string(f, s) };
+    pub def encode_json_float: Fn(Self, Float) -> Self = fn(f, x) { encode_json_float(f, x) };
+    pub def write_fmt: Fn(Self, Self) -> Self = fn(f, other) { write_fmt(f, other) };
+    pub def render: Fn(Self) -> String = fn(f) { render(f) };
+};
+
 pub use self::{ Display, Fmt, empty, prepare, write_str, write_int, write_float,
     encode_json_string, encode_json_float, write_fmt, render, to_string,
     concat, display, format, from_float, from_int, from_string };

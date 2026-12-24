@@ -12,4 +12,27 @@ native fold_control: for(A, S, R) Fn(Array(A), S, Fn(S, A) -> FoldControl(S, R))
 native any: for(A) Fn(Array(A), Fn(A) -> Bool) -> Bool;
 native all: for(A) Fn(Array(A), Fn(A) -> Bool) -> Bool;
 native find: for(A) Fn(Array(A), Fn(A) -> Bool) -> Option(A);
+
+impl(A) Array(A) {
+    pub def empty: Fn() -> Self = fn() { [].ty!(Self) };
+    pub def length: Fn(Self) -> Int = fn(xs) { length(xs) };
+    pub def is_empty: Fn(Self) -> Bool = fn(xs) { length(xs) == 0 };
+    pub def get: Fn(Self, Int) -> Option(A) = fn(xs, i) { get(xs, i) };
+    pub def enumerate: Fn(Self) -> Array((Int, A)) = fn(xs) { enumerate(xs) };
+    pub def push: Fn(Self, A) -> Array(A) = fn(xs, x) { push(xs, x) };
+    pub def zip: for(B) Fn(Self, Array(B)) -> Option(Array((A, B))) = fn(xs, ys) { zip(xs, ys) };
+    pub def map: for(B) Fn(Self, Fn(A) -> B) -> Array(B) = fn(xs, f) { map(xs, f) };
+    pub def filter: Fn(Self, Fn(A) -> Bool) -> Array(A) = fn(xs, p) { filter(xs, p) };
+    pub def flat_map: for(B) Fn(Self, Fn(A) -> Array(B)) -> Array(B) = fn(xs, f) { flat_map(xs, f) };
+    pub def fold: for(B) Fn(Self, B, Fn(B, A) -> B) -> B = fn(xs, init, f) { fold(xs, init, f) };
+    pub def fold_control: for(S, R) Fn(Self, S, Fn(S, A) -> FoldControl(S, R)) -> FoldControl(S, R) = fn(xs, init, f) { fold_control(xs, init, f) };
+    pub def any: Fn(Self, Fn(A) -> Bool) -> Bool = fn(xs, p) { any(xs, p) };
+    pub def all: Fn(Self, Fn(A) -> Bool) -> Bool = fn(xs, p) { all(xs, p) };
+    pub def find: Fn(Self, Fn(A) -> Bool) -> Option(A) = fn(xs, p) { find(xs, p) };
+};
+
+impl(A) Array(Array(A)) {
+    pub def concat: Fn(Self) -> Array(A) = fn(xss) { concat(xss) };
+};
+
 pub use self::{ length, get, enumerate, push, concat, zip, map, filter, flat_map, fold, fold_control, any, all, find };

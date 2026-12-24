@@ -1425,3 +1425,33 @@ pub def answer: Value = {
     let out = eval_single_pure(src, "answer", None);
     assert_eq!(out, serde_json::json!({ "tag": "True" }));
 }
+
+#[test]
+fn std_inherent_method_chains_execute_in_js() {
+    let src = r#"
+use std::fmt as fmt;
+use std::value::{ Value };
+
+pub def answer: Value = {
+    let r1 = [1, 2, 3].filter(fn(x) { x > 1 }).map(fn(x) { x * 10 }).fold(0, fn(a, b) { a + b }) == 50;
+    let r2 = Array(String)::empty().is_empty() && ["a", "b"].join("-") == "a-b";
+    let r3 = [[1, 2], [3]].concat() == [1, 2, 3];
+    let r4 = "a,b,c".split(",").join("|") == "a|b|c";
+    # Note: native (27, "parse_with") is not yet implemented in telora-js; covered in telora-core & WasmGC.
+    let r5 = "hello".starts_with("he") && "hello".replace("l", "x") == "hexxo";
+    let r6 = Some(20).map(fn(x) { x + 1 }).unwrap_or(0) == 21 && None.ty!(Option(Int)).is_none();
+    let r7 = Ok(10).ty!(Result(Int, String)).map(fn(x) { x * 2 }).unwrap_or(0) == 20
+        && Err("e").ty!(Result(Int, String)).is_err();
+    let r8 = Map(String, Int)::empty().insert("a", 1).insert("b", 2).get("b").unwrap_or(0) == 2;
+    let r9 = Dict(Int)::empty().insert("k", 9).length() == 1;
+    let r10 = fmt::Fmt::empty().write_str("n=").write_int(7).render() == "n=7";
+    if r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 {
+        Value::True
+    } else {
+        Value::False
+    }
+};
+"#;
+    let out = eval_single_pure(src, "answer", None);
+    assert_eq!(out, serde_json::json!({ "tag": "True" }));
+}
