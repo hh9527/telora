@@ -187,7 +187,7 @@ fn extract_path_parts(mir: &Mir, node: HirId) -> Option<Vec<String>> {
     match &mir.hir[node.index()].kind {
         HirKind::Variable(name) => Some(vec![name.clone()]),
         HirKind::StaticPath(parts) => Some(parts.clone()),
-        HirKind::Field => {
+        HirKind::Field | HirKind::MethodTarget => {
             let recv = mir.hir[node.index()]
                 .children
                 .iter()
@@ -234,7 +234,7 @@ fn extract_attr_arg(mir: &Mir, node: HirId, is_expr_ref: bool) -> Result<MetaAtt
                 Ok(MetaAttrArg::Ident(name.clone()))
             }
         }
-        HirKind::StaticPath(_) | HirKind::Field => {
+        HirKind::StaticPath(_) | HirKind::Field | HirKind::MethodTarget => {
             if let Some(Some(telora_core::mir::MemberSelection::Boolean(b))) =
                 mir.member_selections.get(node.index())
             {

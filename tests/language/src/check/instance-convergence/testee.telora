@@ -20,7 +20,7 @@ pub def wrapping_then_unwrapping: Fn(Int) -> Int = left@[Int];
 pub def wrapping_then_reset: Fn(String) -> Int = grow_once@[String];
 
 type Box(T) = struct { item: T };
-trait Show { show: Fn(Self) -> String };
-impl Show for Int { show: fn(value) { "int" } };
-impl(T: Show) Show for Box(T) { show: fn(value) { Show::show(value.item) } };
+trait Show { decl show: Fn(Self) -> String; };
+impl Show for Int { def show = fn(value) { "int" }; };
+impl(T: Show) Show for Box(T) { def show = fn(value) { Show::show(value.item) }; };
 pub def decreasing_trait: Fn(Box(Box(Int))) -> String = fn(value: Box(Box(Int))) { Show::show(value) };

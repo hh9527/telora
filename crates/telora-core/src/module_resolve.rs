@@ -342,6 +342,29 @@ pub fn validate_source_modules(mir: &mut Mir, trusted: impl Fn(&str) -> bool) {
                 BindingKind::Native | BindingKind::NativeType if !trusted(&module.name) => {
                     Some("native declarations are only allowed in built-in std modules")
                 }
+                BindingKind::InherentImpl if !trusted(&module.name) => {
+                    if let Some(value_edge) =
+                        node.children.iter().find(|e| e.role == Role::Value)
+                    {
+                        for m_edge in &mir.hir[value_edge.node.index()].children {
+                            if matches!(m_edge.role, Role::PublicMember | Role::PrivateMember)
+                                && matches!(
+                                    mir.hir[m_edge.node.index()].kind,
+                                    HirKind::Binding {
+                                        kind: BindingKind::Native,
+                                        ..
+                                    }
+                                )
+                            {
+                                mir.diagnostics.push(Diagnostic::error(
+                                    "native declarations are only allowed in built-in std modules",
+                                    mir.hir[m_edge.node.index()].location,
+                                ));
+                            }
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some(message) = message {

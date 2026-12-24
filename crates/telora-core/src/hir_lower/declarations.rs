@@ -8,10 +8,15 @@ impl Lower<'_> {
             .rule(node)
             .ok_or_else(|| self.error(node, "invalid binding"))?;
         let name = if rule == Rule::ImplBinding {
+            let prefix = if self.token(node, Token::For).is_some() {
+                "\0trait_impl_"
+            } else {
+                "\0inherent_impl_"
+            };
             self.synthetic(
                 Role::Name,
                 node,
-                HirKind::Name(format!("\0trait_impl_{}", self.location(node).start)),
+                HirKind::Name(format!("{prefix}{}", self.location(node).start)),
                 vec![],
             )
         } else {
@@ -116,6 +121,103 @@ impl Lower<'_> {
                 B::Trait
             }
             Rule::ImplBinding => {
+                if self.token(node, Token::For).is_none() {
+                    let contracts = self.contract_parts(node);
+                    let [target] = contracts.as_slice() else {
+                        return Err(self.error(node, "inherent impl requires a target type"));
+                    };
+                    inputs.push(Input::with(Role::Annotation, *target, Mode::Contract));
+                    let self_name =
+                        self.synthetic(Role::Name, *target, HirKind::Name("Self".into()), vec![]);
+                    let self_alias = self.synthetic(
+                        Role::Binding,
+                        *target,
+                        HirKind::Binding {
+                            kind: B::Type,
+                            initializer: None,
+                            imported: None,
+                        },
+                        vec![self_name, Input::with(Role::Value, *target, Mode::Contract)],
+                    );
+                    let mut block_children = vec![self_alias];
+                    let mut names = std::collections::HashSet::new();
+                    for member in self
+                        .cst
+                        .children(node)
+                        .filter(|child| self.rule(*child) == Some(Rule::ImplMember))
+                    {
+                        let is_pub = self.child(member, Rule::Visibility).is_ok();
+                        let is_native = self.token(member, Token::Native).is_some();
+                        let name = self.required_token(member, Token::Identifier)?;
+                        if !names.insert(self.text(name).into_owned()) {
+                            return Err(self.error(
+                                name,
+                                format!("duplicate impl member {:?}", self.text(name)),
+                            ));
+                        }
+                        let Ok(scheme) = self.child(member, Rule::TypeScheme) else {
+                            return Err(self.error(
+                                member,
+                                "inherent impl member requires an explicit type annotation",
+                            ));
+                        };
+                        let mut member_inputs = vec![Input::with(Role::Name, name, Mode::Name)];
+                        if let Ok(params) = self.child(scheme, Rule::TypeParameters) {
+                            member_inputs.extend(
+                                self.cst
+                                    .children(params)
+                                    .filter(|child| self.rule(*child) == Some(Rule::TypeParameter))
+                                    .map(|p| {
+                                        Input::with(Role::TypeParameter, p, Mode::TypeParameter)
+                                    }),
+                            );
+                        }
+                        let contract = self.contract_child(scheme)?;
+                        member_inputs.push(Input::with(
+                            Role::Annotation,
+                            contract,
+                            Mode::Contract,
+                        ));
+                        if is_native {
+                            member_inputs.push(Input::with(
+                                Role::Value,
+                                contract,
+                                Mode::Contract,
+                            ));
+                        } else {
+                            let equal = self.required_token(member, Token::Equal)?;
+                            let value = self
+                                .expressions(member)
+                                .into_iter()
+                                .find(|child| child.0 > equal.0)
+                                .ok_or_else(|| {
+                                    self.error(member, "expected expression after '='")
+                                })?;
+                            member_inputs.push(Input::expr(Role::Value, value));
+                        }
+                        block_children.push(self.synthetic(
+                            if is_pub {
+                                Role::PublicMember
+                            } else {
+                                Role::PrivateMember
+                            },
+                            member,
+                            HirKind::Binding {
+                                kind: if is_native { B::Native } else { B::Def },
+                                initializer: None,
+                                imported: None,
+                            },
+                            member_inputs,
+                        ));
+                    }
+                    inputs.push(self.synthetic(
+                        Role::Value,
+                        node,
+                        HirKind::Block,
+                        block_children,
+                    ));
+                    B::InherentImpl
+                } else {
                 let contracts = self.contract_parts(node);
                 let [trait_type, target] = contracts.as_slice() else {
                     return Err(self.error(node, "impl requires a trait and target type"));
@@ -136,19 +238,71 @@ impl Lower<'_> {
                     .children(node)
                     .filter(|child| self.rule(*child) == Some(Rule::ImplMember))
                 {
+                    if let Ok(vis) = self.child(member, Rule::Visibility) {
+                        return Err(self.error(vis, "pub is not allowed on trait impl members"));
+                    }
+                    if let Some(nat) = self.token(member, Token::Native) {
+                        return Err(
+                            self.error(nat, "native members are not allowed in trait impl blocks")
+                        );
+                    }
                     let name = self.required_token(member, Token::Identifier)?;
                     if !names.insert(self.text(name).into_owned()) {
                         return Err(self
                             .error(name, format!("duplicate impl member {:?}", self.text(name))));
                     }
-                    let value = self.first_expression(member)?;
+                    let equal = self.required_token(member, Token::Equal)?;
+                    let value = self
+                        .expressions(member)
+                        .into_iter()
+                        .find(|child| child.0 > equal.0)
+                        .ok_or_else(|| self.error(member, "expected expression after '='"))?;
+                    let value_input = if let Ok(scheme) = self.child(member, Rule::TypeScheme) {
+                        let tmp_name = "\0impl_member_check";
+                        let mut def_inputs = vec![self.synthetic(
+                            Role::Name,
+                            member,
+                            HirKind::Name(tmp_name.into()),
+                            vec![],
+                        )];
+                        if let Ok(params) = self.child(scheme, Rule::TypeParameters) {
+                            def_inputs.extend(
+                                self.cst
+                                    .children(params)
+                                    .filter(|child| self.rule(*child) == Some(Rule::TypeParameter))
+                                    .map(|p| Input::with(Role::TypeParameter, p, Mode::TypeParameter)),
+                            );
+                        }
+                        let contract = self.contract_child(scheme)?;
+                        def_inputs.push(Input::with(Role::Annotation, contract, Mode::Contract));
+                        def_inputs.push(Input::expr(Role::Value, value));
+                        let def_node = self.synthetic(
+                            Role::Binding,
+                            member,
+                            HirKind::Binding {
+                                kind: B::Def,
+                                initializer: None,
+                                imported: None,
+                            },
+                            def_inputs,
+                        );
+                        let res_node = self.synthetic(
+                            Role::Result,
+                            member,
+                            HirKind::Variable(tmp_name.into()),
+                            vec![],
+                        );
+                        self.synthetic(Role::Value, member, HirKind::Block, vec![def_node, res_node])
+                    } else {
+                        Input::expr(Role::Value, value)
+                    };
                     fields.push(self.synthetic(
                         Role::Field,
                         member,
                         HirKind::DictField,
                         vec![
                             Input::with(Role::Name, name, Mode::Name),
-                            Input::expr(Role::Value, value),
+                            value_input,
                         ],
                     ));
                 }
@@ -174,6 +328,7 @@ impl Lower<'_> {
                     vec![self_alias, body],
                 ));
                 B::Impl
+                }
             }
             _ => return Err(self.error(node, "unexpected binding rule")),
         };

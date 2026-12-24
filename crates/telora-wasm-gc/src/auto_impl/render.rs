@@ -518,7 +518,7 @@ pub fn render_auto_impl_snippet(
 
     for method in &output.methods {
         let body = render_expr(&env, &method.body)?;
-        let _ = writeln!(out, "    {}: {body},", method.name);
+        let _ = writeln!(out, "    def {} = {body};", method.name);
     }
     out.push_str("};\n");
     Ok(out)

@@ -38,18 +38,18 @@ def node: for(A) Fn(Fn(Run) -> Array(A)) -> Node(A) = fn(calc) {
 };
 def from_array: for(A) Fn(Array(A)) -> Node(A) = fn(items) { node(fn(run) { items }) };
 def map: for(A, B) Fn(Fn(A) -> B) -> Fn(Node(A)) -> Node(B) = fn(callback) {
-    fn(source) { node(fn(run) { arrays::map(source.evaluate(run), callback) }) }
+    fn(source) { node(fn(run) { arrays::map((source.evaluate)(run), callback) }) }
 };
 def filter: for(A) Fn(Fn(A) -> Bool) -> Fn(Node(A)) -> Node(A) = fn(callback) {
-    fn(source) { node(fn(run) { arrays::filter(source.evaluate(run), callback) }) }
+    fn(source) { node(fn(run) { arrays::filter((source.evaluate)(run), callback) }) }
 };
 def filter_map: for(A, B) Fn(Fn(A) -> Option(B)) -> Fn(Node(A)) -> Node(B) = fn(callback) {
-    fn(source) { node(fn(run) { arrays::flat_map(source.evaluate(run), fn(item) {
+    fn(source) { node(fn(run) { arrays::flat_map((source.evaluate)(run), fn(item) {
         match callback(item) { Some(value) => [value], None => [] }
     }) }) }
 };
 def merge: for(A) Fn(Node(A), Node(A)) -> Node(A) = fn(left, right) {
-    node(fn(run) { arrays::concat([left.evaluate(run), right.evaluate(run)]) })
+    node(fn(run) { arrays::concat([(left.evaluate)(run), (right.evaluate)(run)]) })
 };
 def distinct_items: for(A) Fn(Array(A), Fn(A) -> String) -> Array(A) = fn(items, key) {
     let seen = create_mut_builder(dict_plan({}.ty!(Dict(Bool))));
@@ -61,12 +61,12 @@ def distinct_items: for(A) Fn(Array(A), Fn(A) -> String) -> Array(A) = fn(items,
     finish(output)
 };
 def distinct_by: for(A) Fn(Fn(A) -> String) -> Fn(Node(A)) -> Node(A) = fn(key) {
-    fn(source) { node(fn(run) { distinct_items(source.evaluate(run), key) }) }
+    fn(source) { node(fn(run) { distinct_items((source.evaluate)(run), key) }) }
 };
 # 与 distinct_by 保持相同顺序；重复 key 是当前节点的初始化错误。
 def unique_by: for(A) Fn(Fn(A) -> String) -> Fn(Node(A)) -> Node(A) = fn(key) {
     fn(source) { node(fn(run) {
-        let items = source.evaluate(run);
+        let items = (source.evaluate)(run);
         let unique = distinct_items(items, key);
         if arrays::length(items) == arrays::length(unique) { unique } else {
             let duplicate = arrays::find(arrays::enumerate(items), fn(pair) {
@@ -83,7 +83,7 @@ def cache: for(A) Fn() -> Fn(Node(A)) -> Node(A) = fn() {
     fn(source) {
         let permanent = new_run();
         let slots: Array(Slot(Array(A))) = new_slots();
-        {evaluate: fn(run) { memo(slots, permanent, fn() { source.evaluate(run) }) }}.ty!(Node(A))
+        {evaluate: fn(run) { memo(slots, permanent, fn() { (source.evaluate)(run) }) }}.ty!(Node(A))
     }
 };
 def collect: for(A) Fn() -> Fn(Node(A)) -> Output(Array(A)) = fn() {
@@ -95,7 +95,7 @@ def dict_items: for(A, V) Fn(Array(A), Fn(A) -> String, Fn(A) -> V) -> Dict(V) =
     finish(output)
 };
 def collect_dict: for(A, V) Fn(Fn(A) -> String, Fn(A) -> V) -> Fn(Node(A)) -> Output(Dict(V)) = fn(key, value) {
-    fn(source) { {evaluate: fn(run) { dict_items(source.evaluate(run), key, value) }}.ty!(Output(Dict(V))) }
+    fn(source) { {evaluate: fn(run) { dict_items((source.evaluate)(run), key, value) }}.ty!(Output(Dict(V))) }
 };
 # StringMut owns an ArrayMut of chunks and joins exactly once at completion.
 type StringMut = struct { chunks: MutBuilder(String, Array(String), ArrayMut(String)) };
@@ -106,21 +106,21 @@ def string_finish: Fn(StringMut) -> String = fn(buffer) { strings::join(finish(b
 def collect_string: Fn() -> Fn(Node(String)) -> Output(String) = fn() {
     fn(source) { {evaluate: fn(run) {
         let buffer = string_mut();
-        let ignored = arrays::fold(source.evaluate(run), False, fn(previous, chunk) { extend(buffer.chunks, chunk) });
+        let ignored = arrays::fold((source.evaluate)(run), False, fn(previous, chunk) { extend(buffer.chunks, chunk) });
         string_finish(buffer)
     }}.ty!(Output(String)) }
 };
 def both: for(A, B) Fn(Output(A), Output(B)) -> Output((A, B)) = fn(left, right) {
-    {evaluate: fn(run) { (left.evaluate(run), right.evaluate(run)) }}.ty!(Output((A, B)))
+    {evaluate: fn(run) { ((left.evaluate)(run), (right.evaluate)(run)) }}.ty!(Output((A, B)))
 };
-def run: for(R) Fn(Output(R)) -> R = fn(output) { output.evaluate(new_run()) };
+def run: for(R) Fn(Output(R)) -> R = fn(output) { (output.evaluate)(new_run()) };
 pub use self::{Node, Output, from_array, map, filter, filter_map, merge, distinct_by, unique_by, cache, collect, collect_dict, collect_string, both, run};
 
 use std::map as maps;
 def collect_map: for(A,K,V) Fn(Fn(A)->K,Fn(A)->V)->Fn(Node(A))->Output(Map(K,V)) = fn(key,value){
  fn(source){{evaluate:fn(run){
   let output=create_mut_builder(map_plan(maps::empty()));
-  let ignored=arrays::fold(source.evaluate(run),False,fn(previous,item){extend(output,merge_update(key(item),value(item)))});
+  let ignored=arrays::fold((source.evaluate)(run),False,fn(previous,item){extend(output,merge_update(key(item),value(item)))});
   finish(output)
  }}.ty!(Output(Map(K,V)))}
 };

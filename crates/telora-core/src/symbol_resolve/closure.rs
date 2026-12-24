@@ -218,7 +218,7 @@ impl Pass<'_> {
             }
             HirKind::PatternName(_) => self
                 .resolve_symbol(self.mir.hir_symbols[node.index()].expect("pattern declaration"))?,
-            HirKind::Field => {
+            HirKind::Field | HirKind::MethodTarget => {
                 let receiver = self.child(node, Role::Receiver).unwrap();
                 let name = self.child(node, Role::Name).unwrap();
                 if matches!(self.mir.hir[name.index()].kind, HirKind::Missing) {

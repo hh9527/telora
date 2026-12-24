@@ -1,9 +1,9 @@
 type Box(T) = struct { item: T };
-trait Show { show: Fn(Self) -> String };
+trait Show { decl show: Fn(Self) -> String; };
 impl(T) Show for Box(T) {
-    show: fn(value) {
+    def show = fn(value) {
         let next: Box(Array(T)) = { item: [value.item] };
         Show::show(next)
-    },
+    };
 };
 pub def entry: Fn(Box(Int)) -> String = fn(value: Box(Int)) { Show::show(value) };

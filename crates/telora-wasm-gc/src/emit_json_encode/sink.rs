@@ -145,7 +145,7 @@ impl Emitter<'_> {
                 self.emit(I::End);
                 return Ok(());
             }
-            HirKind::Field | HirKind::Variable(_) => {
+            HirKind::Field | HirKind::MethodTarget | HirKind::Variable(_) => {
                 if let Some((variant_name, None)) =
                     match_value_variant_unit(self.mir, self.types, self.key, node)
                 {
@@ -571,7 +571,7 @@ pub(crate) fn resolve_static_value_closure(
                 *plan.instances.get(&inst)?
             } else if matches!(
                 mir.hir[target.index()].kind,
-                HirKind::Variable(_) | HirKind::Field
+                HirKind::Variable(_) | HirKind::Field | HirKind::MethodTarget
             ) {
                 let sym = canonical_symbol(mir, symbol(mir, target).ok()?);
                 *plan.globals.get(&sym)?
@@ -652,7 +652,7 @@ pub(crate) fn expr_benefits_from_json_sink(
                 child(mir, e.node, Role::Value)
                     .is_ok_and(|b| expr_benefits_from_json_sink(mir, plan, types, key, b))
             }),
-        HirKind::Field | HirKind::Variable(_) => {
+        HirKind::Field | HirKind::MethodTarget | HirKind::Variable(_) => {
             match_value_variant_unit(mir, types, key, node).is_some()
         }
         HirKind::Call => {

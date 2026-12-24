@@ -70,6 +70,15 @@ impl Parser<'_> {
                         continue;
                     }
 
+                    // Associated path `Type(Args)::ident` (bp 21)
+                    if !prev_was_splice && tok == Token::DoubleColon && min_bp <= 21 {
+                        cp = self.builder.start_at(cp, Rule::AssociatedPathExpr);
+                        self.bump(); // ::
+                        self.expect_ident();
+                        self.builder.finish();
+                        continue;
+                    }
+
                     // Propagate `?` (bp 30)
                     if tok == Token::Question && min_bp <= 30 {
                         cp = self.builder.start_at(cp, Rule::PropagateExpr);
@@ -225,6 +234,30 @@ impl Parser<'_> {
                             allow_splice_spread: true,
                             close: Token::RParen,
                         });
+                    } else if self.nth(1) == Token::LParen {
+                        self.builder.start(Rule::MethodCallSuffix);
+                        self.bump_ident(); // ident
+                        self.builder.start(Rule::Arguments);
+                        self.bump(); // (
+                        self.stack.push(Frame::Finish); // DotPostfixExpr
+                        self.stack.push(Frame::Finish); // MethodCallSuffix
+                        self.stack.push(Frame::ArgsList {
+                            first: true,
+                            allow_splice_spread: true,
+                            close: Token::RParen,
+                        });
+                    } else if self.nth(1) == Token::At
+                        && self.nth(2) == Token::LBracket
+                        && self.dot_ident_is_generic_method_call()
+                    {
+                        self.builder.start(Rule::MethodCallSuffix);
+                        self.bump_ident(); // ident
+                        self.bump(); // @
+                        self.builder.start(Rule::TypeArguments);
+                        self.bump(); // [
+                        self.stack.push(Frame::Finish); // DotPostfixExpr
+                        self.stack.push(Frame::MethodCallAfterTypeArgs);
+                        self.stack.push(Frame::TypeArgsList { first: true });
                     } else {
                         self.builder.start(Rule::ProjectionSuffix);
                         self.bump_ident();
@@ -249,6 +282,16 @@ impl Parser<'_> {
                     self.builder.finish(); // DotPostfixExpr
                 }
             },
+            Frame::MethodCallAfterTypeArgs => {
+                self.builder.start(Rule::Arguments);
+                self.expect(Token::LParen);
+                self.stack.push(Frame::Finish); // MethodCallSuffix
+                self.stack.push(Frame::ArgsList {
+                    first: true,
+                    allow_splice_spread: true,
+                    close: Token::RParen,
+                });
+            }
             Frame::FieldProjEntries { first } => {
                 if self.eat(Token::RBrace) {
                     self.builder.finish(); // FieldProjectionSuffix

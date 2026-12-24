@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const STD_META_MODULE_ID: u32 = 42;
 
 impl Solver<'_> {
-    fn canonical_symbol(&self, mut symbol: SymbolId) -> SymbolId {
+    pub(super) fn canonical_symbol(&self, mut symbol: SymbolId) -> SymbolId {
         for _ in 0..self.mir.symbols.len() {
             match self.mir.symbols[symbol.index()].resolution {
                 ResolveState::Bound(next) if next != symbol => symbol = next,
@@ -50,7 +50,7 @@ impl Solver<'_> {
         match &self.mir.hir[node.index()].kind {
             HirKind::StaticPath(parts) => parts.last().map(String::as_str),
             HirKind::Variable(name) => Some(name.as_str()),
-            HirKind::Field => {
+            HirKind::Field | HirKind::MethodTarget => {
                 let field = self.child(node, Role::Name)?;
                 match &self.mir.hir[field.index()].kind {
                     HirKind::Name(name) => Some(name.as_str()),
@@ -674,7 +674,10 @@ impl Solver<'_> {
                         let loc = self.mir.hir[decor.index()].location;
 
                         // Case 1: `@Trait::attr(...)`
-                        if matches!(self.mir.hir[callee.index()].kind, HirKind::Field)
+                        if matches!(
+                            self.mir.hir[callee.index()].kind,
+                            HirKind::Field | HirKind::MethodTarget
+                        )
                             && let Some(recv) = self.child(callee, Role::Receiver)
                             && let Some(recv_sym) = self.resolve_bound_symbol(recv)
                             && trait_indices.contains_key(&recv_sym)

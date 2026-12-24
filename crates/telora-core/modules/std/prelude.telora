@@ -24,3 +24,9 @@ pub use self::{ Type, Never, Unit, Int, Float, String, Bytes, Bool,
 pub use Bool::{True, False};
 pub use Option::{Some, None};
 pub use Result::{Ok, Err};
+
+use std::array as _prelude_array;
+use std::string as _prelude_string;
+use std::option as _prelude_option;
+use std::result as _prelude_result;
+use std::map as _prelude_map;

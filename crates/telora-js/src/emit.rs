@@ -48,6 +48,9 @@ pub struct Emitter<'a> {
     pub extra_fns: Vec<String>,
     pub encoded_codecs: BTreeSet<TypeId>,
     pub decoded_codecs: BTreeSet<TypeId>,
+    pub parsed_types: BTreeSet<TypeId>,
+    pub needs_regex: bool,
+    pub needs_parse: bool,
     pub next_tmp: u32,
     pub cur_loc: Option<Location>,
     pub pending_fn_name: Option<String>,
@@ -104,6 +107,9 @@ impl<'a> Emitter<'a> {
             extra_fns: Vec::new(),
             encoded_codecs: BTreeSet::new(),
             decoded_codecs: BTreeSet::new(),
+            parsed_types: BTreeSet::new(),
+            needs_regex: false,
+            needs_parse: false,
             next_tmp: 0,
             cur_loc: None,
             pending_fn_name: None,
@@ -325,7 +331,7 @@ impl<'a> Emitter<'a> {
             HirKind::Binary(B::StructUpdate) => self.emit_struct_update(node),
             HirKind::Binary(op) => self.emit_binary(node, *op),
             HirKind::Unary(op) => self.emit_unary(node, *op),
-            HirKind::Field => self.emit_field(node),
+            HirKind::Field | HirKind::MethodTarget => self.emit_field(node),
             HirKind::TupleProjection(idx) => self.emit_tuple_projection(node, *idx),
             HirKind::Index => self.emit_index(node),
             HirKind::TypeAscription => self.emit_expr(child(self.mir, node, Role::Value)?),
@@ -635,8 +641,27 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_field(&mut self, node: HirId) -> Result<String, String> {
-        if let Some(MemberSelection::TraitMember { implementation, .. }) =
-            self.mir.member_selections[node.index()]
+        if let Some(
+            MemberSelection::InherentMethod { symbol } | MemberSelection::InherentAssoc { symbol },
+        ) = self.mir.member_selections[node.index()]
+        {
+            if let Some(inst) = self.key.reference(self.mir, node) {
+                return self.read_instance_val(inst);
+            }
+            let k = *self
+                .plan
+                .globals
+                .get(&symbol)
+                .ok_or("telora-js: missing sealed inherent member global")?;
+            let demand = self.demand_name(k, &format!("g{}", symbol.index()))?;
+            let out = self.fresh("im");
+            self.push(format!("const {out} = {demand}();"));
+            return Ok(out);
+        }
+        if let Some(
+            MemberSelection::TraitMember { implementation, .. }
+            | MemberSelection::TraitMethod { implementation, .. },
+        ) = self.mir.member_selections[node.index()]
         {
             let inst_key = self
                 .key
@@ -966,7 +991,7 @@ impl<'a> Emitter<'a> {
             self.mir.generic_instances[inst.index()].symbol
         } else if matches!(
             self.mir.hir[target.index()].kind,
-            HirKind::Variable(_) | HirKind::Field
+            HirKind::Variable(_) | HirKind::Field | HirKind::MethodTarget
         ) {
             symbol(self.mir, target).ok()?
         } else {
@@ -1140,10 +1165,32 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
+        let callee_node = child(self.mir, node, Role::Callee)?;
+        let mut target = callee_node;
+        while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {
+            target = child(self.mir, target, Role::Callee)?;
+        }
+        if matches!(
+            self.mir.member_selections[target.index()],
+            Some(MemberSelection::InherentMethod { .. } | MemberSelection::TraitMethod { .. })
+        ) {
+            let receiver_node = child(self.mir, target, Role::Receiver)?;
+            let callee = self.emit_expr(callee_node)?;
+            let receiver = self.emit_expr(receiver_node)?;
+            let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+            let mut args = Vec::with_capacity(arg_nodes.len() + 1);
+            args.push(receiver);
+            for anode in arg_nodes {
+                args.push(self.emit_expr(anode)?);
+            }
+            let out = self.fresh("res");
+            self.push(format!("const {out} = ({callee})({});", args.join(", ")));
+            return Ok(out);
+        }
         if let Some(fused) = self.try_emit_direct_json_encode(node)? {
             return Ok(fused);
         }
-        let callee = self.emit_expr(child(self.mir, node, Role::Callee)?)?;
+        let callee = self.emit_expr(callee_node)?;
         let arg_nodes = children_with_role(self.mir, node, Role::Argument);
         let mut args = Vec::with_capacity(arg_nodes.len());
         for anode in arg_nodes {

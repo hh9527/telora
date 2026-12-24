@@ -74,10 +74,7 @@ impl Mir {
     fn declaration_contract_image(&self) -> Vec<DeclarationContract> {
         let mut declarations = BTreeMap::<SymbolId, Vec<SymbolId>>::new();
         for (index, definition) in self.symbols.iter().enumerate() {
-            let Some(module) = definition.module else {
-                continue;
-            };
-            if definition.scope != self.module_scopes[module.index()]
+            if !self.is_global_symbol(SymbolId(index as u32))
                 || !matches!(
                     definition.kind,
                     SymbolKind::Declaration(

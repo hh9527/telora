@@ -22,16 +22,16 @@ type World = struct {
 @meta::auto_impl("onto_meta/lib:expand_dimension")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait DimensionMeta {
-    @meta::attr(Variant) rename: Fn(String),
-    spec: Fn() -> DimensionSpec,
+    @meta::attr(Variant) decl rename: Fn(String);
+    decl spec: Fn() -> DimensionSpec;
 };
 
 @meta::auto_impl("onto_meta/lib:expand_dataset")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait DatasetMeta {
-    @meta::attr(Type) dataset: Fn(String),
-    @meta::attr(Field) dim_ref: Fn(String),
-    spec: Fn() -> DatasetSpec,
+    @meta::attr(Type) decl dataset: Fn(String);
+    @meta::attr(Field) decl dim_ref: Fn(String);
+    decl spec: Fn() -> DatasetSpec;
 };
 
 def build_world: Fn(Array(DimensionSpec), Array(DatasetSpec)) -> World = fn(dims, datasets) {

@@ -124,7 +124,7 @@ fn principal_schemes_preserve_quantified_bounds() {
     let mut mir = graph(&[(
         "@src/main",
         r#"
-        trait Named { name: Fn(Self) -> String };
+        trait Named { decl name: Fn(Self) -> String; };
         pub def plain: for(T) Fn(T) -> T = fn(value) { value };
         pub def first: for(T: Named) Fn(T) -> T = fn(value) { value };
         pub def second: for(U: Named) Fn(U) -> U = fn(value) { value };
@@ -167,8 +167,9 @@ fn recursive_family_growth_is_a_static_conflict_but_permutations_and_resets_clos
             mir.dump()
         );
         assert!(!mir.type_conflicts.is_empty());
+        // std/prelude inherent impls raise the baseline type count; growth stays tightly bounded.
         assert!(
-            mir.types.len() < 1000,
+            mir.types.len() < 2000,
             "{} types: {:?}",
             mir.types.len(),
             mir.diagnostics
@@ -194,7 +195,7 @@ fn recursive_family_growth_is_a_static_conflict_but_permutations_and_resets_clos
         resolve(&mut mir);
         mir.seal()
             .unwrap_or_else(|d| panic!("{source}\n{d:?}\n{}", mir.dump()));
-        assert!(mir.types.len() < 1000, "{} types", mir.types.len());
+        assert!(mir.types.len() < 2000, "{} types", mir.types.len());
     }
 }
 
@@ -1147,9 +1148,9 @@ fn higher_order_native_calls_use_only_their_declared_generic_signature() {
             "std/fmt",
             r#"
         type Fmt = struct(String);
-        trait Display { fmt: Fn(Self, Fmt) -> Fmt };
+        trait Display { decl fmt: Fn(Self, Fmt) -> Fmt; };
         pub def empty: Fn() -> Fmt = fn() { Fmt("") };
-        impl Display for Int { fmt: fn(value, f) { Fmt("int") } };
+        impl Display for Int { def fmt = fn(value, f) { Fmt("int") }; };
         pub use self::{ Display };
     "#,
         ),

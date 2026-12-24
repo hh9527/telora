@@ -103,8 +103,8 @@ pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoImplOutput, meta::Di
 
 @meta::auto_impl("plugin/lib:expand")
 trait Metrics {
-    field_count: Fn() -> Int,
-    sum_fields: Fn(Self) -> Int,
+    decl field_count: Fn() -> Int;
+    decl sum_fields: Fn(Self) -> Int;
 };
 
 @Metrics

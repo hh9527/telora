@@ -9,7 +9,7 @@ type CustomTag = struct {
 };
 
 impl Show for CustomTag {
-    show: fn(self) { `tag:\{self.name}` },
+    def show = fn(self) { `tag:\{self.name}` };
 };
 
 @Show

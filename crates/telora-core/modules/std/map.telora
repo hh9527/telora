@@ -24,4 +24,23 @@ def merge: for(K,V) Fn(Map(K,V),Map(K,V))->Map(K,V) = fn(left,right){rt_merge(le
 def fold: for(K,V,A) Fn(Map(K,V),A,Fn(A,K,V)->A)->A = fn(map,initial,callback){array::fold(pairs(map),initial,fn(acc,item){callback(acc,item.0,item.1)})};
 def map_values: for(K,V,W) Fn(Map(K,V),Fn(V)->W)->Map(K,W) = fn(map,callback){from_pairs(array::map(pairs(map),fn(item){(item.0,callback(item.1))}))};
 def filter: for(K,V) Fn(Map(K,V),Fn(V)->Bool)->Map(K,V) = fn(map,callback){from_pairs(array::filter(pairs(map),fn(item){callback(item.1)}))};
+
+impl(K, V) Map(K, V) {
+    pub def empty: Fn() -> Self = fn() { empty@[K, V]() };
+    pub def from_pairs: Fn(Array((K, V))) -> Self = fn(items) { from_pairs(items) };
+    pub def get: Fn(Self, K) -> Option(V) = fn(map, key) { get(map, key) };
+    pub def contains_key: Fn(Self, K) -> Bool = fn(map, key) { contains_key(map, key) };
+    pub def is_empty: Fn(Self) -> Bool = fn(map) { is_empty(map) };
+    pub def insert: Fn(Self, K, V) -> Self = fn(map, key, value) { insert(map, key, value) };
+    pub def remove: Fn(Self, K) -> Self = fn(map, key) { remove(map, key) };
+    pub def merge: Fn(Self, Self) -> Self = fn(left, right) { merge(left, right) };
+    pub def keys: Fn(Self) -> Array(K) = fn(map) { keys(map) };
+    pub def values: Fn(Self) -> Array(V) = fn(map) { values(map) };
+    pub def pairs: Fn(Self) -> Array((K, V)) = fn(map) { pairs(map) };
+    pub def length: Fn(Self) -> Int = fn(map) { length(map) };
+    pub def fold: for(A) Fn(Self, A, Fn(A, K, V) -> A) -> A = fn(map, initial, callback) { fold(map, initial, callback) };
+    pub def map_values: for(W) Fn(Self, Fn(V) -> W) -> Map(K, W) = fn(map, callback) { map_values(map, callback) };
+    pub def filter: Fn(Self, Fn(V) -> Bool) -> Self = fn(map, callback) { filter(map, callback) };
+};
+
 pub use self::{empty,from_pairs,get,contains_key,is_empty,insert,remove,merge,keys,values,pairs,length,fold,map_values,filter};

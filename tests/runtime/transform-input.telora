@@ -11,13 +11,13 @@ type Input = struct {answer: Count, endpoint: String};
 @service::ServiceSources::source("config")
 type InputService = struct {config: Value, base: Value};
 impl service::TransformService for InputService {
-    init: fn(ctx) {
+    def init = fn(ctx) {
         {config: ctx.sources["config"], base}.ty!(Self)
-    },
-    transform: fn(self, input) {
+    };
+    def transform = fn(self, input) {
         let decoded: Input = codec::decode@[Input](input).unwrap!();
         Value::Array([self.config, self.base, codec::encode(decoded)])
-    },
+    };
 };
 @service::ServiceCollection
 pub type MainService = struct { @service::ServiceCollection::slot("transform") service: InputService };

@@ -132,14 +132,14 @@ def spin: Fn(Int) -> Int = fn(x) { spin(x) };
 @service::ServiceSources::source("weights")
 type Model = struct { w: Value };
 impl service::TransformService for Model {
-    init: fn(ctx) { { w: ctx.sources["weights"] }.ty!(Self) },
-    transform: fn(self, input) {
+    def init = fn(ctx) { { w: ctx.sources["weights"] }.ty!(Self) };
+    def transform = fn(self, input) {
         match input {
             Value::String("spin") => Value::Int(spin(0)),
             Value::None => fail!("missing input", input),
             _ => Value::Array([self.w, cfg, input]),
         }
-    },
+    };
 };
 
 @service::ServiceCollection
@@ -218,8 +218,8 @@ use std::value::{Value};
 
 type Echo = struct {};
 impl service::TransformService for Echo {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) {
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) {
         match input {
             Value::Object(obj) => match dict::get(obj, "bad") {
                 Some(v) => fail!("bad field", v),
@@ -227,7 +227,7 @@ impl service::TransformService for Echo {
             },
             _ => input,
         }
-    },
+    };
 };
 
 @service::ServiceCollection
@@ -280,15 +280,15 @@ type Weights = struct { bias: Int };
 type Adder = struct { scale: Int, bias: Int };
 
 impl service::TransformService for Adder {
-    init: fn(ctx) {
+    def init = fn(ctx) {
         let c = codec::decode@[(Cfg)](cfg).unwrap!();
         let w = codec::decode@[(Weights)](ctx.sources["weights"]).unwrap!();
         { scale: c.scale, bias: w.bias }.ty!(Self)
-    },
-    transform: fn(self, input) {
+    };
+    def transform = fn(self, input) {
         let n = codec::decode@[(Int)](input).unwrap!();
         Value::Int(n * self.scale + self.bias)
-    },
+    };
 };
 
 @service::ServiceCollection
@@ -370,8 +370,8 @@ def handle_req: Fn(Value) -> Value = fn(req) {
 
 type Api = struct {};
 impl service::TransformService for Api {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { handle_req(input) },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { handle_req(input) };
 };
 
 @service::ServiceCollection

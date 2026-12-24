@@ -22,6 +22,7 @@ mod layouts;
 mod materializations;
 mod members;
 mod metadata_joins;
+mod method_index;
 mod parse_adapters;
 mod patterns;
 mod propagation;
@@ -201,6 +202,10 @@ struct Solver<'a> {
     auto_impl_decorators: Vec<bool>,
     auto_impl_attr_uses: Vec<Option<usize>>,
     auto_impl_attr_params: Vec<Vec<TypeSlotId>>,
+    inherent_impl_slots: Vec<method_index::InherentImplSlot>,
+    trait_member_receiver_slots: std::collections::BTreeMap<(SymbolId, String), bool>,
+    trait_impl_slots: Vec<method_index::TraitImplSlot>,
+    inherent_member_impl_param_count: std::collections::BTreeMap<SymbolId, (usize, String)>,
     type_fn_evaluator: Option<&'a mut dyn crate::mir::TypeFnEvaluator>,
     type_fn_memo: std::collections::BTreeMap<String, crate::mir::MetaTypeData>,
     staged_fn_memo: std::collections::BTreeMap<String, crate::mir::MetaStagedCallOutput>,
@@ -321,6 +326,7 @@ pub fn resolve_with_hooks<'a>(
     let generated = solver.solve_contracts();
     solver.prepare_auto_impls();
     solver.prepare_properties();
+    solver.prepare_method_index();
     for index in 0..solver.mir.hir.len() {
         if !generated[index] {
             solver.generate(HirId(index as u32));
@@ -475,6 +481,10 @@ impl Solver<'_> {
             auto_impl_decorators: vec![false; mir.hir.len()],
             auto_impl_attr_uses: vec![None; mir.hir.len()],
             auto_impl_attr_params: vec![],
+            inherent_impl_slots: vec![],
+            trait_member_receiver_slots: std::collections::BTreeMap::new(),
+            trait_impl_slots: vec![],
+            inherent_member_impl_param_count: std::collections::BTreeMap::new(),
             type_fn_evaluator: None,
             type_fn_memo: std::collections::BTreeMap::new(),
             staged_fn_memo: std::collections::BTreeMap::new(),
@@ -950,6 +960,7 @@ impl Solver<'_> {
                         | BindingKind::Decl
                         | BindingKind::Native
                         | BindingKind::NativeType
+                        | BindingKind::InherentImpl
                 ) {
                     if let Some(value) = self.child(node, Role::Value) {
                         if *kind == BindingKind::Type {

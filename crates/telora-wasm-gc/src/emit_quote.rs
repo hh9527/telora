@@ -341,7 +341,7 @@ impl Emitter<'_> {
                 let p = self.emit_string_lit(origin, name.as_bytes())?;
                 self.enum_value(origin, expr_ty, vidx, Some(p))
             }
-            HirKind::Field | HirKind::StaticPath(_) => {
+            HirKind::Field | HirKind::MethodTarget | HirKind::StaticPath(_) => {
                 if let Some((module, sym_name)) = self.quote_canonical_module_symbol(node) {
                     let (vidx, pty) = self.quote_variant_info(expr_ty, "SymRef")?;
                     let tuple_ty = pty.unwrap();

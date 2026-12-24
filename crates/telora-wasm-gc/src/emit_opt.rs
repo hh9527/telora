@@ -11,6 +11,9 @@ use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValT
 impl Emitter<'_> {
     /// Entry point replacing the single `staged_calls` check in `emit_expr.rs`.
     pub(crate) fn try_emit_special_call(&mut self, call_node: HirId) -> Result<Option<u32>, String> {
+        if crate::emit_expr::unwrap_method_call(self.mir, call_node).is_some() {
+            return Ok(None);
+        }
         if self.mir.staged_calls.contains_key(&call_node) {
             return self.emit_staged_call(call_node).map(Some);
         }

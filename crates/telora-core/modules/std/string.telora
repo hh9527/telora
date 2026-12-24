@@ -19,4 +19,24 @@ def parse: for(A: FromStr) Fn(String) -> Result(A, ParseError) = fn(input) {
     FromStr::from_str(input)
 };
 
+impl String {
+    pub def length: Fn(Self) -> Int = fn(s) { length(s) };
+    pub def is_empty: Fn(Self) -> Bool = fn(s) { length(s) == 0 };
+    pub def split: Fn(Self, String) -> Array(String) = fn(s, sep) { split(s, sep) };
+    pub def lines: Fn(Self) -> Array(String) = fn(s) { lines(s) };
+    pub def starts_with: Fn(Self, String) -> Bool = fn(s, p) { starts_with(s, p) };
+    pub def ends_with: Fn(Self, String) -> Bool = fn(s, suf) { ends_with(s, suf) };
+    pub def contains: Fn(Self, String) -> Bool = fn(s, sub) { contains(s, sub) };
+    pub def replace: Fn(Self, String, String) -> String = fn(s, from, to) { replace(s, from, to) };
+    pub def indent: Fn(Self, Int) -> String = fn(s, n) { indent(s, n) };
+    pub def ensure_trailing_newline: Fn(Self) -> String = fn(s) { ensure_trailing_newline(s) };
+    pub def trim_margin: Fn(Self, String) -> String = fn(s, m) { trim_margin(s, m) };
+    pub def parse: for(A: FromStr) Fn(Self) -> Result(A, ParseError) = fn(s) { parse@[A](s) };
+};
+
+impl Array(String) {
+    pub def join: Fn(Self, String) -> String = fn(xs, sep) { join(xs, sep) };
+    pub def join_lines: Fn(Self) -> String = fn(xs) { join_lines(xs) };
+};
+
 pub use self::{ length, join, join_lines, split, lines, starts_with, ends_with, contains, replace, indent, ensure_trailing_newline, trim_margin, parse, FromStr, ParseError, decode_by_parse, encode_by_display };

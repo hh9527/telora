@@ -169,6 +169,50 @@ impl Lower<'_> {
                         return self.field_projection(node, receiver, suffix);
                     } else if let Ok(suffix) = self.child(node, Rule::PostfixIntrinsicSuffix) {
                         return self.postfix_intrinsic(node, receiver, suffix);
+                    } else if let Ok(suffix) = self.child(node, Rule::MethodCallSuffix) {
+                        let name = self.required_token(suffix, Token::Identifier)?;
+                        let target = self.synthetic(
+                            Role::Callee,
+                            suffix,
+                            HirKind::MethodTarget,
+                            vec![
+                                Input::expr(Role::Receiver, receiver),
+                                Input::with(Role::Name, name, Mode::Name),
+                            ],
+                        );
+                        let callee = if let Ok(type_args) = self.child(suffix, Rule::TypeArguments)
+                        {
+                            let mut ta_inputs = vec![target];
+                            for arg in self
+                                .cst
+                                .children(type_args)
+                                .filter(|child| self.rule(*child) == Some(Rule::TypeArgument))
+                            {
+                                if self.token(arg, Token::Placeholder).is_some() {
+                                    ta_inputs.push(self.synthetic(
+                                        Role::Argument,
+                                        arg,
+                                        HirKind::InferredTypeArgument,
+                                        vec![],
+                                    ));
+                                } else {
+                                    let value = self.first_expression(arg)?;
+                                    ta_inputs.push(Input::with(Role::Argument, value, Mode::Type));
+                                }
+                            }
+                            self.synthetic(Role::Callee, suffix, HirKind::TypeApply, ta_inputs)
+                        } else {
+                            target
+                        };
+                        let mut inputs = vec![callee];
+                        if let Ok(args) = self.child(suffix, Rule::Arguments) {
+                            inputs.extend(
+                                self.expressions(args)
+                                    .into_iter()
+                                    .map(|arg| Input::expr(Role::Argument, arg)),
+                            );
+                        }
+                        Shape::Node(HirKind::Call, inputs)
                     } else {
                         Shape::Node(
                             HirKind::Field,
@@ -187,6 +231,17 @@ impl Lower<'_> {
             Some(Rule::SpliceSpreadExpr) => {
                 let [value] = self.operands(node)?;
                 Shape::Node(HirKind::SpliceSpread, vec![Input::expr(Role::Value, value)])
+            }
+            Some(Rule::AssociatedPathExpr) => {
+                let [receiver] = self.operands(node)?;
+                let name = self.required_token(node, Token::Identifier)?;
+                Shape::Node(
+                    HirKind::Field,
+                    vec![
+                        Input::expr(Role::Receiver, receiver),
+                        Input::with(Role::Name, name, Mode::Name),
+                    ],
+                )
             }
             Some(Rule::SplicePathExpr) => {
                 let splice = self.child(node, Rule::SpliceExpr)?;

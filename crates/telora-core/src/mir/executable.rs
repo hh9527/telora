@@ -226,9 +226,7 @@ impl<'a> SealedMir<'a> {
                 .iter()
                 .any(|node| mir.value_materializations[node.index()].is_some())
                 && symbol.module.is_some_and(|module| {
-                    modules.contains(&module)
-                        && symbol.scope.is_some()
-                        && symbol.scope == mir.module_scopes[module.index()]
+                    modules.contains(&module) && mir.is_global_symbol(SymbolId(index as u32))
                 })
                 && (mir.symbol_generics[index].is_empty()
                     || mir
@@ -264,9 +262,7 @@ impl<'a> SealedMir<'a> {
                 .iter()
                 .any(|node| mir.value_materializations[node.index()].is_some())
                 && symbol.module.is_some_and(|module| {
-                    modules.contains(&module)
-                        && symbol.scope.is_some()
-                        && symbol.scope == mir.module_scopes[module.index()]
+                    modules.contains(&module) && mir.is_global_symbol(SymbolId(index as u32))
                 })
             {
                 globals.insert(SymbolId(index as u32));
@@ -431,9 +427,7 @@ impl<'a> SealedMir<'a> {
                     .iter()
                     .any(|node| mir.value_materializations[node.index()].is_some())
                     && symbol.module.is_some_and(|module| {
-                        module_set.contains(&module)
-                            && symbol.scope.is_some()
-                            && symbol.scope == mir.module_scopes[module.index()]
+                        module_set.contains(&module) && mir.is_global_symbol(SymbolId(index as u32))
                     })
                 {
                     globals.insert(SymbolId(index as u32));
@@ -597,7 +591,6 @@ impl<'a> SealedMir<'a> {
             let Some(symbol) = mir.hir_symbols[root.node.index()] else {
                 continue;
             };
-            let definition = &mir.symbols[symbol.index()];
             if matches!(
                 mir.hir[root.node.index()].kind,
                 HirKind::Binding {
@@ -608,9 +601,7 @@ impl<'a> SealedMir<'a> {
                         | BindingKind::Impl,
                     ..
                 }
-            ) && definition.module.is_some_and(|module| {
-                definition.scope.is_some() && definition.scope == mir.module_scopes[module.index()]
-            }) {
+            ) && mir.is_global_symbol(symbol) {
                 globals.insert(symbol);
             }
         }
@@ -855,11 +846,8 @@ impl SealedMir<'_> {
             } else if let Some(slot) = node.resolution
                 && let ResolveState::Bound(symbol) = mir.resolve_slots[slot.index()]
             {
-                let symbol = &mir.symbols[symbol.index()];
-                if symbol.module.is_some_and(|module| {
-                    symbol.scope.is_some() && symbol.scope == mir.module_scopes[module.index()]
-                }) && matches!(
-                    symbol.kind,
+                if mir.is_global_symbol(symbol) && matches!(
+                    mir.symbols[symbol.index()].kind,
                     SymbolKind::Declaration(
                         BindingKind::Let
                             | BindingKind::Def
@@ -868,27 +856,65 @@ impl SealedMir<'_> {
                             | BindingKind::Impl
                     )
                 ) {
-                    pending.extend(symbol.declarations.iter().map(|&node| ExecutionRoot {
-                        node,
-                        instance: None,
-                    }));
+                    pending.extend(
+                        mir.symbols[symbol.index()]
+                            .declarations
+                            .iter()
+                            .map(|&node| ExecutionRoot {
+                                node,
+                                instance: None,
+                            }),
+                    );
                 }
             }
-            if let Some(MemberSelection::TraitMember {
-                implementation: Some(symbol),
-                ..
-            }) = mir.member_selections[root.node.index()]
-                && reference.is_none()
-            {
-                pending.extend(
-                    mir.symbols[symbol.index()]
-                        .declarations
-                        .iter()
-                        .map(|&node| ExecutionRoot {
-                            node,
-                            instance: None,
-                        }),
-                );
+            match mir.member_selections[root.node.index()] {
+                Some(
+                    MemberSelection::TraitMember {
+                        implementation: Some(symbol),
+                        ..
+                    }
+                    | MemberSelection::TraitMethod {
+                        implementation: Some(symbol),
+                        ..
+                    },
+                ) if reference.is_none() => {
+                    pending.extend(
+                        mir.symbols[symbol.index()]
+                            .declarations
+                            .iter()
+                            .map(|&node| ExecutionRoot {
+                                node,
+                                instance: None,
+                            }),
+                    );
+                }
+                Some(
+                    MemberSelection::InherentMethod { symbol }
+                    | MemberSelection::InherentAssoc { symbol },
+                ) => {
+                    if let Some(instance) = reference {
+                        pending.extend(
+                            mir.symbols[symbol.index()]
+                                .declarations
+                                .iter()
+                                .map(|&node| ExecutionRoot {
+                                    node,
+                                    instance: Some(instance),
+                                }),
+                        );
+                    } else if mir.symbol_generics[symbol.index()].is_empty() {
+                        pending.extend(
+                            mir.symbols[symbol.index()]
+                                .declarations
+                                .iter()
+                                .map(|&node| ExecutionRoot {
+                                    node,
+                                    instance: None,
+                                }),
+                        );
+                    }
+                }
+                _ => {}
             }
             // These nodes contain static syntax, not child value computations.
             if matches!(
@@ -905,10 +931,25 @@ impl SealedMir<'_> {
             }
             if matches!(
                 mir.member_selections[root.node.index()],
+                Some(MemberSelection::TraitMethod { .. } | MemberSelection::InherentMethod { .. })
+            ) {
+                for edge in &node.children {
+                    if edge.role == Role::Receiver {
+                        pending.push(ExecutionRoot {
+                            node: edge.node,
+                            instance: root.instance,
+                        });
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                mir.member_selections[root.node.index()],
                 Some(
                     MemberSelection::NewtypeConstructor
                         | MemberSelection::EnumVariant { .. }
                         | MemberSelection::TraitMember { .. }
+                        | MemberSelection::InherentAssoc { .. }
                         | MemberSelection::Boolean(_)
                 )
             ) {

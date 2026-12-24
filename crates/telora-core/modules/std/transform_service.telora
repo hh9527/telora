@@ -8,29 +8,29 @@ use std::_rt as rt;
 type Context = struct {sources: Dict(Value)};
 
 trait TransformService {
-    init: Fn(Context) -> Self,
-    transform: Fn(Self, Value) -> Value,
+    decl init: Fn(Context) -> Self;
+    decl transform: Fn(Self, Value) -> Value;
 };
 
 @meta::auto_impl("std/_meta/transform_service:expand_sources")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait ServiceSources {
-    @meta::attr(Type) source: Fn(String),
-    sources: Fn() -> Array(String),
+    @meta::attr(Type) decl source: Fn(String);
+    decl sources: Fn() -> Array(String);
 };
 
 impl(T) ServiceSources for T {
-    sources: fn() { [] },
+    def sources = fn() { [] };
 };
 
 @meta::auto_impl("std/_meta/transform_service:expand_collection")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait ServiceCollection {
-    @meta::attr(Field) slot: Fn(String),
-    sources: Fn() -> Array(String),
-    slot_names: Fn() -> Array((Int, String)),
-    init_collection: Fn(Context) -> Self,
-    dispatch_slot: Fn(Self, Int, Value) -> Value,
+    @meta::attr(Field) decl slot: Fn(String);
+    decl sources: Fn() -> Array(String);
+    decl slot_names: Fn() -> Array((Int, String));
+    decl init_collection: Fn(Context) -> Self;
+    decl dispatch_slot: Fn(Self, Int, Value) -> Value;
 };
 
 def merge_sources: Fn(Array(Array(String))) -> Array(String) = fn(groups) {

@@ -7,11 +7,11 @@ def issue: BlameError = blame!("entry warning", subject);
 pub def answer: Value = match warning { None => Value::Int(42), Some(value) => fail!("warn returned Some") };
 type LegacyService = struct {};
 impl entry::TransformService for LegacyService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) {
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) {
         let warning: Option(Int) = warn!(issue);
         match warning { None => Value::Int(43), Some(value) => fail!("warn returned Some") }
-    },
+    };
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };

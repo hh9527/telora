@@ -171,3 +171,82 @@ const __sdkCall = (op, plan, args) => {
   return ctx.wasmModel.callOp(op, plan, args);
 };
 "#;
+
+pub const REGEX_PREAMBLE: &str = r#"
+const __compileRegex = (pat) => {
+  let out = "";
+  let inClass = false;
+  const names = [];
+  for (let i = 0; i < pat.length; i++) {
+    const ch = pat[i];
+    if (ch === "\\" && i + 1 < pat.length) {
+      out += ch + pat[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "]") {
+      inClass = false;
+      out += ch;
+      continue;
+    }
+    if (!inClass && ch === "(" && pat[i + 1] === "?") {
+      if (pat[i + 2] === "P" && pat[i + 3] === "<") {
+        const end = pat.indexOf(">", i + 4);
+        if (end !== -1) {
+          const name = pat.slice(i + 4, end);
+          names.push(name);
+          out += "(?<" + name + ">";
+          i = end;
+          continue;
+        }
+      } else if (pat[i + 2] === "<" && pat[i + 3] !== "=" && pat[i + 3] !== "!") {
+        const end = pat.indexOf(">", i + 3);
+        if (end !== -1) {
+          const name = pat.slice(i + 3, end);
+          names.push(name);
+          out += "(?<" + name + ">";
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  try {
+    const re = new RegExp(out);
+    re.__captureNames = names;
+    return re;
+  } catch (_e) {
+    __fail(_e && _e.message || _e);
+  }
+};
+"#;
+
+pub const PARSE_PREAMBLE: &str = r#"
+let __parseDepth = 0;
+const __regexCheckFields = (re, expected) => {
+  const actual = new Set(re && re.__captureNames ? re.__captureNames : []);
+  if (actual.size !== expected.length || !expected.every((name) => actual.has(name))) {
+    __fail("captures must match struct fields");
+  }
+};
+const __parseInt = (s) => {
+  if (!/^[+-]?[0-9]+$/.test(s)) return { ok: false, error: "input is not a valid Int" };
+  const n = Number(s);
+  if (!Number.isSafeInteger(n)) return { ok: false, error: "input is not a valid Int" };
+  return { ok: true, value: n === 0 ? 0 : n };
+};
+const __parseFloat = (s) => {
+  if (!/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(s)) {
+    return { ok: false, error: "input is not a finite Float" };
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n)) return { ok: false, error: "input is not a finite Float" };
+  return { ok: true, value: n };
+};
+"#;

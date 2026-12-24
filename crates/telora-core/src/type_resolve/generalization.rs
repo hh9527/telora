@@ -12,7 +12,7 @@ impl Solver<'_> {
         loop {
             node = match self.mir.hir[node.index()].kind {
                 HirKind::Closure | HirKind::Variable(_) | HirKind::StaticPath(_) => return true,
-                HirKind::Field => self.child(node, Role::Receiver).unwrap(),
+                HirKind::Field | HirKind::MethodTarget => self.child(node, Role::Receiver).unwrap(),
                 HirKind::TypeApply => self.child(node, Role::Callee).unwrap(),
                 _ => return false,
             };

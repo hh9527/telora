@@ -14,13 +14,13 @@ type RouteSpec = struct {
 @meta::auto_impl("std/_meta/http:expand_routes")
 @meta::auto_impl_params(meta::ParamMode::None)
 trait Routes {
-    @meta::attr(Field) get: Fn(String),
-    @meta::attr(Field) post: Fn(String),
-    routes: Fn() -> Array(RouteSpec),
+    @meta::attr(Field) decl get: Fn(String);
+    @meta::attr(Field) decl post: Fn(String);
+    decl routes: Fn() -> Array(RouteSpec);
 };
 
 impl(T) Routes for T {
-    routes: fn() { [] },
+    def routes = fn() { [] };
 };
 
 def path_parameter: Fn(String) -> Option(String) = fn(segment) {

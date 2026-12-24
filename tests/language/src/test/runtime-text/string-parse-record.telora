@@ -12,13 +12,13 @@ type Chain = struct { n: Int, next: Option(Chain) };
 type Empty = struct {};
 type Hex = struct { value: Int };
 impl string::FromStr for Hex {
-    from_str: fn(input) {
+    def from_str = fn(input) {
         if input == "ff" {
             Ok({value: 255})
         } else {
             Err({message: "expected ff", value: input})
         }
-    },
+    };
 };
 @regex::parse_by(regex::compile("^(?P<hex>.+)$"))
 type Exact = struct { hex: Hex };

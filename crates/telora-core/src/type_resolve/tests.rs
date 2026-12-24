@@ -7,6 +7,7 @@ mod convergence;
 mod diagnostics;
 mod generics;
 mod inference;
+mod inherent_impl;
 mod properties;
 mod shapes;
 

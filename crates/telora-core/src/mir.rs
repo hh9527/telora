@@ -120,6 +120,19 @@ pub struct GenericInstance {
 }
 
 impl Mir {
+    pub fn is_inherent_member_symbol(&self, symbol: SymbolId) -> bool {
+        self.inherent_member_symbols.contains(&symbol)
+    }
+
+    pub fn is_global_symbol(&self, symbol: SymbolId) -> bool {
+        let def = &self.symbols[symbol.index()];
+        def.module.is_some_and(|module| {
+            def.scope.is_some()
+                && (def.scope == self.module_scopes[module.index()]
+                    || self.is_inherent_member_symbol(symbol))
+        })
+    }
+
     /// Stable instance identities paired with their solved records.
     pub fn generic_instances(&self) -> impl Iterator<Item = (GenericInstanceId, &GenericInstance)> {
         self.generic_instances
@@ -393,6 +406,16 @@ pub enum MemberSelection {
         index: u32,
         implementation: Option<SymbolId>,
     },
+    TraitMethod {
+        index: u32,
+        implementation: Option<SymbolId>,
+    },
+    InherentAssoc {
+        symbol: SymbolId,
+    },
+    InherentMethod {
+        symbol: SymbolId,
+    },
     Boolean(bool),
     RecordField,
     DictField,
@@ -461,6 +484,27 @@ impl BoundState {
     pub fn is_proven(self) -> bool {
         matches!(self, Self::Assumed(_) | Self::Implementation(_))
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct InherentMember {
+    pub name: String,
+    pub symbol: SymbolId,
+    pub node: HirId,
+    pub is_pub: bool,
+    pub is_native: bool,
+    pub method_params: Vec<SymbolId>,
+    pub is_receiver_method: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct InherentImplementation {
+    pub symbol: SymbolId,
+    pub module: ModuleId,
+    pub target_type: TypeId,
+    pub impl_params: Vec<SymbolId>,
+    pub requirements: Vec<(SymbolId, TypeId)>,
+    pub members: Vec<InherentMember>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +647,8 @@ pub enum Role {
     Part,
     Attribute,
     Template,
+    PublicMember,
+    PrivateMember,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Edge {
@@ -686,6 +732,7 @@ pub enum HirKind {
     TypeAscription,
     Binary(BinaryOperator),
     Field,
+    MethodTarget,
     FieldProjection,
     Index,
     TupleProjection(usize),
@@ -764,6 +811,9 @@ pub struct Mir {
     pub propagation_boundaries: Vec<Option<HirId>>,
     pub bound_requirements: Vec<BoundRequirement>,
     pub trait_implementations: Vec<TraitImplementation>,
+    pub inherent_implementations: Vec<InherentImplementation>,
+    pub inherent_member_symbols: std::collections::BTreeSet<SymbolId>,
+    pub trait_member_is_receiver: std::collections::BTreeMap<(SymbolId, String), bool>,
     pub auto_impl_traits: Vec<AutoImplTraitSpec>,
     pub auto_impl_attrs: Vec<AutoImplAttrSpec>,
     pub auto_impls: Vec<AutoImplRecord>,
@@ -802,6 +852,7 @@ impl Mir {
                 | HirKind::StaticPath(_)
                 | HirKind::PatternName(_)
                 | HirKind::Field
+                | HirKind::MethodTarget
         )
         .then(|| {
             let id = ResolveSlotId(

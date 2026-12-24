@@ -77,7 +77,7 @@ impl Solver<'_> {
             let reference = requirement.reference;
             if !matches!(
                 self.mir.member_selections[reference.index()],
-                Some(MemberSelection::TraitMember { .. })
+                Some(MemberSelection::TraitMember { .. } | MemberSelection::TraitMethod { .. })
             ) {
                 continue;
             }
@@ -275,7 +275,10 @@ impl Solver<'_> {
                         if position == 0
                             && matches!(
                                 self.mir.member_selections[node.index()],
-                                Some(MemberSelection::TraitMember { .. })
+                                Some(
+                                    MemberSelection::TraitMember { .. }
+                                        | MemberSelection::TraitMethod { .. }
+                                )
                             )
                             && evidence.auto_impl.is_none()
                             && let Some(symbol) = evidence.implementation
@@ -340,8 +343,16 @@ impl Solver<'_> {
             return None;
         }
         let slot = self.mir.hir[node.index()].resolution?;
-        let ResolveState::Bound(symbol) = self.mir.resolve_slots[slot.index()] else {
-            return None;
+        let symbol = match self.mir.resolve_slots[slot.index()] {
+            ResolveState::Bound(symbol) => symbol,
+            ResolveState::Member { .. } => match self.mir.member_selections[node.index()] {
+                Some(
+                    MemberSelection::InherentMethod { symbol }
+                    | MemberSelection::InherentAssoc { symbol },
+                ) => symbol,
+                _ => return None,
+            },
+            _ => return None,
         };
         let mut arguments = vec![];
         let mut complete = true;
@@ -375,7 +386,7 @@ impl Solver<'_> {
         let declaration = &self.mir.symbols[symbol.index()];
         if declaration
             .module
-            .is_some_and(|module| declaration.scope != self.mir.module_scopes[module.index()])
+            .is_some_and(|_| !self.mir.is_global_symbol(symbol))
         {
             // Local instances also close captured enclosing binders. Preserve
             // these substitutions in the static instance key, never in codegen.

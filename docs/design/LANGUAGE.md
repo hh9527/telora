@@ -666,21 +666,30 @@ Generalization 保留尚未解决的 callable 和数值 obligation；递归组�
 实例。所有实参必须在可执行 MIR seal 前闭合。真正的 `use` / `pub use` 传递声明身份，
 不等同于普通值 alias。
 
-### 6.4 静态 Trait 与约束
+### 6.4 静态 Trait、固有 Impl、方法调用与约束
 
-Trait 声明定义一个由 provider module 和稳定 local slot 标识的 nominal capability：
+`trait`、`impl Trait for Target` 与固有 `impl[(P...)] Target` 统一使用项/绑定容器语法
+（`decl` / `def` / `native` 加分号 `;`，保留块尾 `;`）：
 
 ```telora
 trait Display {
-    fmt: Fn(Self, Fmt) -> Fmt,
+    @meta::attr(Type) decl by: Fn(String);
+    decl fmt: Fn(Self, Fmt) -> Fmt;
 };
 
 impl Display for Endpoint {
-    fmt: fn(value, f) {
+    def fmt = fn(value, f) {
         let f = fmt::write_str(f, value.host);
         let f = fmt::write_str(f, ":");
         fmt::write_int(f, value.port)
-    },
+    };
+};
+
+impl(A) Box(A) {
+    pub def map: for(B) Fn(Self, Fn(A) -> B) -> Box(B) = fn(b, f) {
+        { value: f(b.value) }.ty!(Box(B))
+    };
+    pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
 };
 
 # 当前通过 Stage 0 `@meta::auto_impl` 生成 Display 实现，或使用 `@fmt::Display::by` 模板：
@@ -688,22 +697,42 @@ impl Display for Endpoint {
 type Endpoint = struct { host: String, port: Int };
 
 def render: for(T: Display) Fn(T) -> String = fn(value) {
-    fmt::render(Display::fmt(value, fmt::empty()))
+    fmt::render(value.fmt(fmt::empty()))
 };
 ```
 
-`Self` 只在 trait member contract 中绑定。`impl(T: Bound) Trait for Target` 的参数
-与约束属于该 impl 声明；`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
-Impl 是顶层静态声明，必须完整且精确地
-实现 member contract；调用使用 `Trait::member(value)`，不进行 receiver method lookup。
-泛型参数可用 `+` 声明多个约束。发布的 rank-1 `TypeScheme` 按 canonical `TraitId`
-保留约束，`use`、alias、`pub use` 和 recovery 均复用同一身份。
+- **Trait 与 `impl Trait for Target`**：Trait 由 provider module 与稳定 local slot 标识，
+  声明成员使用 `decl name: TypeScheme;`；仅受 `@meta::attr(...)` 装饰的标记型成员允许省略
+  类型注解（如 `@meta::attr(Type) decl order_by_itag;`）。`impl Trait for Target` 禁止写 `pub`，
+  可选的类型注解须与 `Self` 代入后的契约一致；`impl(T: Bound) Trait for Target` 的参数与约束
+  属于该 impl 声明，`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
+- **固有 `impl[(P...)] Target`**：`Self` 绑定为 `Target`，成员支持 `pub` 或模块私有，
+  以及在允许 `native` 的标准库模块中使用 `native`；所有固有成员必须显式写出 `: TypeScheme`。
+  `P...` 中每个类型参数都必须出现在 `Target` 中（禁止未约束类型参数，类似 E0207），且 `enum`
+  的固有成员名不得与该 `enum` 任何 variant 同名。
+- **Package 级孤儿原则与一致性（Coherence）**：固有 `impl Target` 须声明在拥有 `Target`
+  最外层类型构造器的 package 内；`impl Trait for Target` 须声明在拥有 `Trait` 或 `Target`
+  最外层类型构造器的 package 内。目标模式重叠的固有 `impl` 仅在成员名两两不相交时允许共存
+  （如 `impl(A) Array(A)` 与 `impl Array(String)`），同名重叠直接报静态错误。`impl Trait for Target`
+  继续拒绝重复精确 impl 与无优先级的重叠 blanket impl。
+- **方法调用 `a.f(...)` / `a.f@[T](...)` 与严格声明期 Receiver 资格**：值表达式上的
+  `a.f(args...)` 一律解析为静态方法调用，不存在向闭包字段的隐式回退；调用 struct/记录字段中
+  保存的闭包必须显式写成 `(a.f)(args...)`。成员是否具备 receiver 资格在声明阶段按首参类型与
+  `Self` 的定义等价性（仅展开类型别名、禁止合一收窄）固定，例如 `Fn(A) -> Self` 与
+  `Fn(Pair(B, A)) -> Int` 均不能作为 receiver 方法调用。
+- **无静默劫持与显式消歧**：解析 `a.f(...)` 时一次性收集全部可见且命中的固有方法与当前词法
+  作用域内可见的 `trait` 方法（含 `T: Bound` 刚性参数约束）；若同时命中固有方法与 `trait` 方法，
+  或命中多个 `trait` 方法，一律报编译期歧义错误，需显式使用 `Type::f(a, ...)`、`Trait::f(a, ...)`
+  或 `Trait(Type).f(a, ...)` 消歧。
+- **关联路径、两层泛型作用域与 `Trait(Type).member(...)` 共存**：固有成员支持 `Type::f(...)`
+  与 `Type(Args)::f@[T](...)`。`impl` 层泛型参数只能在类型构造器 `Type(Args)` 上指定或由上下文推断；
+  方法自身 `for(...)` 参数只能通过 `@[...]` 指定并执行精确 arity 校验（如 `Array::empty@[String]()`
+  报 arity 错误并提示 `Array(String)::empty()`）。在 `metadata == true`（`TypeConstructor::Meta` /
+  `TypeFunction`）位置上，`Trait(Type).member(...)` 与 `Enum(Args).Variant(...)` 语义完全保留，
+  不注入 receiver 值。
 
-编译器在泛型实例中记录已选 impl 和成员证据，codegen 生成对应函数调用。
-运行时不重新构建类型约束或搜索 impl，
-也没有 trait-object value kind。Coherence 拒绝重复的精确 impl 和无优先级的重叠
-blanket impl；精确 impl 优先于满足约束的 property blanket impl。orphan boundary
-要求 impl module 拥有 trait 或目标最外层 nominal constructor。
+编译器在泛型实例中记录已选 impl 和成员证据，codegen 生成对应静态直接调用或 evidence 分发。
+运行时不重新构建类型约束、不搜索 impl，也没有 trait-object value kind、vtable 或 autoref/autoderef。
 
 `Property(P)` 是内建约束：`T: Property(P)` 根据 provider 的返回类型证明精确的
 `Ty(T, P)` typed property 存在，无需先求出 property 值。它可以驱动 blanket impl，
@@ -712,8 +741,8 @@ blanket impl；精确 impl 优先于满足约束的 property blanket impl。orph
 Implementation selection 不读取 payload 内容。
 
 当前不存在 higher-rank type、用户定义或通用 subtyping、trait object、interface、
-associated type、default member、specialization、trait inheritance 或 higher-kinded
-type。
+associated type、default member、specialization、trait inheritance、autoref/autoderef、
+bound method tear-off 或 higher-kinded type。
 
 ## 7. 类型元数据
 
@@ -1537,8 +1566,8 @@ property 等其他需求根用 node/module 标识且 symbol/name 为 null。ID �
 
 ```telora
 trait TransformService {
-    init: Fn(Context) -> Self,
-    transform: Fn(Self, Value) -> Value,
+    decl init: Fn(Context) -> Self;
+    decl transform: Fn(Self, Value) -> Value;
 };
 ```
 

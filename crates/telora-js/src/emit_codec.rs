@@ -220,7 +220,11 @@ impl Emitter<'_> {
         }
         let attrs = self.codec_attrs(ty);
         if attrs.decode_by_parse {
-            return Err("telora-js: decode_by_parse codec is not yet supported".into());
+            let parse_fn = self.ensure_parser(ty)?;
+            return Ok(format!(
+                "  if (typeof j !== \"string\") return {{ ok: false, error: path + \": expected String\" }};\n\
+                 \x20 return {parse_fn}(j, path);"
+            ));
         }
         let info = self.layout.info(ty).clone();
         Ok(match info.kind {
@@ -454,7 +458,7 @@ impl Emitter<'_> {
         })
     }
 
-    fn build_decode_check_snippet(
+    pub(crate) fn build_decode_check_snippet(
         &mut self,
         owner: TypeId,
         site: PropertySite,

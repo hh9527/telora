@@ -47,8 +47,8 @@ type Req = struct {
 type EchoService = struct {};
 
 impl service::TransformService for EchoService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) {
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) {
         let req = codec::decode@[Req](input).unwrap!();
         let view: PublicUser = {
             id: UserId(req.id),
@@ -74,7 +74,7 @@ impl service::TransformService for EchoService {
             name: rows[0].name,
             ts,
         }.ty!(Out))
-    },
+    };
 };
 
 type Out = struct {

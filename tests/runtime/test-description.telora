@@ -10,8 +10,8 @@ pub def fixtures: test::Test = test::with_fixtures(["missing.json", "missing.jso
 pub def answer: Value = encode([eq::equal(passing, passing), !eq::equal(failing, test::should_fail(fn() {42}))]);
 type LegacyService = struct {};
 impl entry::TransformService for LegacyService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { answer },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { answer };
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };

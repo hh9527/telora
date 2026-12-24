@@ -1,5 +1,5 @@
-trait Display { display: Fn(Self) -> String };
+trait Display { decl display: Fn(Self) -> String; };
 type Endpoint = struct {host: String};
-impl Display for Endpoint { display: fn(value) { value.host } };
-impl Display for Endpoint { display: fn(value) { value.host } };
+impl Display for Endpoint { def display = fn(value) { value.host }; };
+impl Display for Endpoint { def display = fn(value) { value.host }; };
 pub use self::{Display, Endpoint};

@@ -8,7 +8,7 @@ use std::value::{ Value };
 @fmt::Display::by("{host}:{port}")
 type Endpoint = struct {host: String, port: Int};
 impl string::FromStr for Endpoint {
-    from_str: fn(input) {
+    def from_str = fn(input) {
         let parts = string::split(input, ":");
         match array::get(parts, 0) {
             Some(host) => match array::get(parts, 1) {
@@ -20,7 +20,7 @@ impl string::FromStr for Endpoint {
             },
             None => Err({message: "missing host", value: input}),
         }
-    },
+    };
 };
 pub def inspect: Fn() -> Value = fn() {
     let endpoint: Endpoint = {host: "localhost",port: 8080};

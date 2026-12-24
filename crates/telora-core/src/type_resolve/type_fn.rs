@@ -84,7 +84,10 @@ impl Solver<'_> {
         if let Some(sym) = self.resolve_bound_symbol(node) {
             return Some(self.canonical_sym(sym));
         }
-        if matches!(self.mir.hir[node.index()].kind, HirKind::Field) {
+        if matches!(
+            self.mir.hir[node.index()].kind,
+            HirKind::Field | HirKind::MethodTarget
+        ) {
             let receiver = self.child(node, Role::Receiver)?;
             let name_node = self.child(node, Role::Name)?;
             let HirKind::Name(field_name) = &self.mir.hir[name_node.index()].kind else {

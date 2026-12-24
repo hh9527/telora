@@ -6,11 +6,11 @@ use self::facade::{
     renderer as imported_renderer,
 };
 
-trait Render { render: Fn(Self) -> String };
+trait Render { decl render: Fn(Self) -> String; };
 # Keep interpolation inside impls: an ordinary def can mask missing evidence.
-impl Render for Int { render: fn(value) { `int=\{value}` } };
+impl Render for Int { def render = fn(value) { `int=\{value}` }; };
 type Plain = struct {text: String};
-impl Render for Plain { render: fn(value) { value.text } };
+impl Render for Plain { def render = fn(value) { value.text }; };
 
 def render: for(T: Render) Fn(T) -> String = fn(value) {
     Render::render(value)

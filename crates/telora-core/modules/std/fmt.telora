@@ -23,15 +23,15 @@ native prepare: Fn(String) -> (Array(String), Array(String));
 @meta::auto_impl("std/_meta/fmt:expand")
 @meta::auto_impl_params(meta::ParamMode::Inherit)
 trait Display {
-    @meta::attr(Type) by: Fn(String),
-    fmt: Fn(Self, Fmt) -> Fmt,
+    @meta::attr(Type) decl by: Fn(String);
+    decl fmt: Fn(Self, Fmt) -> Fmt;
 };
 
-impl Display for String { fmt: fn(value, f) { write_str(f, value) } };
-impl Display for Int { fmt: fn(value, f) { write_int(f, value) } };
-impl Display for Float { fmt: fn(value, f) { write_float(f, value) } };
+impl Display for String { def fmt = fn(value, f) { write_str(f, value) }; };
+impl Display for Int { def fmt = fn(value, f) { write_int(f, value) }; };
+impl Display for Float { def fmt = fn(value, f) { write_float(f, value) }; };
 impl Display for Bool {
-    fmt: fn(value, f) { write_str(f, if value { "True" } else { "False" }) }
+    def fmt = fn(value, f) { write_str(f, if value { "True" } else { "False" }) };
 };
 
 def format: for(A: Display) Fn(A, Fmt) -> Fmt = fn(value, f) {
@@ -42,6 +42,17 @@ def display: for(A: Display) Fn(A) -> Fmt = fn(value) {
 };
 def to_string: for(A: Display) Fn(A) -> String = fn(value) {
     render(Display::fmt(value, empty()))
+};
+
+impl Fmt {
+    pub def empty: Fn() -> Self = fn() { empty() };
+    pub def write_str: Fn(Self, String) -> Self = fn(f, s) { write_str(f, s) };
+    pub def write_int: Fn(Self, Int) -> Self = fn(f, n) { write_int(f, n) };
+    pub def write_float: Fn(Self, Float) -> Self = fn(f, x) { write_float(f, x) };
+    pub def encode_json_string: Fn(Self, String) -> Self = fn(f, s) { encode_json_string(f, s) };
+    pub def encode_json_float: Fn(Self, Float) -> Self = fn(f, x) { encode_json_float(f, x) };
+    pub def write_fmt: Fn(Self, Self) -> Self = fn(f, other) { write_fmt(f, other) };
+    pub def render: Fn(Self) -> String = fn(f) { render(f) };
 };
 
 pub use self::{ Display, Fmt, empty, prepare, write_str, write_int, write_float,

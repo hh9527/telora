@@ -10,8 +10,8 @@ pub def answer: Value = encode((
 ));
 type LegacyService = struct {};
 impl entry::TransformService for LegacyService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) { answer },
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) { answer };
 };
 @entry::ServiceCollection
 pub type MainService = struct { @entry::ServiceCollection::slot("transform") service: LegacyService };

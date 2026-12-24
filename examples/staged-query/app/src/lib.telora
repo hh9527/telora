@@ -32,8 +32,8 @@ type Out = struct {
 type QueryService = struct {};
 
 impl service::TransformService for QueryService {
-    init: fn(ctx) { {}.ty!(Self) },
-    transform: fn(self, input) {
+    def init = fn(ctx) { {}.ty!(Self) };
+    def transform = fn(self, input) {
         let req = codec::decode@[Req](input).unwrap!();
         let db: Array(User) = [
             { id: UserId("u1"), name: "Alice", age: 17, created_at: DateTimeUtc(100), secret_hash: "s1" },
@@ -52,7 +52,7 @@ impl service::TransformService for QueryService {
             { id: uid, name: row.name, created_at_ms: ts }.ty!(QueryRow)
         });
         codec::encode({ rows }.ty!(Out))
-    },
+    };
 };
 
 @service::ServiceCollection

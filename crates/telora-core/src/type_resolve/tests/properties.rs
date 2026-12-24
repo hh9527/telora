@@ -397,19 +397,19 @@ fn service_collection_entry_uses_instantiated_field_types() {
 fn trait_evidence_rejects_missing_cycles_overlap_and_wrong_member_signatures() {
     for (source, message) in [
         (
-            "trait Show { show: Fn(Self) -> String }; pub def answer: String = Show.show(1);",
+            "trait Show { decl show: Fn(Self) -> String; }; pub def answer: String = Show.show(1);",
             "no static evidence",
         ),
         (
-            "trait Show { show: Fn(Self) -> String }; impl(T: Show) Show for T { show: fn(x) { \"cycle\" } }; pub def answer: String = Show.show(1);",
+            "trait Show { decl show: Fn(Self) -> String; }; impl(T: Show) Show for T { def show = fn(x) { \"cycle\" }; }; pub def answer: String = Show.show(1);",
             "no static evidence",
         ),
         (
-            "trait Show { show: Fn(Self) -> String }; impl(T) Show for T { show: fn(x) { \"all\" } }; impl Show for Int { show: fn(x) { \"int\" } }; pub use self::{ Show };",
+            "trait Show { decl show: Fn(Self) -> String; }; impl(T) Show for T { def show = fn(x) { \"all\" }; }; impl Show for Int { def show = fn(x) { \"int\" }; }; pub use self::{ Show };",
             "overlapping trait implementations",
         ),
         (
-            "trait Show { show: Fn(Self) -> String }; impl Show for Int { show: fn(x) { 42 } }; pub use self::{ Show };",
+            "trait Show { decl show: Fn(Self) -> String; }; impl Show for Int { def show = fn(x) { 42 }; }; pub use self::{ Show };",
             "type mismatch",
         ),
     ] {
@@ -435,16 +435,16 @@ fn codec_text_bridge_is_selected_by_property_and_requires_its_trait_capabilities
         @fmt::Display::by("{value}")
         type Textual = struct { value: Int };
         impl string::FromStr for Textual {
-            from_str: fn(input) { Ok({value: 1}.ty!(Textual)) },
+            def from_str = fn(input) { Ok({value: 1}.ty!(Textual)) };
         };
         @string::decode_by_parse
         @string::encode_by_display
         type Explicit = struct { value: Int };
         impl codec::Decode for Explicit {
-            decode: fn(value) { Ok({value: 3}.ty!(Explicit)) },
+            def decode = fn(value) { Ok({value: 3}.ty!(Explicit)) };
         };
         impl codec::Encode for Explicit {
-            encode: fn(value) { Value::Int(value.value) },
+            def encode = fn(value) { Value::Int(value.value) };
         };
         type Plain = struct { value: Int };
         pub def textual: Value = codec::encode({value: 1}.ty!(Textual));
