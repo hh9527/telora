@@ -639,3 +639,115 @@ pub def answer: (Bytes, Bytes, String, String, String, Option(String), Option(St
     let bin = stmt.expr().expect("Expr").first_child_as::<BinaryExpr>().expect("BinaryExpr");
     assert_eq!(bin.op().as_deref(), Some("+"));
 }
+
+#[test]
+fn dispatch_tables_and_ambiguous_choice_parity() {
+    let source = r#"
+use std::lexer as lex;
+use std::parser as par;
+
+def bs_alpha: lex::ByteSet = lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122));
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_alnum: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+
+def g: par::CompiledGrammar = par::compile_grammar({
+    name: "dispatch_test",
+    modes: ["Normal", "Alt"],
+    tokens: ["Space", "Semi", "LParen", "RParen", "Plus", "Bang", "Colon", "Ident", "Int", "AltWord", "Error"],
+    error_token: "Error",
+    trivia: ["Space"],
+    nodes: ["Root", "ErrorNode", "Item", "Expr", "Call", "AltItem", "Unary", "Binary", "PostBang"],
+    root_node: "Root",
+    error_node: "ErrorNode",
+    lex_rules: [
+        par::lex_rule("Space", lex::plus(lex::byte(32))),
+        par::lex_rule("Semi", lex::lit(";")),
+        par::lex_rule("LParen", lex::lit("(")),
+        par::lex_rule("RParen", lex::lit(")")),
+        par::lex_rule("Plus", lex::lit("+")),
+        par::lex_rule("Bang", lex::lit("!")),
+        par::lex_rule("Colon", lex::lit(":")),
+        par::lex_rule("Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
+        par::lex_rule("Int", lex::plus(lex::class_of(bs_digit))),
+        par::lex_rule_in("Alt", "Space", lex::plus(lex::byte(32))),
+        par::lex_rule_in("Alt", "Colon", lex::lit(":")),
+        par::lex_rule_in("Alt", "AltWord", lex::plus(lex::class_of(bs_alpha))),
+    ],
+    parser_rules: [
+        par::n_rule("Root", par::n_many(par::n_ref("Item"))),
+        par::n_rule("Item", par::n_seq([
+            par::n_choice([
+                par::n_with_mode("Alt", par::n_node("AltItem", par::n_seq([par::n_tok("Colon"), par::n_tok("AltWord")]))),
+                par::n_node("Call", par::n_seq([par::n_tok("Ident"), par::n_opt(par::n_delimited("LParen", par::n_ref("Expr"), "RParen"))])),
+                par::n_ref("Expr"),
+            ]),
+            par::n_opt(par::n_tok("Semi")),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([
+                par::n_tok("Int"),
+                par::n_delimited("LParen", par::n_ref("Expr"), "RParen"),
+            ]),
+            prefix: [par::n_prefix(30, "Bang", "Unary")],
+            infix: [par::n_infix_left(10, "Plus", "Binary")],
+            postfix: [par::n_postfix(40, par::n_tok("Bang"), "PostBang")],
+        })),
+    ],
+});
+
+pub def answer: (Bytes, Bytes, (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int))), String) = {
+    let src = "foo(1 + !2!) bar; :hi 3! + 4;";
+    let out = par::parse_grammar_output(g, src);
+    let rec = lex::reconstruct_raw(g.lexer, out.tokens, out.dynamic_texts);
+    (par::grammar_tlx2(g), par::grammar_tpx1(g), (out.events, out.tokens, out.dynamic_texts, out.errors), rec)
+};
+"#;
+
+    let res = eval_val(source);
+    let GcValue::Tuple(fields) = &res else { panic!("expected tuple, got {res:?}"); };
+    let GcValue::Bytes(lt_bytes) = &fields[0] else { panic!("expected TLX2 bytes"); };
+    let GcValue::Bytes(pt_bytes) = &fields[1] else { panic!("expected TPX1 bytes"); };
+    let wasm_out = decode_gc_parse_output(&fields[2]);
+    let GcValue::String(wasm_rec) = &fields[3] else { panic!("expected reconstructed string"); };
+    let sample = "foo(1 + !2!) bar; :hi 3! + 4;";
+    assert_eq!(wasm_rec, sample);
+    assert!(wasm_out.3.is_empty(), "unexpected errors: {:?}", wasm_out.3);
+
+    // Verify TPX1 dispatch flags were attached by compile-time FIRST analysis.
+    let rust_lt = DfaTable::parse(lt_bytes).expect("parse TLX2");
+    let rust_pt = ParserTable::parse(pt_bytes).expect("parse TPX1");
+    let choice_nodes: Vec<_> = rust_pt.nodes.iter().filter(|n| n.op == 5).collect();
+    assert!(!choice_nodes.is_empty() && choice_nodes.iter().all(|n| (n.flags & 1) != 0),
+        "expected Choice nodes to have FIRST dispatch table flag: {choice_nodes:?}");
+    let mut saw_direct = false;
+    let mut saw_ambig = false;
+    for cn in &choice_nodes {
+        let off = cn.b as usize + cn.c as usize;
+        for &entry in &rust_pt.pool[off..off + rust_pt.tok_count] {
+            if entry >= 0x8000_0000 {
+                saw_ambig = true;
+            } else if entry >= 1 && (entry as usize) <= cn.c as usize {
+                saw_direct = true;
+            }
+        }
+    }
+    assert!(saw_direct, "expected at least one direct Choice dispatch entry");
+    assert!(saw_ambig, "expected at least one ambiguous (bit-31) Choice dispatch entry from WithMode");
+    let pratt_nodes: Vec<_> = rust_pt.nodes.iter().filter(|n| n.op == 10).collect();
+    assert!(!pratt_nodes.is_empty() && pratt_nodes.iter().all(|n| (n.flags & 1) != 0),
+        "expected Pratt nodes to have LUT dispatch flag: {pratt_nodes:?}");
+    let opt_nodes: Vec<_> = rust_pt.nodes.iter().filter(|n| n.op == 6).collect();
+    assert!(opt_nodes.iter().any(|n| (n.flags & 2) != 0),
+        "expected single-token Opt node to have FIRST guard flag: {opt_nodes:?}");
+
+    // 3-way parity: Rust === WasmGC === JS
+    let r = telora_core::parser_rt::parse_source(&rust_lt, &rust_pt, sample, 0, 10);
+    let rust_out = (r.events, r.tokens, r.dynamic_texts, r.errors);
+    assert_eq!(wasm_out, rust_out, "WasmGC vs Rust mismatch");
+
+    let js_val = run_js_answer(source);
+    let js_arr = js_val.as_array().expect("js tuple array");
+    let js_out = decode_js_parse_output(&js_arr[2]);
+    assert_eq!(js_out, rust_out, "JS vs Rust mismatch");
+    assert_eq!(js_arr[3].as_str().unwrap(), sample);
+}

@@ -23,7 +23,8 @@ pub const TY_HANDLE: u32 = 8; // (struct i64 i32)
 pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
 pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
 pub const TY_JSON_BUF: u32 = 11; // (struct (mut (ref $Bytes)) (mut i32))
-pub const REC_BASE: u32 = 12;
+pub const TY_I32_ARR: u32 = 12; // (array (mut i32))
+pub const REC_BASE: u32 = 13;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataModuleInfo {
@@ -987,6 +988,8 @@ impl TypeRegistry {
             f_mut(ref_concrete(false, TY_BYTES)),
             f_mut(ValType::I32),
         ]);
+        // 12: $I32Arr = (array (mut i32))
+        types.ty().array(&StorageType::Val(ValType::I32), true);
 
         if !self.rec_types.is_empty() {
             types.ty().rec(self.rec_types.iter().cloned());

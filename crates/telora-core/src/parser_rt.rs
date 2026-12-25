@@ -554,6 +554,7 @@ enum Frame {
     Many {
         child_node: u32,
         cp_idx: usize,
+        guard_tok: i32,
     },
     SepBy {
         elem_node: u32,
@@ -670,22 +671,48 @@ pub fn parse_source(
     let mut override_mode: i32 = -1;
     let mut res_ok = false;
     let mut res_committed = false;
+    let mut peek_tok_pos: usize = usize::MAX;
+    let mut peek_ov_mode: i32 = -2;
+    let mut peek_kind: i32 = -1;
+    let mut peek_nt_idx: usize = 0;
 
     // Helper closures implemented as inline macros/blocks for zero borrow fights.
     macro_rules! peek_non_trivia {
         () => {{
-            let mut idx = tok_pos;
-            let mut found = -1i32;
-            while lex.ensure(idx, override_mode) {
-                let k = lex.tokens[idx].0;
-                if parser.is_trivia(k) {
-                    idx += 1;
-                } else {
-                    found = k as i32;
-                    break;
+            if tok_pos == peek_tok_pos && override_mode == peek_ov_mode {
+                (peek_nt_idx, peek_kind)
+            } else {
+                let mut idx = tok_pos;
+                let mut found = -1i32;
+                while lex.ensure(idx, override_mode) {
+                    let k = lex.tokens[idx].0;
+                    if parser.is_trivia(k) {
+                        idx += 1;
+                    } else {
+                        found = k as i32;
+                        break;
+                    }
                 }
+                peek_tok_pos = tok_pos;
+                peek_ov_mode = override_mode;
+                peek_kind = found;
+                peek_nt_idx = idx;
+                (idx, found)
             }
-            (idx, found)
+        }};
+    }
+
+    macro_rules! consume_peeked {
+        () => {{
+            while tok_pos <= peek_nt_idx {
+                raw_events.push(RawEvent {
+                    kind: EV_TOKEN,
+                    payload: tok_pos as u32,
+                    fwd_parent: -1,
+                });
+                tok_pos += 1;
+            }
+            peek_tok_pos = usize::MAX;
         }};
     }
 
@@ -704,6 +731,7 @@ pub fn parse_source(
                     break;
                 }
             }
+            peek_tok_pos = usize::MAX;
         }};
     }
 
@@ -711,13 +739,7 @@ pub fn parse_source(
         ($expected:expr) => {{
             let (_idx, pk) = peek_non_trivia!();
             if pk == ($expected as i32) {
-                flush_trivia!();
-                raw_events.push(RawEvent {
-                    kind: EV_TOKEN,
-                    payload: tok_pos as u32,
-                    fwd_parent: -1,
-                });
-                tok_pos += 1;
+                consume_peeked!();
                 true
             } else {
                 false
@@ -733,57 +755,106 @@ pub fn parse_source(
             let inf_len = parser.pool[desc + 3] as usize;
             let post_off = parser.pool[desc + 4] as usize;
             let post_len = parser.pool[desc + 5] as usize;
+            let has_lut = (node.flags & 1) != 0;
+            let start_post: usize = $start_post_idx;
+            let (_idx, pk) = peek_non_trivia!();
 
             let mut launched_post = false;
-            for pi in $start_post_idx..post_len {
-                let base = post_off + pi * 3;
-                let bp = parser.pool[base];
-                if bp >= $min_bp {
-                    let pat_node = parser.pool[base + 1];
-                    let pf_rule = parser.pool[base + 2];
-                    let pf_cp_idx = cps.len();
-                    cps.push(Cp {
-                        tok_pos,
-                        ev_len: raw_events.len(),
-                        err_len: errors.len(),
-                        committed: false,
-                        extra: tok_pos,
-                    });
-                    frames.push(Frame::PrattPostTry {
-                        node_id: $node_id,
-                        min_bp: $min_bp,
-                        post_idx: pi,
-                        pf_rule,
-                        pf_cp_idx,
-                        cp_idx: $cp_idx,
-                    });
-                    frames.push(Frame::Enter { node_id: pat_node });
-                    launched_post = true;
-                    break;
+            if post_len > 0 {
+                let (scan_start, scan_end) = if has_lut {
+                    if pk < 0 || (pk as usize) >= parser.tok_count {
+                        if (node.flags & 2) != 0 {
+                            (start_post, post_len)
+                        } else {
+                            (post_len, post_len)
+                        }
+                    } else {
+                        let post_lut_off = parser.pool[desc + 8] as usize;
+                        let pv = parser.pool[post_lut_off + pk as usize];
+                        if pv == 0 {
+                            (post_len, post_len)
+                        } else if (pv & 0x8000_0000) == 0 {
+                            let pi = (pv - 1) as usize;
+                            if pi >= start_post {
+                                (pi, pi + 1)
+                            } else {
+                                (post_len, post_len)
+                            }
+                        } else {
+                            let first_pi = (pv & 0x7FFF_FFFF) as usize;
+                            (start_post.max(first_pi), post_len)
+                        }
+                    }
+                } else {
+                    (start_post, post_len)
+                };
+                for pi in scan_start..scan_end {
+                    let base = post_off + pi * 3;
+                    let bp = parser.pool[base];
+                    if bp >= $min_bp {
+                        let pat_node = parser.pool[base + 1];
+                        let pf_rule = parser.pool[base + 2];
+                        let pf_cp_idx = cps.len();
+                        cps.push(Cp {
+                            tok_pos,
+                            ev_len: raw_events.len(),
+                            err_len: errors.len(),
+                            committed: false,
+                            extra: tok_pos,
+                        });
+                        frames.push(Frame::PrattPostTry {
+                            node_id: $node_id,
+                            min_bp: $min_bp,
+                            post_idx: pi,
+                            pf_rule,
+                            pf_cp_idx,
+                            cp_idx: $cp_idx,
+                        });
+                        frames.push(Frame::Enter { node_id: pat_node });
+                        launched_post = true;
+                        break;
+                    }
                 }
             }
             if !launched_post {
-                let (_idx, pk) = peek_non_trivia!();
                 let mut matched_inf: Option<(u32, u32, u32)> = None;
-                if pk >= 0 {
-                    for ii in 0..inf_len {
-                        let base = inf_off + ii * 4;
-                        let bp = parser.pool[base];
-                        if bp >= $min_bp && parser.pool[base + 2] as i32 == pk {
-                            matched_inf =
-                                Some((bp, parser.pool[base + 1], parser.pool[base + 3]));
-                            break;
+                if pk >= 0 && inf_len > 0 {
+                    if has_lut && (pk as usize) < parser.tok_count {
+                        let inf_lut_off = parser.pool[desc + 7] as usize;
+                        let iv = parser.pool[inf_lut_off + pk as usize];
+                        if iv != 0 && (iv & 0x8000_0000) == 0 {
+                            let ii = (iv - 1) as usize;
+                            let base = inf_off + ii * 4;
+                            let bp = parser.pool[base];
+                            if bp >= $min_bp {
+                                matched_inf =
+                                    Some((bp, parser.pool[base + 1], parser.pool[base + 3]));
+                            }
+                        } else if (iv & 0x8000_0000) != 0 {
+                            for ii in 0..inf_len {
+                                let base = inf_off + ii * 4;
+                                let bp = parser.pool[base];
+                                if bp >= $min_bp && parser.pool[base + 2] as i32 == pk {
+                                    matched_inf =
+                                        Some((bp, parser.pool[base + 1], parser.pool[base + 3]));
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for ii in 0..inf_len {
+                            let base = inf_off + ii * 4;
+                            let bp = parser.pool[base];
+                            if bp >= $min_bp && parser.pool[base + 2] as i32 == pk {
+                                matched_inf =
+                                    Some((bp, parser.pool[base + 1], parser.pool[base + 3]));
+                                break;
+                            }
                         }
                     }
                 }
                 if let Some((bp, right_assoc, inf_rule)) = matched_inf {
-                    flush_trivia!();
-                    raw_events.push(RawEvent {
-                        kind: EV_TOKEN,
-                        payload: tok_pos as u32,
-                        fwd_parent: -1,
-                    });
-                    tok_pos += 1;
+                    consume_peeked!();
                     let next_bp = if right_assoc != 0 { bp } else { bp + 1 };
                     frames.push(Frame::PrattAfterInfix {
                         node_id: $node_id,
@@ -918,6 +989,103 @@ pub fn parse_source(
                             res_committed = false;
                         } else {
                             let pool_off = node.b as usize;
+                            if (node.flags & 1) != 0 {
+                                let (_idx, pk) = peek_non_trivia!();
+                                if pk < 0 || (pk as usize) >= parser.tok_count {
+                                    if (node.flags & 2) != 0 {
+                                        let first_bi = node.a as usize;
+                                        let cp_idx = cps.len();
+                                        cps.push(Cp {
+                                            tok_pos,
+                                            ev_len: raw_events.len(),
+                                            err_len: errors.len(),
+                                            committed: false,
+                                            extra: 0,
+                                        });
+                                        frames.push(Frame::Choice {
+                                            pool_off,
+                                            next_idx: first_bi + 1,
+                                            count,
+                                            cp_idx,
+                                        });
+                                        frames.push(Frame::Enter {
+                                            node_id: parser.pool[pool_off + first_bi],
+                                        });
+                                    } else {
+                                        res_ok = false;
+                                        res_committed = false;
+                                    }
+                                } else {
+                                    let dv = parser.pool[pool_off + count + pk as usize];
+                                    if dv == 0 {
+                                        res_ok = false;
+                                        res_committed = false;
+                                    } else if (dv & 0x8000_0000) == 0 {
+                                        let bi = (dv - 1) as usize;
+                                        frames.push(Frame::Enter {
+                                            node_id: parser.pool[pool_off + bi],
+                                        });
+                                    } else {
+                                        let first_bi = (dv & 0x7FFF_FFFF) as usize;
+                                        let cp_idx = cps.len();
+                                        cps.push(Cp {
+                                            tok_pos,
+                                            ev_len: raw_events.len(),
+                                            err_len: errors.len(),
+                                            committed: false,
+                                            extra: 0,
+                                        });
+                                        frames.push(Frame::Choice {
+                                            pool_off,
+                                            next_idx: first_bi + 1,
+                                            count,
+                                            cp_idx,
+                                        });
+                                        frames.push(Frame::Enter {
+                                            node_id: parser.pool[pool_off + first_bi],
+                                        });
+                                    }
+                                }
+                            } else {
+                                let cp_idx = cps.len();
+                                cps.push(Cp {
+                                    tok_pos,
+                                    ev_len: raw_events.len(),
+                                    err_len: errors.len(),
+                                    committed: false,
+                                    extra: 0,
+                                });
+                                frames.push(Frame::Choice {
+                                    pool_off,
+                                    next_idx: 1,
+                                    count,
+                                    cp_idx,
+                                });
+                                frames.push(Frame::Enter {
+                                    node_id: parser.pool[pool_off],
+                                });
+                            }
+                        }
+                    }
+                    POP_OPT => {
+                        if (node.flags & 2) != 0 {
+                            let (_idx, pk) = peek_non_trivia!();
+                            if pk != node.a as i32 {
+                                res_ok = true;
+                                res_committed = false;
+                            } else {
+                                let cp_idx = cps.len();
+                                cps.push(Cp {
+                                    tok_pos,
+                                    ev_len: raw_events.len(),
+                                    err_len: errors.len(),
+                                    committed: false,
+                                    extra: 0,
+                                });
+                                frames.push(Frame::Opt { cp_idx });
+                                frames.push(Frame::Enter { node_id: node.b });
+                            }
+                        } else {
                             let cp_idx = cps.len();
                             cps.push(Cp {
                                 tok_pos,
@@ -926,43 +1094,53 @@ pub fn parse_source(
                                 committed: false,
                                 extra: 0,
                             });
-                            frames.push(Frame::Choice {
-                                pool_off,
-                                next_idx: 1,
-                                count,
-                                cp_idx,
-                            });
-                            frames.push(Frame::Enter {
-                                node_id: parser.pool[pool_off],
-                            });
+                            frames.push(Frame::Opt { cp_idx });
+                            frames.push(Frame::Enter { node_id: node.b });
                         }
                     }
-                    POP_OPT => {
-                        let cp_idx = cps.len();
-                        cps.push(Cp {
-                            tok_pos,
-                            ev_len: raw_events.len(),
-                            err_len: errors.len(),
-                            committed: false,
-                            extra: 0,
-                        });
-                        frames.push(Frame::Opt { cp_idx });
-                        frames.push(Frame::Enter { node_id: node.b });
-                    }
                     POP_MANY => {
-                        let cp_idx = cps.len();
-                        cps.push(Cp {
-                            tok_pos,
-                            ev_len: raw_events.len(),
-                            err_len: errors.len(),
-                            committed: false,
-                            extra: tok_pos,
-                        });
-                        frames.push(Frame::Many {
-                            child_node: node.b,
-                            cp_idx,
-                        });
-                        frames.push(Frame::Enter { node_id: node.b });
+                        let guard_tok = if (node.flags & 2) != 0 {
+                            node.a as i32
+                        } else {
+                            -1
+                        };
+                        if guard_tok >= 0 {
+                            let (_idx, pk) = peek_non_trivia!();
+                            if pk != guard_tok {
+                                res_ok = true;
+                                res_committed = false;
+                            } else {
+                                let cp_idx = cps.len();
+                                cps.push(Cp {
+                                    tok_pos,
+                                    ev_len: raw_events.len(),
+                                    err_len: errors.len(),
+                                    committed: false,
+                                    extra: tok_pos,
+                                });
+                                frames.push(Frame::Many {
+                                    child_node: node.b,
+                                    cp_idx,
+                                    guard_tok,
+                                });
+                                frames.push(Frame::Enter { node_id: node.b });
+                            }
+                        } else {
+                            let cp_idx = cps.len();
+                            cps.push(Cp {
+                                tok_pos,
+                                ev_len: raw_events.len(),
+                                err_len: errors.len(),
+                                committed: false,
+                                extra: tok_pos,
+                            });
+                            frames.push(Frame::Many {
+                                child_node: node.b,
+                                cp_idx,
+                                guard_tok: -1,
+                            });
+                            frames.push(Frame::Enter { node_id: node.b });
+                        }
                     }
                     POP_SEP_BY => {
                         let cp_idx = cps.len();
@@ -1011,26 +1189,42 @@ pub fn parse_source(
                             committed: false,
                             extra: placeholder,
                         });
-                        let (_idx, pk) = peek_non_trivia!();
                         let mut matched_pre: Option<(u32, u32)> = None;
-                        if pk >= 0 {
-                            for pi in 0..pre_len {
-                                let base = pre_off + pi * 3;
-                                if parser.pool[base + 1] as i32 == pk {
-                                    matched_pre =
-                                        Some((parser.pool[base], parser.pool[base + 2]));
-                                    break;
+                        if pre_len > 0 {
+                            let (_idx, pk) = peek_non_trivia!();
+                            if pk >= 0 {
+                                if (node.flags & 1) != 0 && (pk as usize) < parser.tok_count {
+                                    let pre_lut_off = parser.pool[desc + 6] as usize;
+                                    let pv = parser.pool[pre_lut_off + pk as usize];
+                                    if pv != 0 && (pv & 0x8000_0000) == 0 {
+                                        let pi = (pv - 1) as usize;
+                                        let base = pre_off + pi * 3;
+                                        matched_pre =
+                                            Some((parser.pool[base], parser.pool[base + 2]));
+                                    } else if (pv & 0x8000_0000) != 0 {
+                                        for pi in 0..pre_len {
+                                            let base = pre_off + pi * 3;
+                                            if parser.pool[base + 1] as i32 == pk {
+                                                matched_pre =
+                                                    Some((parser.pool[base], parser.pool[base + 2]));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for pi in 0..pre_len {
+                                        let base = pre_off + pi * 3;
+                                        if parser.pool[base + 1] as i32 == pk {
+                                            matched_pre =
+                                                Some((parser.pool[base], parser.pool[base + 2]));
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                         if let Some((bp, pre_rule)) = matched_pre {
-                            flush_trivia!();
-                            raw_events.push(RawEvent {
-                                kind: EV_TOKEN,
-                                payload: tok_pos as u32,
-                                fwd_parent: -1,
-                            });
-                            tok_pos += 1;
+                            consume_peeked!();
                             frames.push(Frame::PrattAfterPre {
                                 node_id,
                                 min_bp,
@@ -1061,6 +1255,7 @@ pub fn parse_source(
                             prev_mode: override_mode,
                         });
                         override_mode = node.a as i32;
+                        peek_tok_pos = usize::MAX;
                         frames.push(Frame::Enter { node_id: node.b });
                     }
                     _ => {
@@ -1082,6 +1277,7 @@ pub fn parse_source(
                     tok_pos = cp.tok_pos;
                     raw_events.truncate(cp.ev_len);
                     errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
                 }
             }
             Frame::Seq {
@@ -1114,6 +1310,7 @@ pub fn parse_source(
                         tok_pos = cp.tok_pos;
                         raw_events.truncate(cp.ev_len);
                         errors.truncate(cp.err_len);
+                        peek_tok_pos = usize::MAX;
                     }
                     cps.truncate(cp_idx);
                     res_ok = false;
@@ -1133,6 +1330,7 @@ pub fn parse_source(
                     tok_pos = cp.tok_pos;
                     raw_events.truncate(cp.ev_len);
                     errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
                     if next_idx < count {
                         frames.push(Frame::Choice {
                             pool_off,
@@ -1156,22 +1354,43 @@ pub fn parse_source(
                     tok_pos = cp.tok_pos;
                     raw_events.truncate(cp.ev_len);
                     errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
                     res_ok = true;
                     res_committed = false;
                 }
                 cps.truncate(cp_idx);
             }
-            Frame::Many { child_node, cp_idx } => {
+            Frame::Many {
+                child_node,
+                cp_idx,
+                guard_tok,
+            } => {
                 if res_ok && tok_pos > cps[cp_idx].extra {
-                    cps[cp_idx].committed = true;
-                    cps[cp_idx].extra = tok_pos;
-                    cps[cp_idx].tok_pos = tok_pos;
-                    cps[cp_idx].ev_len = raw_events.len();
-                    cps[cp_idx].err_len = errors.len();
-                    frames.push(Frame::Many { child_node, cp_idx });
-                    frames.push(Frame::Enter {
-                        node_id: child_node,
-                    });
+                    let stop = if guard_tok >= 0 {
+                        let (_idx, pk) = peek_non_trivia!();
+                        pk != guard_tok
+                    } else {
+                        false
+                    };
+                    if stop {
+                        cps.truncate(cp_idx);
+                        res_ok = true;
+                        res_committed = true;
+                    } else {
+                        cps[cp_idx].committed = true;
+                        cps[cp_idx].extra = tok_pos;
+                        cps[cp_idx].tok_pos = tok_pos;
+                        cps[cp_idx].ev_len = raw_events.len();
+                        cps[cp_idx].err_len = errors.len();
+                        frames.push(Frame::Many {
+                            child_node,
+                            cp_idx,
+                            guard_tok,
+                        });
+                        frames.push(Frame::Enter {
+                            node_id: child_node,
+                        });
+                    }
                 } else if !res_ok && res_committed {
                     cps.truncate(cp_idx);
                 } else {
@@ -1179,6 +1398,7 @@ pub fn parse_source(
                     tok_pos = cp.tok_pos;
                     raw_events.truncate(cp.ev_len);
                     errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
                     cps.truncate(cp_idx);
                     res_ok = true;
                     res_committed = cp.committed;
@@ -1284,6 +1504,13 @@ pub fn parse_source(
                 cp_idx,
             } => {
                 if !res_ok {
+                    if !res_committed {
+                        let cp = cps[cp_idx];
+                        tok_pos = cp.tok_pos;
+                        raw_events.truncate(cp.ev_len);
+                        errors.truncate(cp.err_len);
+                        peek_tok_pos = usize::MAX;
+                    }
                     cps.truncate(cp_idx);
                 } else {
                     cps[cp_idx].committed = res_committed;
@@ -1314,6 +1541,7 @@ pub fn parse_source(
                     tok_pos = pf_cp.tok_pos;
                     raw_events.truncate(pf_cp.ev_len);
                     errors.truncate(pf_cp.err_len);
+                    peek_tok_pos = usize::MAX;
                     cps.truncate(pf_cp_idx);
                     pratt_continue!(node_id, min_bp, cp_idx, post_idx + 1);
                 }
@@ -1388,6 +1616,7 @@ pub fn parse_source(
                             fwd_parent: -1,
                         });
                         tok_pos += 1;
+                        peek_tok_pos = usize::MAX;
                     }
                 }
                 if skipped_any {
@@ -1405,12 +1634,14 @@ pub fn parse_source(
             }
             Frame::RestoreMode { prev_mode } => {
                 override_mode = prev_mode;
+                peek_tok_pos = usize::MAX;
             }
         }
     }
 
     // Flush any remaining tokens (wrapping trailing non-trivia inside ErrorNode before root Finish).
     let (_idx, tail_pk) = peek_non_trivia!();
+    let _ = (peek_tok_pos, peek_ov_mode, peek_kind, peek_nt_idx);
     if tail_pk >= 0 {
         // Insert before root's trailing Finish if present.
         let pop_finish = matches!(raw_events.last().map(|e| e.kind), Some(EV_FINISH));

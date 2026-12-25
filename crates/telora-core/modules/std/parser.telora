@@ -296,6 +296,372 @@ def zeros_n: Fn(Int, Array(Int)) -> Array(Int) = fn(n, acc) {
     if n <= 0 { acc } else { zeros_n(n - 1, array::push(acc, 0)) }
 };
 
+type FirstInfo = struct {
+    toks: Array(Int),
+    nullable: Bool,
+    opaque: Bool,
+};
+
+def empty_first: Fn() -> FirstInfo = fn() {
+    { toks: [].ty!(Array(Int)), nullable: False, opaque: False }
+};
+
+def int_at: Fn(Array(Int), Int) -> Int = fn(arr, idx) {
+    match array::get(arr, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+};
+
+def has_tok: Fn(Array(Int), Int) -> Bool = fn(arr, t) {
+    array::any(arr, fn(x) { x == t })
+};
+
+def add_tok: Fn(Array(Int), Int) -> Array(Int) = fn(arr, t) {
+    if has_tok(arr, t) { arr } else { array::push(arr, t) }
+};
+
+def union_toks: Fn(Array(Int), Array(Int)) -> Array(Int) = fn(a, b) {
+    array::fold(b, a, fn(acc, t) { add_tok(acc, t) })
+};
+
+def first_at: Fn(Array(FirstInfo), Int) -> FirstInfo = fn(firsts, idx) {
+    match array::get(firsts, idx) {
+        Some(fi) => fi,
+        None => { toks: [].ty!(Array(Int)), nullable: False, opaque: True },
+    }
+};
+
+def init_firsts_n: Fn(Int, Array(FirstInfo)) -> Array(FirstInfo) = fn(n, acc) {
+    if n <= 0 { acc } else { init_firsts_n(n - 1, array::push(acc, empty_first())) }
+};
+
+def compute_seq_first: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, FirstInfo) -> FirstInfo =
+    fn(pool, firsts, off, i, cnt, acc) {
+        if i >= cnt || !acc.nullable {
+            acc
+        } else {
+            let cn = int_at(pool, off + i);
+            let fi = first_at(firsts, cn);
+            let next_acc: FirstInfo = {
+                toks: union_toks(acc.toks, fi.toks),
+                nullable: acc.nullable && fi.nullable,
+                opaque: acc.opaque || fi.opaque,
+            };
+            compute_seq_first(pool, firsts, off, i + 1, cnt, next_acc)
+        }
+    };
+
+def compute_choice_first: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, FirstInfo) -> FirstInfo =
+    fn(pool, firsts, off, i, cnt, acc) {
+        if i >= cnt {
+            acc
+        } else {
+            let cn = int_at(pool, off + i);
+            let fi = first_at(firsts, cn);
+            let next_acc: FirstInfo = {
+                toks: union_toks(acc.toks, fi.toks),
+                nullable: acc.nullable || fi.nullable,
+                opaque: acc.opaque || fi.opaque,
+            };
+            compute_choice_first(pool, firsts, off, i + 1, cnt, next_acc)
+        }
+    };
+
+def collect_prefix_toks: Fn(Array(Int), Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(pool, pre_off, i, pre_len, acc) {
+        if i >= pre_len {
+            acc
+        } else {
+            let op_tok = int_at(pool, pre_off + i * 3 + 1);
+            collect_prefix_toks(pool, pre_off, i + 1, pre_len, add_tok(acc, op_tok))
+        }
+    };
+
+def compute_first_node: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo), Int) -> FirstInfo =
+    fn(rule_roots, nodes, pool, firsts, nid) {
+        let base = nid * 5;
+        let op = int_at(nodes, base);
+        let a = int_at(nodes, base + 2);
+        let b = int_at(nodes, base + 3);
+        let c = int_at(nodes, base + 4);
+        if op == 0 || op == 9 {
+            { toks: [a], nullable: False, opaque: False }
+        } else if op == 1 {
+            { toks: [a], nullable: True, opaque: True }
+        } else if op == 2 {
+            first_at(firsts, int_at(rule_roots, a))
+        } else if op == 3 {
+            first_at(firsts, b)
+        } else if op == 4 {
+            let start_acc: FirstInfo = { toks: [].ty!(Array(Int)), nullable: True, opaque: False };
+            compute_seq_first(pool, firsts, b, 0, c, start_acc)
+        } else if op == 5 {
+            compute_choice_first(pool, firsts, b, 0, c, empty_first())
+        } else if op == 6 || op == 7 || op == 8 {
+            let fi = first_at(firsts, b);
+            { toks: fi.toks, nullable: True, opaque: fi.opaque }
+        } else if op == 10 {
+            let afi = first_at(firsts, b);
+            let pre_off = int_at(pool, c);
+            let pre_len = int_at(pool, c + 1);
+            let toks = collect_prefix_toks(pool, pre_off, 0, pre_len, afi.toks);
+            { toks: toks, nullable: afi.nullable, opaque: afi.opaque }
+        } else if op == 11 {
+            let fi = first_at(firsts, b);
+            { toks: fi.toks, nullable: fi.nullable, opaque: True }
+        } else {
+            # op == 12 (WithMode) or unknown: outer lexer mode may differ, never skip
+            { toks: [].ty!(Array(Int)), nullable: False, opaque: True }
+        }
+    };
+
+def first_round: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo), Int, Int, Array(FirstInfo), Bool) -> (Array(FirstInfo), Bool) =
+    fn(rule_roots, nodes, pool, prev, nid, node_count, acc, changed) {
+        if nid >= node_count {
+            (acc, changed)
+        } else {
+            let old = first_at(prev, nid);
+            let nw = compute_first_node(rule_roots, nodes, pool, prev, nid);
+            let did_chg = changed
+                || array::length(nw.toks) != array::length(old.toks)
+                || nw.nullable != old.nullable
+                || nw.opaque != old.opaque;
+            first_round(rule_roots, nodes, pool, prev, nid + 1, node_count, array::push(acc, nw), did_chg)
+        }
+    };
+
+def compute_firsts_loop: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo), Int, Int) -> Array(FirstInfo) =
+    fn(rule_roots, nodes, pool, cur, node_count, rem) {
+        if rem <= 0 {
+            cur
+        } else {
+            let r = first_round(rule_roots, nodes, pool, cur, 0, node_count, [].ty!(Array(FirstInfo)), False);
+            if r.1 {
+                compute_firsts_loop(rule_roots, nodes, pool, r.0, node_count, rem - 1)
+            } else {
+                r.0
+            }
+        }
+    };
+
+def compute_firsts: Fn(Array(Int), Array(Int), Array(Int), Int) -> Array(FirstInfo) =
+    fn(rule_roots, nodes, pool, node_count) {
+        let init = init_firsts_n(node_count, [].ty!(Array(FirstInfo)));
+        compute_firsts_loop(rule_roots, nodes, pool, init, node_count, node_count + 2)
+    };
+
+def choice_disp_entry: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, Int, Int, Int) -> Int =
+    fn(pool, firsts, off, bi, cnt, tok, match_cnt, first_bi) {
+        if bi >= cnt {
+            if match_cnt == 0 { 0 }
+            else if match_cnt == 1 { first_bi + 1 }
+            else { 2147483648 + first_bi }
+        } else {
+            let fi = first_at(firsts, int_at(pool, off + bi));
+            let possible = fi.opaque || fi.nullable || has_tok(fi.toks, tok);
+            if possible {
+                let nfb = if match_cnt == 0 { bi } else { first_bi };
+                choice_disp_entry(pool, firsts, off, bi + 1, cnt, tok, match_cnt + 1, nfb)
+            } else {
+                choice_disp_entry(pool, firsts, off, bi + 1, cnt, tok, match_cnt, first_bi)
+            }
+        }
+    };
+
+def choice_eof_branch: Fn(Array(Int), Array(FirstInfo), Int, Int, Int) -> Int =
+    fn(pool, firsts, off, bi, cnt) {
+        if bi >= cnt {
+            -1
+        } else {
+            let fi = first_at(firsts, int_at(pool, off + bi));
+            if fi.opaque || fi.nullable { bi }
+            else { choice_eof_branch(pool, firsts, off, bi + 1, cnt) }
+        }
+    };
+
+def build_choice_disp: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(pool, firsts, off, cnt, t, tok_count, acc) {
+        if t >= tok_count {
+            acc
+        } else {
+            let e = choice_disp_entry(pool, firsts, off, 0, cnt, t, 0, 0);
+            build_choice_disp(pool, firsts, off, cnt, t + 1, tok_count, array::push(acc, e))
+        }
+    };
+
+def copy_pool_slice: Fn(Array(Int), Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(src, off, i, cnt, dst) {
+        if i >= cnt { dst }
+        else { copy_pool_slice(src, off, i + 1, cnt, array::push(dst, int_at(src, off + i))) }
+    };
+
+def pratt_pre_entry: Fn(Array(Int), Int, Int, Int, Int, Int, Int) -> Int =
+    fn(pool, pre_off, pi, pre_len, tok, match_cnt, first_pi) {
+        if pi >= pre_len {
+            if match_cnt == 0 { 0 }
+            else if match_cnt == 1 { first_pi + 1 }
+            else { 2147483648 }
+        } else if int_at(pool, pre_off + pi * 3 + 1) == tok {
+            let nfp = if match_cnt == 0 { pi } else { first_pi };
+            pratt_pre_entry(pool, pre_off, pi + 1, pre_len, tok, match_cnt + 1, nfp)
+        } else {
+            pratt_pre_entry(pool, pre_off, pi + 1, pre_len, tok, match_cnt, first_pi)
+        }
+    };
+
+def pratt_inf_entry: Fn(Array(Int), Int, Int, Int, Int, Int, Int) -> Int =
+    fn(pool, inf_off, ii, inf_len, tok, match_cnt, first_ii) {
+        if ii >= inf_len {
+            if match_cnt == 0 { 0 }
+            else if match_cnt == 1 { first_ii + 1 }
+            else { 2147483648 }
+        } else if int_at(pool, inf_off + ii * 4 + 2) == tok {
+            let nfi = if match_cnt == 0 { ii } else { first_ii };
+            pratt_inf_entry(pool, inf_off, ii + 1, inf_len, tok, match_cnt + 1, nfi)
+        } else {
+            pratt_inf_entry(pool, inf_off, ii + 1, inf_len, tok, match_cnt, first_ii)
+        }
+    };
+
+def pratt_post_entry: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, Int, Int, Int) -> Int =
+    fn(pool, firsts, post_off, pi, post_len, tok, match_cnt, first_pi) {
+        if pi >= post_len {
+            if match_cnt == 0 { 0 }
+            else if match_cnt == 1 { first_pi + 1 }
+            else { 2147483648 + first_pi }
+        } else {
+            let pat_n = int_at(pool, post_off + pi * 3 + 1);
+            let fi = first_at(firsts, pat_n);
+            if fi.opaque || fi.nullable || has_tok(fi.toks, tok) {
+                let nfp = if match_cnt == 0 { pi } else { first_pi };
+                pratt_post_entry(pool, firsts, post_off, pi + 1, post_len, tok, match_cnt + 1, nfp)
+            } else {
+                pratt_post_entry(pool, firsts, post_off, pi + 1, post_len, tok, match_cnt, first_pi)
+            }
+        }
+    };
+
+def pratt_post_eof: Fn(Array(Int), Array(FirstInfo), Int, Int, Int) -> Bool =
+    fn(pool, firsts, post_off, pi, post_len) {
+        if pi >= post_len {
+            False
+        } else {
+            let pat_n = int_at(pool, post_off + pi * 3 + 1);
+            let fi = first_at(firsts, pat_n);
+            if fi.opaque || fi.nullable { True }
+            else { pratt_post_eof(pool, firsts, post_off, pi + 1, post_len) }
+        }
+    };
+
+def build_pratt_pre_lut: Fn(Array(Int), Int, Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(pool, pre_off, pre_len, t, tok_count, acc) {
+        if t >= tok_count { acc }
+        else {
+            let e = pratt_pre_entry(pool, pre_off, 0, pre_len, t, 0, 0);
+            build_pratt_pre_lut(pool, pre_off, pre_len, t + 1, tok_count, array::push(acc, e))
+        }
+    };
+
+def build_pratt_inf_lut: Fn(Array(Int), Int, Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(pool, inf_off, inf_len, t, tok_count, acc) {
+        if t >= tok_count { acc }
+        else {
+            let e = pratt_inf_entry(pool, inf_off, 0, inf_len, t, 0, 0);
+            build_pratt_inf_lut(pool, inf_off, inf_len, t + 1, tok_count, array::push(acc, e))
+        }
+    };
+
+def build_pratt_post_lut: Fn(Array(Int), Array(FirstInfo), Int, Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(pool, firsts, post_off, post_len, t, tok_count, acc) {
+        if t >= tok_count { acc }
+        else {
+            let e = pratt_post_entry(pool, firsts, post_off, 0, post_len, t, 0, 0);
+            build_pratt_post_lut(pool, firsts, post_off, post_len, t + 1, tok_count, array::push(acc, e))
+        }
+    };
+
+def push_node5: Fn(Array(Int), Int, Int, Int, Int, Int) -> Array(Int) =
+    fn(arr, op, fl, a, b, c) {
+        let n1 = array::push(arr, op);
+        let n2 = array::push(n1, fl);
+        let n3 = array::push(n2, a);
+        let n4 = array::push(n3, b);
+        array::push(n4, c)
+    };
+
+def attach_dispatch_loop: Fn(Int, Array(Int), Array(Int), Array(FirstInfo), Int, Int, Array(Int), Array(Int)) -> (Array(Int), Array(Int)) =
+    fn(tok_count, nodes, pool, firsts, nid, node_count, nodes2, pool2) {
+        if nid >= node_count {
+            (nodes2, pool2)
+        } else {
+            let base = nid * 5;
+            let op = int_at(nodes, base);
+            let fl = int_at(nodes, base + 1);
+            let a = int_at(nodes, base + 2);
+            let b = int_at(nodes, base + 3);
+            let c = int_at(nodes, base + 4);
+            if op == 5 && c >= 2 && tok_count > 0 {
+                let new_off = array::length(pool2);
+                let p1 = copy_pool_slice(pool, b, 0, c, pool2);
+                let p2 = build_choice_disp(pool, firsts, b, c, 0, tok_count, p1);
+                let eof_bi = choice_eof_branch(pool, firsts, b, 0, c);
+                let eof_flag = if eof_bi >= 0 { 2 } else { 0 };
+                let eof_a = if eof_bi >= 0 { eof_bi } else { 0 };
+                let n2 = push_node5(nodes2, 5, 1 + eof_flag, eof_a, new_off, c);
+                attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, p2)
+            } else if op == 10 && tok_count > 0 {
+                let pre_off = int_at(pool, c);
+                let pre_len = int_at(pool, c + 1);
+                let inf_off = int_at(pool, c + 2);
+                let inf_len = int_at(pool, c + 3);
+                let post_off = int_at(pool, c + 4);
+                let post_len = int_at(pool, c + 5);
+                let pre_lut_off = array::length(pool2);
+                let p1 = build_pratt_pre_lut(pool, pre_off, pre_len, 0, tok_count, pool2);
+                let inf_lut_off = array::length(p1);
+                let p2 = build_pratt_inf_lut(pool, inf_off, inf_len, 0, tok_count, p1);
+                let post_lut_off = array::length(p2);
+                let p3 = build_pratt_post_lut(pool, firsts, post_off, post_len, 0, tok_count, p2);
+                let new_desc = array::length(p3);
+                let desc9 = [
+                    pre_off, pre_len,
+                    inf_off, inf_len,
+                    post_off, post_len,
+                    pre_lut_off, inf_lut_off, post_lut_off,
+                ];
+                let p4 = append_ints(p3, desc9);
+                let pflags = if pratt_post_eof(pool, firsts, post_off, 0, post_len) { 3 } else { 1 };
+                let n2 = push_node5(nodes2, 10, pflags, 0, b, new_desc);
+                attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, p4)
+            } else if op == 6 || op == 7 {
+                let fi = first_at(firsts, b);
+                if !fi.opaque && !fi.nullable && array::length(fi.toks) == 1 {
+                    let t0 = int_at(fi.toks, 0);
+                    if t0 >= 0 && t0 < 65536 {
+                        let n2 = push_node5(nodes2, op, 2, t0, b, c);
+                        attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, pool2)
+                    } else {
+                        let n2 = push_node5(nodes2, op, fl, a, b, c);
+                        attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, pool2)
+                    }
+                } else {
+                    let n2 = push_node5(nodes2, op, fl, a, b, c);
+                    attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, pool2)
+                }
+            } else {
+                let n2 = push_node5(nodes2, op, fl, a, b, c);
+                attach_dispatch_loop(tok_count, nodes, pool, firsts, nid + 1, node_count, n2, pool2)
+            }
+        }
+    };
+
+def attach_dispatch_tables: Fn(Int, Array(Int), Array(Int), Array(FirstInfo)) -> (Array(Int), Array(Int)) =
+    fn(tok_count, nodes, pool, firsts) {
+        let node_count = array::length(nodes) / 5;
+        attach_dispatch_loop(tok_count, nodes, pool, firsts, 0, node_count, [].ty!(Array(Int)), pool)
+    };
+
 def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParser =
     fn(tok_count, rule_count, root_rule, error_rule, trivia_toks, rules) {
         let errs = validate_rules(root_rule, rules);
@@ -328,8 +694,12 @@ def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParse
             });
             let bb = lowered.0;
             let node_count = array::length(bb.nodes) / 5;
-            let pool_len = array::length(bb.pool);
-            let table = pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, bb.nodes, bb.pool);
+            let firsts = compute_firsts(rule_roots, bb.nodes, bb.pool, node_count);
+            let opt_pair = attach_dispatch_tables(tok_count, bb.nodes, bb.pool, firsts);
+            let nodes2 = opt_pair.0;
+            let pool2 = opt_pair.1;
+            let pool_len = array::length(pool2);
+            let table = pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, nodes2, pool2);
             {
                 table: table,
                 root_rule: root_rule,
