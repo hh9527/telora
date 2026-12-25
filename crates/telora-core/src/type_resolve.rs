@@ -4,6 +4,7 @@ use crate::source::{Diagnostic, Location};
 use crate::syntax::kinds::{BinaryOperator, BindingKind, BlameAction, UnaryOperator};
 use std::collections::BTreeSet;
 
+mod abi;
 mod alias_cycles;
 mod arena;
 mod auto_impl;
@@ -278,6 +279,7 @@ pub fn resolve_with_hooks<'a>(
     solver.prepare_type_uses();
     solver.prepare_type_fns();
     solver.prepare_staged_fns();
+    solver.prepare_abi_markers();
     solver.prepare_generalization();
     for index in 0..solver.mir.symbols.len() {
         let slot = solver.mir.symbol_types[index];
@@ -374,6 +376,7 @@ pub fn resolve_with_hooks<'a>(
     solver.materialize_layouts();
     solver.prepare_parse_adapters();
     solver.prove_bounds();
+    solver.finalize_abi_markers();
     if !solver.check_type_expansion(None) {
         solver.mir.types_solved = true;
         return;

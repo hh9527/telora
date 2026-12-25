@@ -794,3 +794,26 @@ def use_it = fn(xs, s, f) {
     assert!(!bad.errors.is_empty(), "expected syntax errors for old trait/impl syntax");
     assert_eq!(reconstruct(&bad.syntax, old_syntax), old_syntax);
 }
+
+#[test]
+fn parses_and_reconstructs_decorated_impl_members() {
+    let src = r#"impl Order {
+    @meta::abi_export
+    pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount > 100 };
+    @meta::abi_import("sdk:onto:Order::tag")
+    @meta::indexed
+    def tag: Fn(Self) -> String = fn(o) { o.name };
+};
+"#;
+    let parsed = parse(src);
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    assert_eq!(reconstruct(&parsed.syntax, src), src);
+    assert_eq!(rebuild_via_len(&parsed.syntax, src), src);
+    let count = |rule: Rule| {
+        (0..parsed.syntax.node_count())
+            .filter(|&i| parsed.syntax.match_rule(NodeRef(i), rule))
+            .count()
+    };
+    assert_eq!(count(Rule::ImplMember), 2);
+    assert_eq!(count(Rule::Decorator), 3);
+}

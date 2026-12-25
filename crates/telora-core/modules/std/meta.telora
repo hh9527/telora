@@ -277,6 +277,8 @@ def attr_for: Fn(Type, TargetSite, Attr) -> Unit = fn(_trait_ty, _site, _attr) {
 def type_fn: Fn(String) -> Unit = fn(_entry) { () };
 def staged_fn: Fn(String) -> Unit = fn(_entry) { () };
 def indexed: Unit = ();
+def abi_export: Unit = ();
+def abi_import: Fn(String) -> Unit = fn(_target) { () };
 
 pub use self::{
     Loc,
@@ -323,4 +325,6 @@ pub use self::{
     type_fn,
     staged_fn,
     indexed,
+    abi_export,
+    abi_import,
 };

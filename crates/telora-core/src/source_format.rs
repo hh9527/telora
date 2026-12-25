@@ -460,6 +460,16 @@ mod tests {
         );
     }
     #[test]
+    fn decorated_def_and_inherent_impl_members() {
+        let input = "@meta::abi_export pub def add: Fn(Int, Int) -> Int = fn(a, b) { a + b };\nimpl Order { @meta::abi_export pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount > 100 }; };\n";
+        let output = formatted(input);
+        assert_eq!(
+            output,
+            "@meta::abi_export\npub def add: Fn(Int, Int) -> Int = fn(a, b) {\n    a + b\n};\nimpl Order {\n    @meta::abi_export\n    pub def is_large: Fn(Self) -> Bool = fn(o) {\n        o.amount > 100\n    };\n};\n"
+        );
+        assert_eq!(format(&output, 100).unwrap(), output);
+    }
+    #[test]
     fn newtype_structs_stay_inline() {
         assert_eq!(
             formatted("type A = struct(InnerType);"),

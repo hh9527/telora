@@ -161,7 +161,13 @@ impl Lower<'_> {
                                 "inherent impl member requires an explicit type annotation",
                             ));
                         };
-                        let mut member_inputs = vec![Input::with(Role::Name, name, Mode::Name)];
+                        let mut member_inputs = self
+                            .cst
+                            .children(member)
+                            .filter(|child| self.rule(*child) == Some(Rule::Decorator))
+                            .map(|decor| Input::with(Role::Decorator, decor, Mode::Decorator))
+                            .collect::<Vec<_>>();
+                        member_inputs.push(Input::with(Role::Name, name, Mode::Name));
                         if let Ok(params) = self.child(scheme, Rule::TypeParameters) {
                             member_inputs.extend(
                                 self.cst
@@ -238,6 +244,15 @@ impl Lower<'_> {
                     .children(node)
                     .filter(|child| self.rule(*child) == Some(Rule::ImplMember))
                 {
+                    if let Some(decor) = self
+                        .cst
+                        .children(member)
+                        .find(|child| self.rule(*child) == Some(Rule::Decorator))
+                    {
+                        return Err(
+                            self.error(decor, "decorators are not allowed on trait impl members")
+                        );
+                    }
                     if let Ok(vis) = self.child(member, Rule::Visibility) {
                         return Err(self.error(vis, "pub is not allowed on trait impl members"));
                     }

@@ -94,8 +94,12 @@ impl Parser<'_> {
                         self.finish_trait_binding_start();
                     } else if self.at(Token::Type) {
                         self.finish_type_binding_start();
+                    } else if self.at(Token::Def) {
+                        self.bump();
+                        self.expect_ident();
+                        self.stack.push(Frame::DefAfterName);
                     } else {
-                        self.err_here("invalid syntax, expected 'type' or 'trait'");
+                        self.err_here("invalid syntax, expected 'type', 'trait', or 'def'");
                         self.builder.finish();
                     }
                     return;
@@ -517,37 +521,20 @@ impl Parser<'_> {
                 }
                 self.builder.start(Rule::ImplMember);
                 self.stack.push(Frame::ImplMembers);
-                if self.at(Token::Pub) {
-                    self.builder.start(Rule::Visibility);
-                    self.bump();
-                    self.builder.finish();
+                if self.at(Token::At) {
+                    self.stack.push(Frame::ImplMemberAfterDecorators);
+                    self.start_decorator();
+                } else {
+                    self.finish_impl_member_body();
                 }
-                match self.current() {
-                    Token::Def => {
-                        self.bump();
-                        self.expect_ident();
-                        if self.eat(Token::Colon) {
-                            self.stack.push(Frame::ImplMemberDefAfterColon);
-                            self.stack.push(Frame::TypeScheme);
-                        } else {
-                            self.step_stmt(Frame::ImplMemberDefAfterColon);
-                        }
-                    }
-                    Token::Native => {
-                        self.bump();
-                        self.expect_ident();
-                        self.expect(Token::Colon);
-                        self.stack.push(Frame::ImplMemberSemi);
-                        self.stack.push(Frame::TypeScheme);
-                    }
-                    _ => {
-                        self.err_here("expected 'def' or 'native' in impl block");
-                        if !self.eof() && !self.at(Token::RBrace) {
-                            self.bump();
-                        }
-                        self.builder.finish(); // ImplMember
-                    }
+            }
+            Frame::ImplMemberAfterDecorators => {
+                if self.at(Token::At) {
+                    self.stack.push(Frame::ImplMemberAfterDecorators);
+                    self.start_decorator();
+                    return;
                 }
+                self.finish_impl_member_body();
             }
             Frame::ImplMemberDefAfterColon => {
                 self.expect(Token::Equal);
@@ -709,10 +696,10 @@ impl Parser<'_> {
         if self.nth(k) == Token::Pub {
             k += 1;
         }
-        if self.nth(k) == Token::Trait {
-            Rule::TraitBinding
-        } else {
-            Rule::TypeBinding
+        match self.nth(k) {
+            Token::Trait => Rule::TraitBinding,
+            Token::Def => Rule::DefBinding,
+            _ => Rule::TypeBinding,
         }
     }
 
@@ -738,6 +725,40 @@ impl Parser<'_> {
             self.stack.push(Frame::Expr { min_bp: 0 });
         } else {
             self.builder.finish(); // EnumInitializerVariant
+        }
+    }
+
+    fn finish_impl_member_body(&mut self) {
+        if self.at(Token::Pub) {
+            self.builder.start(Rule::Visibility);
+            self.bump();
+            self.builder.finish();
+        }
+        match self.current() {
+            Token::Def => {
+                self.bump();
+                self.expect_ident();
+                if self.eat(Token::Colon) {
+                    self.stack.push(Frame::ImplMemberDefAfterColon);
+                    self.stack.push(Frame::TypeScheme);
+                } else {
+                    self.step_stmt(Frame::ImplMemberDefAfterColon);
+                }
+            }
+            Token::Native => {
+                self.bump();
+                self.expect_ident();
+                self.expect(Token::Colon);
+                self.stack.push(Frame::ImplMemberSemi);
+                self.stack.push(Frame::TypeScheme);
+            }
+            _ => {
+                self.err_here("expected 'def' or 'native' in impl block");
+                if !self.eof() && !self.at(Token::RBrace) {
+                    self.bump();
+                }
+                self.builder.finish(); // ImplMember
+            }
         }
     }
 

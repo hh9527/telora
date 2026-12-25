@@ -115,6 +115,7 @@ pub(crate) enum Frame {
     ImplAfterFirstContract,
     ImplBeforeBody,
     ImplMembers,
+    ImplMemberAfterDecorators,
     ImplMemberDefAfterColon,
     ImplMemberSemi,
     DecoratorAfterAt,
@@ -273,6 +274,7 @@ impl<'a> Parser<'a> {
             | Frame::ImplAfterFirstContract
             | Frame::ImplBeforeBody
             | Frame::ImplMembers
+            | Frame::ImplMemberAfterDecorators
             | Frame::ImplMemberDefAfterColon
             | Frame::ImplMemberSemi
             | Frame::DecoratorAfterAt
