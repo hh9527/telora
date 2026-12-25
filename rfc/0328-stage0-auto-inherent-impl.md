@@ -1,6 +1,6 @@
 # RFC 0328：Stage 0 生成固有 impl（`@meta::auto_inherent`）
 
-- 状态：Proposed（待检视确认后实施）
+- 状态：Implemented
 - 日期：2026-12-25
 - 分支：`feat/rfc-0328-stage0-auto-inherent`
 - 依赖：RFC 0323（Stage 0 `@meta::auto_impl` / `@meta::attr`）、RFC 0325（Stage 0 类型计算 ABI）、RFC 0327（固有 `impl`、方法调用与关联路径）

@@ -340,7 +340,8 @@ let s = b.map_to@[String](fn(n) { `v=\{n}` }).get(); # "v=20"
 ```
 
 - `impl Trait for Target` 不允许 `pub`；固有 `impl` 成员必须显式写出 `: TypeScheme`，且每个
-  `impl` 类型参数都必须出现在 `Target` 中；跨 package 遵守孤儿原则。
+  `impl` 类型参数都必须出现在 `Target` 中；跨 package 遵守孤儿原则。固有 `impl` 也支持约束头
+  （如 `impl(A: fmt::Display) Box(A)`），在调用点按静态 `trait` 证据校验。
 - 值表达式 `a.f(...)` / `a.f@[T](...)` 一律按方法调用解析；调用 struct 闭包字段需显式加括号
   `(a.f)(...)`。
 - 固有方法与作用域内 `trait` 方法同名同时命中时会报编译期歧义错误（禁止静默劫持），需改用
@@ -801,11 +802,20 @@ canonical member index 和 property TypeId 安全存取。当前 JSON API 在类
 以及 `interpreter!` 已从语言中移除。当前的扩展与类型派生统一在编译期 Stage 0 通过 `std::meta` 完成：
 
 - `@meta::auto_impl("crate/mod:fn")`：为具名类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
+- `@meta::auto_inherent("crate/mod:fn")`：复用 `trait` 作为 `@meta::attr` 词表宿主（可单独使用或与 `@meta::auto_impl` 共存），在 Pre-Seal 阶段按类型字段/注解动态生成目标类型自身的固有 `impl`（支持 `Self`、约束头 `impl(A: Bound)` 与方法级泛型 `for(...)`，严格遵守 RFC 0327 一致性与零劫持规则）：
+
+```telora
+@meta::auto_inherent("entity_meta/lib:expand")
+trait Entity {
+    @meta::attr(Field) decl id;
+    @meta::attr(Type) decl label: Fn(String);
+};
+```
 - `@meta::type_fn("crate/mod:fn"[, vocab])`：在编译期接收 `TypeData` 与常量值并返回结果类型（可包含内核匿名 `Record`）。
 - `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：在编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（支持本地函数与预构建 `sdk.wasm` 的外部 `sdk_staged_call`）。
 - `@meta::indexed`：允许为名义类型附加零运行期开销的规范化数据索引。
 
-Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325` 和 `RFC 0326`。
+Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325`、`RFC 0326` 和 `RFC 0328`。
 
 JSON/TOML/YAML 文件可以由 `data` 声明挂载。静态阶段只建立 `Value` 接口；类型闭合后、
 初始化前才读取并解析内容。它们不授予程序文件 IO 能力：

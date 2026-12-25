@@ -703,10 +703,12 @@ def render: for(T: Display) Fn(T) -> String = fn(value) {
 
 - **Trait 与 `impl Trait for Target`**：Trait 由 provider module 与稳定 local slot 标识，
   声明成员使用 `decl name: TypeScheme;`；仅受 `@meta::attr(...)` 装饰的标记型成员允许省略
-  类型注解（如 `@meta::attr(Type) decl order_by_itag;`）。`impl Trait for Target` 禁止写 `pub`，
-  可选的类型注解须与 `Self` 代入后的契约一致；`impl(T: Bound) Trait for Target` 的参数与约束
-  属于该 impl 声明，`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
-- **固有 `impl[(P...)] Target`**：`Self` 绑定为 `Target`，成员支持 `pub` 或模块私有，
+  类型注解（如 `@meta::attr(Type) decl order_by_itag;`）。纯 `@meta::auto_inherent` 宿主
+  `trait` 允许仅声明 `@meta::attr(...)` 标记而不包含运行时 `decl` 方法。`impl Trait for Target`
+  禁止写 `pub`，可选的类型注解须与 `Self` 代入后的契约一致；`impl(T: Bound) Trait for Target`
+  的参数与约束属于该 impl 声明，`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
+- **固有 `impl[(P: Bound, ...)] Target`**：`Self` 绑定为 `Target`，支持可选的泛型约束（如
+  `impl(A: fmt::Display) Box(A)`，在调用点按静态 `trait` 证据检查）。成员支持 `pub` 或模块私有，
   以及在允许 `native` 的标准库模块中使用 `native`；所有固有成员必须显式写出 `: TypeScheme`。
   `P...` 中每个类型参数都必须出现在 `Target` 中（禁止未约束类型参数，类似 E0207），且 `enum`
   的固有成员名不得与该 `enum` 任何 variant 同名。
@@ -874,6 +876,7 @@ variant 完全相同，也不是同一个类型；alias、`use` 和 `pub use` �
 
 当前元编程装饰器通过 `std::meta` 在 Stage 0 执行：
 - `@meta::auto_impl("crate/mod:fn")`：为目标类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
+- `@meta::auto_inherent("crate/mod:fn")`：复用 `trait` 作为 `@meta::attr` 词表宿主（可单独使用或与 `@meta::auto_impl` 共存），根据目标类型结构与元数据在 Pre-Seal 阶段动态生成目标类型自身的固有 `impl[(P: Bound, ...)] Target[(P...)]`；生成结果严格服从 RFC 0327 静态边界（显式 `: TypeScheme`、E0207、package 孤儿原则、重叠一致性、`enum` variant 互斥、无静默劫持歧义、禁止 `native` 成员）。`std::meta` 对应扩展了 `auto_inherent`、`InherentMethod`、`AutoInherentOutput`、`TypeRef`（新增 `SelfType`/`Result`/`Map`/`Dict`/`Record`/`Fn`/`Never`/`Value`）与 `Expr`（新增 `MethodCallGeneric`/`AssocCall`/`RecordUpdate`）。
 - `@meta::type_fn("crate/mod:fn"[, vocab])`：把静态类型与常量数据交给 Stage 0，返回结果类型（支持内核匿名 `Record`）。
 - `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（本地函数或预构建 `sdk.wasm` 外部 `sdk_staged_call`）。
 - `@meta::indexed`：允许名义类型携带零运行期开销的规范化数据索引。
