@@ -72,6 +72,7 @@ impl Emitter<'_> {
             (36, "compute") => self.native_sequence_compute(),
             (41, _) => self.native_map(&name),
             (43, _) => self.native_lexer(&name),
+            (44, _) => self.native_parser(&name),
             other => Err(format!("WasmGC: native {other:?} not implemented")),
         }
     }

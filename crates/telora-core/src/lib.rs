@@ -23,6 +23,7 @@ pub mod module_resolve;
 pub mod options;
 #[cfg(feature = "fs")]
 pub mod package;
+pub mod parser_rt;
 pub mod source_format;
 pub mod static_sources;
 pub mod symbol_resolve;

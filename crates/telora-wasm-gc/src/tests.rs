@@ -19,6 +19,7 @@ mod host_wasm;
 mod json_encode;
 mod lexer;
 mod node_compiler_wasm;
+mod parser;
 mod sdk_abi_and_auto_plugins;
 mod sdk_host;
 mod sdk_warm_stage0;

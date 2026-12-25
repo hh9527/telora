@@ -16,6 +16,7 @@ pub mod emit_natives_coll;
 pub mod emit_ops;
 mod emit_opt;
 pub mod emit_parse;
+mod emit_parser;
 pub mod emit_pat;
 pub mod emit_quote;
 mod emit_regex_dfa;

@@ -24,7 +24,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_write_u16_le(&mut self, buf: u32, off: u32, val: u32) {
+    pub(crate) fn emit_write_u16_le(&mut self, buf: u32, off: u32, val: u32) {
         self.extend([
             I::LocalGet(buf),
             I::LocalGet(off),
@@ -45,7 +45,7 @@ impl Emitter<'_> {
         ]);
     }
 
-    fn emit_write_u32_le(&mut self, buf: u32, off: u32, val: u32) {
+    pub(crate) fn emit_write_u32_le(&mut self, buf: u32, off: u32, val: u32) {
         for byte_idx in 0..4 {
             self.extend([I::LocalGet(buf), I::LocalGet(off)]);
             if byte_idx > 0 {
@@ -59,7 +59,7 @@ impl Emitter<'_> {
         }
     }
 
-    fn emit_read_u16_le(&mut self, buf: u32, off: u32, dst: u32) {
+    pub(crate) fn emit_read_u16_le(&mut self, buf: u32, off: u32, dst: u32) {
         self.extend([
             I::LocalGet(buf),
             I::LocalGet(off),
@@ -76,7 +76,7 @@ impl Emitter<'_> {
         ]);
     }
 
-    fn emit_read_u32_le(&mut self, buf: u32, off: u32, dst: u32) {
+    pub(crate) fn emit_read_u32_le(&mut self, buf: u32, off: u32, dst: u32) {
         self.extend([
             I::LocalGet(buf),
             I::LocalGet(off),
@@ -152,7 +152,7 @@ impl Emitter<'_> {
         Ok(out)
     }
 
-    fn emit_copy_int_array_as_le(
+    pub(crate) fn emit_copy_int_array_as_le(
         &mut self,
         src_arr_local: u32,
         arr_ty: telora_core::mir::TypeId,
@@ -440,7 +440,7 @@ impl Emitter<'_> {
         Ok(out)
     }
 
-    fn emit_dfa_step_core(
+    pub(crate) fn emit_dfa_step_core(
         &mut self,
         t_buf: u32,
         t_off: u32,
@@ -554,7 +554,7 @@ impl Emitter<'_> {
         ]);
     }
 
-    fn emit_load_tlx2_header(
+    pub(crate) fn emit_load_tlx2_header(
         &mut self,
         table_val: u32,
         t_buf: u32,
@@ -847,7 +847,7 @@ impl Emitter<'_> {
         ]);
     }
 
-    fn emit_stack_push(&mut self, stack_buf: u32, sp: u32, cur_mode: u32, cur_param: u32) {
+    pub(crate) fn emit_stack_push(&mut self, stack_buf: u32, sp: u32, cur_mode: u32, cur_param: u32) {
         let addr = self.local(ValType::I32);
         self.extend([
             I::LocalGet(sp),
@@ -871,7 +871,7 @@ impl Emitter<'_> {
         ]);
     }
 
-    fn emit_stack_pop(&mut self, stack_buf: u32, sp: u32, cur_mode: u32, cur_param: u32) {
+    pub(crate) fn emit_stack_pop(&mut self, stack_buf: u32, sp: u32, cur_mode: u32, cur_param: u32) {
         let addr = self.local(ValType::I32);
         self.extend([
             I::LocalGet(sp),

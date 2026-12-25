@@ -85,6 +85,11 @@ impl Emitter<'_> {
                 self.needs_lexer = true;
                 self.native_lexer(name)
             }
+            (44, _) => {
+                self.needs_lexer = true;
+                self.needs_parser = true;
+                self.native_parser(name)
+            }
             _ => Err(format!("telora-js: native ({module}, {name:?}) not implemented")),
         }
     }
@@ -225,6 +230,14 @@ impl Emitter<'_> {
             "dfa_step" => "(_t, _s, _p, _m) => __lexDfaStep(_t, _s, _p, _m)".into(),
             "dfa_lex_all" => "(_t, _s, _m, _e) => __lexDfaLexAll(_t, _s, _m, _e)".into(),
             _ => return Err(format!("telora-js: unknown lexer native {name:?}")),
+        })
+    }
+
+    fn native_parser(&self, name: &str) -> Result<String, String> {
+        Ok(match name {
+            "pack_parser_table" => "(_rr, _er, _tr, _ro, _nd, _pl) => __parPackTable(_rr, _er, _tr, _ro, _nd, _pl)".into(),
+            "parse_source" => "(_lt, _pt, _s, _im, _ek) => __parParseSource(_lt, _pt, _s, _im, _ek)".into(),
+            _ => return Err(format!("telora-js: unknown parser native {name:?}")),
         })
     }
 }

@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod map;
 pub mod meta;
 pub mod option;
+pub mod parser;
 pub mod path;
 pub mod prelude;
 pub mod regex;

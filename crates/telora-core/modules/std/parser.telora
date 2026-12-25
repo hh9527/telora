@@ -1,0 +1,425 @@
+# Declarative CST Parser Combinator compiler & unified `"TLX2" + "TPX1"` runner.
+# Compiles pure-Telora `Pat` rules into a standardized `"TPX1"` binary parser table
+# (zero callbacks, zero host bridge, explicit-stack VM with `forward_parent` Pratt
+# and parser-driven `WithMode` contextual lexing).
+
+use std::array as array;
+use std::fmt as fmt;
+use std::lexer as lex;
+
+# Native module ID 44
+# pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, nodes_flat[5*N], pool)
+native pack_parser_table: Fn(Int, Int, Array(Int), Array(Int), Array(Int), Array(Int)) -> Bytes;
+# parse_source(lexer_table, parser_table, src, init_mode, error_kind)
+#   -> (events[(kind, payload)], tokens[(kind_id, len)], dynamic_texts, errors[(tok_pos, expected, actual)])
+native parse_source: Fn(Bytes, Bytes, String, Int, Int) -> (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)));
+
+# ============================================================================
+# Declarative Combinator AST (integer rule/tok/mode IDs for zero-generic tables)
+# ============================================================================
+
+type PrefixRule = struct { bp: Int, op_tok: Int, node_rule: Int };
+type InfixRule = struct { bp: Int, right_assoc: Bool, op_tok: Int, node_rule: Int };
+type PostfixRule = struct { bp: Int, pat: Pat, node_rule: Int };
+
+type PrattSpec = struct {
+    atom: Pat,
+    prefix: Array(PrefixRule),
+    infix: Array(InfixRule),
+    postfix: Array(PostfixRule),
+};
+
+type Pat = enum {
+    Tok(Int),
+    Expect(Int),
+    Ref(Int),
+    Node((Int, Pat)),
+    Seq(Array(Pat)),
+    Choice(Array(Pat)),
+    Opt(Pat),
+    Many(Pat),
+    SepBy((Pat, Int, Bool)),
+    Delimited((Int, Pat, Int)),
+    Pratt(PrattSpec),
+    RecoverUntil((Pat, Array(Int))),
+    WithMode((Int, Pat)),
+};
+
+type RuleDef = struct { rule_id: Int, pat: Pat };
+
+type CompiledParser = struct {
+    table: Bytes,
+    root_rule: Int,
+    error_rule: Int,
+    rule_count: Int,
+    tok_count: Int,
+    node_count: Int,
+    pool_len: Int,
+};
+
+type ParseOutput = struct {
+    events: Array((Int, Int)),
+    tokens: Array((Int, Int)),
+    dynamic_texts: Array(String),
+    errors: Array((Int, Int, Int)),
+};
+
+# Ergonomic constructors
+def tok: Fn(Int) -> Pat = fn(t) { Pat::Tok(t) };
+def expect: Fn(Int) -> Pat = fn(t) { Pat::Expect(t) };
+def ref: Fn(Int) -> Pat = fn(r) { Pat::Ref(r) };
+def node: Fn(Int, Pat) -> Pat = fn(r, p) { Pat::Node((r, p)) };
+def seq: Fn(Array(Pat)) -> Pat = fn(ps) { Pat::Seq(ps) };
+def choice: Fn(Array(Pat)) -> Pat = fn(ps) { Pat::Choice(ps) };
+def opt: Fn(Pat) -> Pat = fn(p) { Pat::Opt(p) };
+def many: Fn(Pat) -> Pat = fn(p) { Pat::Many(p) };
+def sep_by: Fn(Pat, Int, Bool) -> Pat = fn(elem, sep, allow_trailing) {
+    Pat::SepBy((elem, sep, allow_trailing))
+};
+def delimited: Fn(Int, Pat, Int) -> Pat = fn(open, inner, close) {
+    Pat::Delimited((open, inner, close))
+};
+def pratt: Fn(PrattSpec) -> Pat = fn(spec) { Pat::Pratt(spec) };
+def recover_until: Fn(Pat, Array(Int)) -> Pat = fn(p, sync) { Pat::RecoverUntil((p, sync)) };
+def with_mode: Fn(Int, Pat) -> Pat = fn(mode, p) { Pat::WithMode((mode, p)) };
+def prefix: Fn(Int, Int, Int) -> PrefixRule = fn(bp, op_tok, node_rule) {
+    { bp: bp, op_tok: op_tok, node_rule: node_rule }
+};
+def infix_left: Fn(Int, Int, Int) -> InfixRule = fn(bp, op_tok, node_rule) {
+    { bp: bp, right_assoc: False, op_tok: op_tok, node_rule: node_rule }
+};
+def infix_right: Fn(Int, Int, Int) -> InfixRule = fn(bp, op_tok, node_rule) {
+    { bp: bp, right_assoc: True, op_tok: op_tok, node_rule: node_rule }
+};
+def postfix: Fn(Int, Pat, Int) -> PostfixRule = fn(bp, pat, node_rule) {
+    { bp: bp, pat: pat, node_rule: node_rule }
+};
+def define_rule: Fn(Int, Pat) -> RuleDef = fn(rule_id, pat) {
+    { rule_id: rule_id, pat: pat }
+};
+
+# ============================================================================
+# Static Grammar Validation
+# ============================================================================
+
+def has_rule_def: Fn(Array(RuleDef), Int) -> Bool = fn(rules, rid) {
+    array::any(rules, fn(rd) { rd.rule_id == rid })
+};
+
+def check_pat_refs: Fn(Array(RuleDef), Pat, Array(String)) -> Array(String) = fn(rules, pat, errs) {
+    match pat {
+        Pat::Tok(_) => errs,
+        Pat::Expect(_) => errs,
+        Pat::Ref(r) => if has_rule_def(rules, r) {
+            errs
+        } else {
+            array::push(errs, fmt::render(fmt::write_int(fmt::write_str(fmt::empty(), "undefined rule id: "), r)))
+        },
+        Pat::Node((_, inner)) => check_pat_refs(rules, inner, errs),
+        Pat::Seq(ps) => array::fold(ps, errs, fn(a, p) { check_pat_refs(rules, p, a) }),
+        Pat::Choice(ps) => {
+            let e0 = if array::length(ps) == 0 {
+                array::push(errs, "empty choice combinator")
+            } else {
+                errs
+            };
+            array::fold(ps, e0, fn(a, p) { check_pat_refs(rules, p, a) })
+        },
+        Pat::Opt(inner) => check_pat_refs(rules, inner, errs),
+        Pat::Many(inner) => check_pat_refs(rules, inner, errs),
+        Pat::SepBy((elem, _, _)) => check_pat_refs(rules, elem, errs),
+        Pat::Delimited((_, inner, _)) => check_pat_refs(rules, inner, errs),
+        Pat::Pratt(spec) => {
+            let e1 = check_pat_refs(rules, spec.atom, errs);
+            array::fold(spec.postfix, e1, fn(a, pf) { check_pat_refs(rules, pf.pat, a) })
+        },
+        Pat::RecoverUntil((inner, _)) => check_pat_refs(rules, inner, errs),
+        Pat::WithMode((_, inner)) => check_pat_refs(rules, inner, errs),
+    }
+};
+
+def first_ref_is: Fn(Pat, Int) -> Bool = fn(pat, rid) {
+    match pat {
+        Pat::Ref(r) => r == rid,
+        Pat::Node((_, inner)) => first_ref_is(inner, rid),
+        Pat::Seq(ps) => match array::get(ps, 0) {
+            Some(p0) => first_ref_is(p0, rid),
+            None => False,
+        },
+        Pat::Choice(ps) => array::any(ps, fn(p) { first_ref_is(p, rid) }),
+        Pat::Opt(inner) => first_ref_is(inner, rid),
+        Pat::Many(inner) => first_ref_is(inner, rid),
+        Pat::SepBy((elem, _, _)) => first_ref_is(elem, rid),
+        Pat::RecoverUntil((inner, _)) => first_ref_is(inner, rid),
+        Pat::WithMode((_, inner)) => first_ref_is(inner, rid),
+        _ => False,
+    }
+};
+
+def validate_rules: Fn(Int, Array(RuleDef)) -> Array(String) = fn(root_rule, rules) {
+    let e0 = if has_rule_def(rules, root_rule) {
+        [].ty!(Array(String))
+    } else {
+        [fmt::render(fmt::write_int(fmt::write_str(fmt::empty(), "missing root rule id: "), root_rule))]
+    };
+    array::fold(rules, e0, fn(acc, rd) {
+        let acc2 = check_pat_refs(rules, rd.pat, acc);
+        if first_ref_is(rd.pat, rd.rule_id) {
+            array::push(acc2, fmt::render(fmt::write_int(fmt::write_str(fmt::empty(), "direct left recursion in rule id: "), rd.rule_id)))
+        } else {
+            acc2
+        }
+    })
+};
+
+# ============================================================================
+# Flattener -> "TPX1" Binary Parser Table
+# ============================================================================
+
+type BuildBuf = struct {
+    nodes: Array(Int), # 5 ints per node: [op, flags, a, b, c]
+    pool: Array(Int),
+};
+
+def push_node: Fn(BuildBuf, Int, Int, Int, Int, Int) -> (BuildBuf, Int) = fn(bb, op, flags, a, b, c) {
+    let id = array::length(bb.nodes) / 5;
+    let n1 = array::push(bb.nodes, op);
+    let n2 = array::push(n1, flags);
+    let n3 = array::push(n2, a);
+    let n4 = array::push(n3, b);
+    let n5 = array::push(n4, c);
+    (bb <~ { nodes: n5 }, id)
+};
+
+def append_ints: Fn(Array(Int), Array(Int)) -> Array(Int) = fn(a, b) {
+    array::fold(b, a, fn(acc, v) { array::push(acc, v) })
+};
+
+def lower_pat: Fn(BuildBuf, Pat) -> (BuildBuf, Int) = fn(bb, pat) {
+    match pat {
+        Pat::Tok(t) => push_node(bb, 0, 0, t, 0, 0),
+        Pat::Expect(t) => push_node(bb, 1, 0, t, 0, 0),
+        Pat::Ref(r) => push_node(bb, 2, 0, r, 0, 0),
+        Pat::Node((r, inner)) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 3, 0, r, sub.1, 0)
+        },
+        Pat::Seq(ps) => {
+            let lowered = array::fold(ps, (bb, [].ty!(Array(Int))), fn(acc, p) {
+                let s = lower_pat(acc.0, p);
+                (s.0, array::push(acc.1, s.1))
+            });
+            let off = array::length(lowered.0.pool);
+            let pool2 = append_ints(lowered.0.pool, lowered.1);
+            push_node(lowered.0 <~ { pool: pool2 }, 4, 0, 0, off, array::length(lowered.1))
+        },
+        Pat::Choice(ps) => {
+            let lowered = array::fold(ps, (bb, [].ty!(Array(Int))), fn(acc, p) {
+                let s = lower_pat(acc.0, p);
+                (s.0, array::push(acc.1, s.1))
+            });
+            let off = array::length(lowered.0.pool);
+            let pool2 = append_ints(lowered.0.pool, lowered.1);
+            push_node(lowered.0 <~ { pool: pool2 }, 5, 0, 0, off, array::length(lowered.1))
+        },
+        Pat::Opt(inner) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 6, 0, 0, sub.1, 0)
+        },
+        Pat::Many(inner) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 7, 0, 0, sub.1, 0)
+        },
+        Pat::SepBy((elem, sep, allow_trailing)) => {
+            let sub = lower_pat(bb, elem);
+            let flags = if allow_trailing { 1 } else { 0 };
+            push_node(sub.0, 8, flags, sep, sub.1, 0)
+        },
+        Pat::Delimited((open, inner, close)) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 9, 0, open, sub.1, close)
+        },
+        Pat::Pratt(spec) => {
+            let atom_res = lower_pat(bb, spec.atom);
+            # Lower all postfix patterns first
+            let post_res = array::fold(spec.postfix, (atom_res.0, [].ty!(Array(Int))), fn(acc, pf) {
+                let sub = lower_pat(acc.0, pf.pat);
+                let e1 = array::push(acc.1, pf.bp);
+                let e2 = array::push(e1, sub.1);
+                let e3 = array::push(e2, pf.node_rule);
+                (sub.0, e3)
+            });
+            let pre_ints = array::fold(spec.prefix, [].ty!(Array(Int)), fn(acc, pr) {
+                let e1 = array::push(acc, pr.bp);
+                let e2 = array::push(e1, pr.op_tok);
+                array::push(e2, pr.node_rule)
+            });
+            let inf_ints = array::fold(spec.infix, [].ty!(Array(Int)), fn(acc, inf) {
+                let e1 = array::push(acc, inf.bp);
+                let e2 = array::push(e1, if inf.right_assoc { 1 } else { 0 });
+                let e3 = array::push(e2, inf.op_tok);
+                array::push(e3, inf.node_rule)
+            });
+            let bb1 = post_res.0;
+            let pre_off = array::length(bb1.pool);
+            let pool1 = append_ints(bb1.pool, pre_ints);
+            let inf_off = array::length(pool1);
+            let pool2 = append_ints(pool1, inf_ints);
+            let post_off = array::length(pool2);
+            let pool3 = append_ints(pool2, post_res.1);
+            let desc_off = array::length(pool3);
+            let desc = [
+                pre_off, array::length(spec.prefix),
+                inf_off, array::length(spec.infix),
+                post_off, array::length(spec.postfix),
+            ];
+            let pool4 = append_ints(pool3, desc);
+            push_node(bb1 <~ { pool: pool4 }, 10, 0, 0, atom_res.1, desc_off)
+        },
+        Pat::RecoverUntil((inner, sync)) => {
+            let sub = lower_pat(bb, inner);
+            let off = array::length(sub.0.pool);
+            let pool2 = append_ints(sub.0.pool, sync);
+            push_node(sub.0 <~ { pool: pool2 }, 11, 0, array::length(sync), sub.1, off)
+        },
+        Pat::WithMode((mode, inner)) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 12, 0, mode, sub.1, 0)
+        },
+    }
+};
+
+def zeros_n: Fn(Int, Array(Int)) -> Array(Int) = fn(n, acc) {
+    if n <= 0 { acc } else { zeros_n(n - 1, array::push(acc, 0)) }
+};
+
+def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParser =
+    fn(tok_count, rule_count, root_rule, error_rule, trivia_toks, rules) {
+        let errs = validate_rules(root_rule, rules);
+        if array::length(errs) > 0 {
+            let msg = array::fold(errs, fmt::write_str(fmt::empty(), "invalid parser grammar: "), fn(f, m) {
+                fmt::write_str(fmt::write_str(f, m), "; ")
+            });
+            fail!(fmt::render(msg))
+        } else {
+            let trivia_flags = array::fold(array::enumerate(zeros_n(tok_count, [])), [].ty!(Array(Int)), fn(acc, pair) {
+                let tid = pair.0;
+                let is_tr = array::any(trivia_toks, fn(t) { t == tid });
+                array::push(acc, if is_tr { 1 } else { 0 })
+            });
+            let lowered = array::fold(
+                rules,
+                ({ nodes: [].ty!(Array(Int)), pool: [].ty!(Array(Int)) }, [].ty!(Array((Int, Int)))),
+                fn(acc, rd) {
+                    let s = lower_pat(acc.0, rd.pat);
+                    (s.0, array::push(acc.1, (rd.rule_id, s.1)))
+                },
+            );
+            let rule_roots = array::fold(array::enumerate(zeros_n(rule_count, [])), [].ty!(Array(Int)), fn(acc, pair) {
+                let rid = pair.0;
+                let found = array::find(lowered.1, fn(e) { e.0 == rid });
+                match found {
+                    Some(e) => array::push(acc, e.1),
+                    None => array::push(acc, 0),
+                }
+            });
+            let bb = lowered.0;
+            let node_count = array::length(bb.nodes) / 5;
+            let pool_len = array::length(bb.pool);
+            let table = pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, bb.nodes, bb.pool);
+            {
+                table: table,
+                root_rule: root_rule,
+                error_rule: error_rule,
+                rule_count: rule_count,
+                tok_count: tok_count,
+                node_count: node_count,
+                pool_len: pool_len,
+            }
+        }
+    };
+
+def table_bytes: Fn(CompiledParser) -> Bytes = fn(cp) { cp.table };
+
+def parse_with_lexer: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> ParseOutput =
+    fn(lx, cp, src) {
+        let out = parse_source(lx.table, cp.table, src, 0, lx.error_kind_id);
+        {
+            events: out.0,
+            tokens: out.1,
+            dynamic_texts: out.2,
+            errors: out.3,
+        }
+    };
+
+# ============================================================================
+# Source-Free Reconstruction & Pretty Printing from Flat Events
+# ============================================================================
+
+def reconstruct_from_events: for(K) Fn(lex::Lexer(K), Array((Int, Int)), Array((Int, Int)), Array(String)) -> String =
+    fn(lx, events, tokens, dynamic_texts) {
+        let ordered = array::fold(events, [].ty!(Array((Int, Int))), fn(acc, ev) {
+            if ev.0 == 2 {
+                match array::get(tokens, ev.1) {
+                    Some(pair) => array::push(acc, pair),
+                    None => acc,
+                }
+            } else {
+                acc
+            }
+        });
+        lex::reconstruct_raw(lx, ordered, dynamic_texts)
+    };
+
+def write_indent: Fn(fmt::Fmt, Int) -> fmt::Fmt = fn(f, depth) {
+    if depth <= 0 { f } else { write_indent(fmt::write_str(f, "  "), depth - 1) }
+};
+
+def render_events: Fn(Array((Int, Int)), Array((Int, Int)), Array(String), Array(lex::TokenRepr), Fn(Int) -> String, Fn(Int) -> String) -> String =
+    fn(events, tokens, dynamic_texts, reprs, rule_name_fn, tok_name_fn) {
+        let res = array::fold(events, (fmt::empty(), 0, 0), fn(acc, ev) {
+            let f = acc.0;
+            let depth = acc.1;
+            let dyn_i = acc.2;
+            if ev.0 == 0 {
+                let f1 = fmt::write_str(fmt::write_str(write_indent(f, depth), rule_name_fn(ev.1)), "\n");
+                (f1, depth + 1, dyn_i)
+            } else if ev.0 == 1 {
+                let nd = if depth > 0 { depth - 1 } else { 0 };
+                (f, nd, dyn_i)
+            } else {
+                match array::get(tokens, ev.1) {
+                    None => (f, depth, dyn_i),
+                    Some(tp) => {
+                        let kid = tp.0;
+                        let tlen = tp.1;
+                        let f1 = fmt::write_str(write_indent(f, depth), tok_name_fn(kid));
+                        let rep = array::get(reprs, kid);
+                        let step = match rep {
+                            Some(lex::TokenRepr::Fixed(_)) => (f1, dyn_i),
+                            Some(lex::TokenRepr::Repeat(_)) =>
+                                (fmt::write_str(fmt::write_int(fmt::write_str(f1, "("), tlen), ")"), dyn_i),
+                            Some(lex::TokenRepr::AffixRepeat(_)) =>
+                                (fmt::write_str(fmt::write_int(fmt::write_str(f1, "("), tlen), ")"), dyn_i),
+                            _ => match array::get(dynamic_texts, dyn_i) {
+                                Some(s) => (fmt::write_str(fmt::write_str(fmt::write_str(f1, "(\""), s), "\")"), dyn_i + 1),
+                                None => (f1, dyn_i + 1),
+                            },
+                        };
+                        (fmt::write_str(step.0, "\n"), depth, step.1)
+                    },
+                }
+            }
+        });
+        fmt::render(res.0)
+    };
+
+pub use self::{
+    PrefixRule, InfixRule, PostfixRule, PrattSpec, Pat, RuleDef,
+    CompiledParser, ParseOutput,
+    tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
+    pratt, recover_until, with_mode, prefix, infix_left, infix_right, postfix,
+    define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
+    reconstruct_from_events, render_events,
+    pack_parser_table, parse_source,
+};

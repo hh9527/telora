@@ -621,3 +621,590 @@ const __lexDfaLexAll = (table, src, initMode, errKind) => {
   return [tokens, dynTexts];
 };
 "#;
+
+pub const PARSER_PREAMBLE: &str = r#"
+const __parPackTable = (rootRule, errRule, triviaFlags, ruleRoots, nodesFlat, pool) => {
+  const tokCount = triviaFlags.length;
+  const ruleCount = ruleRoots.length;
+  const nodeCount = (nodesFlat.length / 5) | 0;
+  const poolLen = pool.length;
+  const offTrivia = 44;
+  const offRuleRoots = offTrivia + tokCount;
+  const offNodes = offRuleRoots + 4 * ruleCount;
+  const offPool = offNodes + 12 * nodeCount;
+  const totalLen = offPool + 4 * poolLen;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x54; out[1] = 0x50; out[2] = 0x58; out[3] = 0x31; // "TPX1"
+  dv.setUint32(4, rootRule >>> 0, true);
+  dv.setUint32(8, errRule >>> 0, true);
+  dv.setUint32(12, ruleCount >>> 0, true);
+  dv.setUint32(16, tokCount >>> 0, true);
+  dv.setUint32(20, nodeCount >>> 0, true);
+  dv.setUint32(24, poolLen >>> 0, true);
+  dv.setUint32(28, offTrivia >>> 0, true);
+  dv.setUint32(32, offRuleRoots >>> 0, true);
+  dv.setUint32(36, offNodes >>> 0, true);
+  dv.setUint32(40, offPool >>> 0, true);
+  for (let i = 0; i < tokCount; i++) out[offTrivia + i] = triviaFlags[i] & 0xFF;
+  for (let i = 0; i < ruleCount; i++) dv.setUint32(offRuleRoots + i * 4, ruleRoots[i] >>> 0, true);
+  for (let i = 0; i < nodeCount; i++) {
+    const si = i * 5;
+    const di = offNodes + i * 12;
+    out[di] = nodesFlat[si] & 0xFF;
+    out[di + 1] = nodesFlat[si + 1] & 0xFF;
+    dv.setUint16(di + 2, nodesFlat[si + 2] & 0xFFFF, true);
+    dv.setUint32(di + 4, nodesFlat[si + 3] >>> 0, true);
+    dv.setUint32(di + 8, nodesFlat[si + 4] >>> 0, true);
+  }
+  for (let i = 0; i < poolLen; i++) dv.setUint32(offPool + i * 4, pool[i] >>> 0, true);
+  return out;
+};
+const __parParseSource = (lt, pt, src, initMode, errKind) => {
+  const ldv = new DataView(lt.buffer, lt.byteOffset, lt.byteLength);
+  const pdv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+  const offRuleActions = ldv.getUint32(32, true);
+  const rootRule = pdv.getUint32(4, true);
+  const errRule = pdv.getUint32(8, true);
+  const tokCount = pdv.getUint32(16, true);
+  const offTrivia = pdv.getUint32(28, true);
+  const offRuleRoots = pdv.getUint32(32, true);
+  const offNodes = pdv.getUint32(36, true);
+  const offPool = pdv.getUint32(40, true);
+  const bytes = __enc.encode(src);
+  const isTrivia = (k) => k >= 0 && k < tokCount && pt[offTrivia + k] !== 0;
+  const ruleRoot = (r) => pdv.getUint32(offRuleRoots + r * 4, true);
+  const poolAt = (i) => pdv.getUint32(offPool + i * 4, true);
+  const nodeAt = (nid) => {
+    const b = offNodes + nid * 12;
+    return [pt[b], pt[b + 1], pdv.getUint16(b + 2, true), pdv.getUint32(b + 4, true), pdv.getUint32(b + 8, true)];
+  };
+
+  // Pull lexer (TLX2) with exact rewind for WithMode
+  const tokens = [];
+  const dynTexts = [];
+  const snaps = [];
+  let bytePos = 0, curMode = initMode, curParam = 0, spanStart = -1;
+  const lexStack = [];
+  const emitTok = (kind, isDyn, start, end, snap) => {
+    snaps.push(snap);
+    tokens.push([kind, end - start]);
+    if (isDyn) dynTexts.push(__decFatal.decode(bytes.subarray(start, end)));
+  };
+  const lexOne = (ovMode) => {
+    while (bytePos < bytes.length) {
+      const pos = bytePos;
+      const wantMode = ovMode >= 0 ? ovMode : curMode;
+      const snap = [pos, dynTexts.length, wantMode, curMode, curParam, lexStack.length, spanStart];
+      const [ruleId, nextPos] = __lexStepBytes(lt, ldv, bytes, pos, wantMode);
+      if (ruleId > 0 && nextPos > pos) {
+        const base = offRuleActions + (ruleId - 1) * 8;
+        const kind = ldv.getUint16(base, true);
+        const altKind = ldv.getUint16(base + 2, true);
+        const flags = lt[base + 4];
+        const op = lt[base + 5];
+        const argMode = lt[base + 6];
+        const argParam = lt[base + 7];
+        if (op <= 4) {
+          if (op === 1) { curMode = argMode; curParam = 0; }
+          else if (op === 2) { if (lexStack.length < 256) lexStack.push([curMode, curParam]); curMode = argMode; curParam = 0; }
+          else if (op === 3) { if (lexStack.length > 0) { const f = lexStack.pop(); curMode = f[0]; curParam = f[1]; } }
+          else if (op === 4) { curParam = (curParam + 1) >>> 0; }
+          bytePos = nextPos;
+          if ((flags & 8) !== 0) {
+            if (spanStart < 0) spanStart = pos;
+          } else {
+            const s = spanStart >= 0 ? spanStart : pos;
+            spanStart = -1;
+            if ((flags & 4) === 0) { emitTok(kind, (flags & 1) !== 0, s, nextPos, snap); return true; }
+          }
+        } else if (op === 5) {
+          bytePos = nextPos;
+          if (curParam > 0) {
+            curParam--;
+            if ((flags & 8) !== 0) {
+              if (spanStart < 0) spanStart = pos;
+            } else {
+              const s = spanStart >= 0 ? spanStart : pos;
+              spanStart = -1;
+              if ((flags & 4) === 0) { emitTok(altKind, (flags & 2) !== 0, s, nextPos, snap); return true; }
+            }
+          } else {
+            if (lexStack.length > 0) { const f = lexStack.pop(); curMode = f[0]; curParam = f[1]; }
+            const s = spanStart >= 0 ? spanStart : pos;
+            spanStart = -1;
+            if ((flags & 4) === 0) { emitTok(kind, (flags & 1) !== 0, s, nextPos, snap); return true; }
+          }
+        } else if (op === 6) {
+          let flushed = false;
+          if (spanStart >= 0 && spanStart < pos) {
+            emitTok(altKind, (flags & 2) !== 0, spanStart, pos, snap);
+            spanStart = -1;
+            flushed = true;
+          }
+          const cap = Math.max(0, (nextPos - pos) - argParam);
+          if (lexStack.length < 256) lexStack.push([curMode, curParam]);
+          curMode = argMode;
+          curParam = cap >>> 0;
+          bytePos = nextPos;
+          if ((flags & 8) !== 0) spanStart = pos;
+          else if ((flags & 4) === 0) {
+            const snap2 = [snap[0], dynTexts.length, snap[2], snap[3], snap[4], snap[5], snap[6]];
+            emitTok(kind, (flags & 1) !== 0, pos, nextPos, snap2);
+            return true;
+          }
+          if (flushed) return true;
+        } else if (op === 7) {
+          const cand = Math.max(0, (nextPos - pos) - argParam);
+          if (cand >= curParam) {
+            let flushed = false;
+            if (spanStart >= 0 && spanStart < pos) {
+              emitTok(altKind, (flags & 2) !== 0, spanStart, pos, snap);
+              spanStart = -1;
+              flushed = true;
+            }
+            const emitEnd = Math.min(nextPos, pos + argParam + curParam);
+            if (lexStack.length > 0) { const f = lexStack.pop(); curMode = f[0]; curParam = f[1]; }
+            bytePos = emitEnd;
+            if ((flags & 4) === 0) {
+              const snap2 = [snap[0], dynTexts.length, snap[2], snap[3], snap[4], snap[5], snap[6]];
+              emitTok(kind, (flags & 1) !== 0, pos, emitEnd, snap2);
+              return true;
+            }
+            if (flushed) return true;
+          } else {
+            if (spanStart < 0) spanStart = pos;
+            bytePos = nextPos;
+          }
+        } else {
+          bytePos = nextPos;
+        }
+      } else {
+        if (spanStart >= 0 && spanStart < pos) {
+          emitTok(errKind, true, spanStart, pos, snap);
+          spanStart = -1;
+          return true;
+        }
+        const b = bytes[pos];
+        const rawStep = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+        const step = Math.min(rawStep, bytes.length - pos);
+        bytePos = pos + step;
+        emitTok(errKind, true, pos, pos + step, snap);
+        return true;
+      }
+    }
+    if (spanStart >= 0 && spanStart < bytes.length) {
+      const ss = spanStart;
+      spanStart = -1;
+      emitTok(errKind, true, ss, bytes.length, [ss, dynTexts.length, curMode, curMode, curParam, lexStack.length, -1]);
+      return true;
+    }
+    return false;
+  };
+  const ensure = (idx, ovMode) => {
+    if (idx < tokens.length) {
+      const sn = snaps[idx];
+      const want = ovMode >= 0 ? ovMode : sn[3];
+      if (sn[2] === want) return true;
+      tokens.length = idx;
+      snaps.length = idx;
+      dynTexts.length = sn[1];
+      bytePos = sn[0];
+      curMode = sn[3];
+      curParam = sn[4];
+      lexStack.length = sn[5];
+      spanStart = sn[6];
+    }
+    while (tokens.length <= idx) {
+      if (!lexOne(ovMode)) return false;
+    }
+    return true;
+  };
+
+  // EventBuilder & explicit-stack VM
+  const rawEvents = [];
+  const errors = [];
+  const frames = [];
+  const cps = [];
+  let tokPos = 0, ovMode = -1, resOk = false, resComm = false;
+
+  const peekNT = () => {
+    let idx = tokPos;
+    while (ensure(idx, ovMode)) {
+      const k = tokens[idx][0];
+      if (isTrivia(k)) idx++;
+      else return [idx, k];
+    }
+    return [idx, -1];
+  };
+  const flushTrivia = () => {
+    while (ensure(tokPos, ovMode)) {
+      if (isTrivia(tokens[tokPos][0])) {
+        rawEvents.push([2, tokPos, -1]);
+        tokPos++;
+      } else break;
+    }
+  };
+  const tryConsume = (exp) => {
+    const [, pk] = peekNT();
+    if (pk === exp) {
+      flushTrivia();
+      rawEvents.push([2, tokPos, -1]);
+      tokPos++;
+      return true;
+    }
+    return false;
+  };
+  const startAt = (cp, rid) => {
+    const e = rawEvents[cp];
+    if (e[0] === 3) {
+      rawEvents[cp] = [0, rid, -1];
+      return cp;
+    }
+    const pIdx = rawEvents.length;
+    rawEvents.push([0, rid, -1]);
+    e[2] = pIdx;
+    return pIdx;
+  };
+  const prattContinue = (nid, minBp, cpIdx, startPostIdx) => {
+    const nd = nodeAt(nid);
+    const desc = nd[4];
+    const infOff = poolAt(desc + 2), infLen = poolAt(desc + 3);
+    const postOff = poolAt(desc + 4), postLen = poolAt(desc + 5);
+    for (let pi = startPostIdx; pi < postLen; pi++) {
+      const base = postOff + pi * 3;
+      const bp = poolAt(base);
+      if (bp >= minBp) {
+        const pfCpIdx = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, tokPos]);
+        frames.push([10, nid, minBp, pi, poolAt(base + 2), pfCpIdx, cpIdx]);
+        frames.push([0, poolAt(base + 1)]);
+        return;
+      }
+    }
+    const [, pk] = peekNT();
+    if (pk >= 0) {
+      for (let ii = 0; ii < infLen; ii++) {
+        const base = infOff + ii * 4;
+        const bp = poolAt(base);
+        if (bp >= minBp && poolAt(base + 2) === pk) {
+          flushTrivia();
+          rawEvents.push([2, tokPos, -1]);
+          tokPos++;
+          const nextBp = poolAt(base + 1) !== 0 ? bp : bp + 1;
+          frames.push([11, nid, minBp, poolAt(base + 3), cpIdx]);
+          frames.push([0, nid | (nextBp << 20)]);
+          return;
+        }
+      }
+    }
+    const cp = cps[cpIdx];
+    cps.length = cpIdx;
+    resOk = true;
+    resComm = cp[3];
+  };
+
+  // Start root
+  const rCpIdx = cps.length;
+  cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+  rawEvents.push([0, rootRule, -1]);
+  frames.push([1, rCpIdx]);
+  frames.push([0, ruleRoot(rootRule)]);
+
+  while (frames.length > 0) {
+    const fr = frames.pop();
+    const tag = fr[0];
+    if (tag === 0) {
+      const enc = fr[1];
+      const minBp = enc >>> 20;
+      const nid = enc & 0xFFFFF;
+      const nd = nodeAt(nid);
+      const op = nd[0];
+      if (op === 0) {
+        resOk = tryConsume(nd[2]);
+        resComm = resOk;
+      } else if (op === 1) {
+        if (!tryConsume(nd[2])) {
+          const [, pk] = peekNT();
+          errors.push([tokPos, nd[2], pk]);
+        }
+        resOk = true; resComm = true;
+      } else if (op === 2) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        rawEvents.push([0, nd[2], -1]);
+        frames.push([1, ci]);
+        frames.push([0, ruleRoot(nd[2])]);
+      } else if (op === 3) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        rawEvents.push([0, nd[2], -1]);
+        frames.push([1, ci]);
+        frames.push([0, nd[3]]);
+      } else if (op === 4) {
+        const cnt = nd[4];
+        if (cnt === 0) { resOk = true; resComm = false; }
+        else {
+          const ci = cps.length;
+          cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+          frames.push([2, nd[3], 1, cnt, ci]);
+          frames.push([0, poolAt(nd[3])]);
+        }
+      } else if (op === 5) {
+        const cnt = nd[4];
+        if (cnt === 0) { resOk = false; resComm = false; }
+        else {
+          const ci = cps.length;
+          cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+          frames.push([3, nd[3], 1, cnt, ci]);
+          frames.push([0, poolAt(nd[3])]);
+        }
+      } else if (op === 6) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        frames.push([4, ci]);
+        frames.push([0, nd[3]]);
+      } else if (op === 7) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, tokPos]);
+        frames.push([5, nd[3], ci]);
+        frames.push([0, nd[3]]);
+      } else if (op === 8) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, tokPos]);
+        frames.push([6, nd[3], nd[2], (nd[1] & 1) !== 0, 0, ci]);
+        frames.push([0, nd[3]]);
+      } else if (op === 9) {
+        if (!tryConsume(nd[2])) { resOk = false; resComm = false; }
+        else {
+          frames.push([7, nd[4]]);
+          frames.push([0, nd[3]]);
+        }
+      } else if (op === 10) {
+        const desc = nd[4];
+        const preOff = poolAt(desc), preLen = poolAt(desc + 1);
+        const ph = rawEvents.length;
+        rawEvents.push([3, 0, -1]);
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, ph]);
+        const [, pk] = peekNT();
+        let matched = null;
+        if (pk >= 0) {
+          for (let pi = 0; pi < preLen; pi++) {
+            const base = preOff + pi * 3;
+            if (poolAt(base + 1) === pk) { matched = [poolAt(base), poolAt(base + 2)]; break; }
+          }
+        }
+        if (matched !== null) {
+          flushTrivia();
+          rawEvents.push([2, tokPos, -1]);
+          tokPos++;
+          frames.push([8, nid, minBp, matched[1], ci]);
+          frames.push([0, nid | (matched[0] << 20)]);
+        } else {
+          frames.push([9, nid, minBp, ci]);
+          frames.push([0, nd[3]]);
+        }
+      } else if (op === 11) {
+        frames.push([12, nd[4], nd[2]]);
+        frames.push([0, nd[3]]);
+      } else if (op === 12) {
+        frames.push([13, ovMode]);
+        ovMode = nd[2];
+        frames.push([0, nd[3]]);
+      } else {
+        resOk = false; resComm = false;
+      }
+    } else if (tag === 1) {
+      const ci = fr[1]; const cp = cps[ci]; cps.length = ci;
+      if (resOk || resComm) rawEvents.push([1, 0, -1]);
+      else { tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; }
+    } else if (tag === 2) {
+      const [, pOff, nextI, cnt, ci] = fr;
+      const newC = cps[ci][3] || resComm;
+      if (resOk) {
+        if (nextI < cnt) {
+          cps[ci][3] = newC;
+          frames.push([2, pOff, nextI + 1, cnt, ci]);
+          frames.push([0, poolAt(pOff + nextI)]);
+        } else {
+          cps.length = ci; resOk = true; resComm = newC;
+        }
+      } else {
+        const cp = cps[ci];
+        if (!newC) { tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; }
+        cps.length = ci; resOk = false; resComm = newC;
+      }
+    } else if (tag === 3) {
+      const [, pOff, nextI, cnt, ci] = fr;
+      if (resOk || resComm) { cps.length = ci; }
+      else {
+        const cp = cps[ci];
+        tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2];
+        if (nextI < cnt) {
+          frames.push([3, pOff, nextI + 1, cnt, ci]);
+          frames.push([0, poolAt(pOff + nextI)]);
+        } else {
+          cps.length = ci; resOk = false; resComm = false;
+        }
+      }
+    } else if (tag === 4) {
+      const ci = fr[1]; const cp = cps[ci];
+      if (!resOk && !resComm) {
+        tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2];
+        resOk = true; resComm = false;
+      }
+      cps.length = ci;
+    } else if (tag === 5) {
+      const [, childN, ci] = fr;
+      if (resOk && tokPos > cps[ci][4]) {
+        cps[ci][3] = true; cps[ci][4] = tokPos;
+        cps[ci][0] = tokPos; cps[ci][1] = rawEvents.length; cps[ci][2] = errors.length;
+        frames.push([5, childN, ci]);
+        frames.push([0, childN]);
+      } else if (!resOk && resComm) {
+        cps.length = ci;
+      } else {
+        const cp = cps[ci];
+        tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2];
+        cps.length = ci; resOk = true; resComm = cp[3];
+      }
+    } else if (tag === 6) {
+      const [, elemN, sepT, allowT, phase, ci] = fr;
+      if (phase === 0) {
+        if (resOk && tokPos > cps[ci][4]) {
+          cps[ci][3] = true;
+          if (tryConsume(sepT)) {
+            cps[ci][4] = tokPos;
+            frames.push([6, elemN, sepT, allowT, 1, ci]);
+            frames.push([0, elemN]);
+          } else { cps.length = ci; resOk = true; resComm = true; }
+        } else if (resComm) { cps.length = ci; }
+        else {
+          const cp = cps[ci];
+          tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2];
+          cps.length = ci; resOk = true; resComm = false;
+        }
+      } else {
+        if (resOk && tokPos > cps[ci][4]) {
+          if (tryConsume(sepT)) {
+            cps[ci][4] = tokPos;
+            frames.push([6, elemN, sepT, allowT, 1, ci]);
+            frames.push([0, elemN]);
+          } else { cps.length = ci; resOk = true; resComm = true; }
+        } else if (resComm) {
+          cps.length = ci; resOk = false; resComm = true;
+        } else {
+          if (!allowT) { const [, pk] = peekNT(); errors.push([tokPos, -2, pk]); }
+          cps.length = ci; resOk = true; resComm = true;
+        }
+      }
+    } else if (tag === 7) {
+      if (!tryConsume(fr[1])) { const [, pk] = peekNT(); errors.push([tokPos, fr[1], pk]); }
+      resOk = true; resComm = true;
+    } else if (tag === 8) {
+      const [, nid, minBp, preRule, ci] = fr;
+      if (!resOk) { const [, pk] = peekNT(); errors.push([tokPos, -3, pk]); }
+      cps[ci][4] = startAt(cps[ci][4], preRule);
+      rawEvents.push([1, 0, -1]);
+      cps[ci][3] = true;
+      prattContinue(nid, minBp, ci, 0);
+    } else if (tag === 9) {
+      const [, nid, minBp, ci] = fr;
+      if (!resOk) { cps.length = ci; }
+      else { cps[ci][3] = resComm; prattContinue(nid, minBp, ci, 0); }
+    } else if (tag === 10) {
+      const [, nid, minBp, postIdx, pfRule, pfCi, ci] = fr;
+      const pfCp = cps[pfCi];
+      if ((resOk && tokPos > pfCp[4]) || (!resOk && resComm)) {
+        cps.length = pfCi;
+        cps[ci][4] = startAt(cps[ci][4], pfRule);
+        rawEvents.push([1, 0, -1]);
+        cps[ci][3] = true;
+        prattContinue(nid, minBp, ci, 0);
+      } else {
+        tokPos = pfCp[0]; rawEvents.length = pfCp[1]; errors.length = pfCp[2];
+        cps.length = pfCi;
+        prattContinue(nid, minBp, ci, postIdx + 1);
+      }
+    } else if (tag === 11) {
+      const [, nid, minBp, infRule, ci] = fr;
+      if (!resOk) { const [, pk] = peekNT(); errors.push([tokPos, -3, pk]); }
+      cps[ci][4] = startAt(cps[ci][4], infRule);
+      rawEvents.push([1, 0, -1]);
+      cps[ci][3] = true;
+      prattContinue(nid, minBp, ci, 0);
+    } else if (tag === 12) {
+      const [, syncOff, syncLen] = fr;
+      if (!resOk && !resComm) continue;
+      const isSync = (k) => {
+        if (k < 0) return true;
+        for (let si = 0; si < syncLen; si++) if (poolAt(syncOff + si) === k) return true;
+        return false;
+      };
+      const [, pk] = peekNT();
+      if (resOk && isSync(pk)) continue;
+      const errPos = tokPos;
+      let skipped = false;
+      while (ensure(tokPos, ovMode)) {
+        const [, cpk] = peekNT();
+        if (isSync(cpk)) break;
+        if (!skipped) { rawEvents.push([0, errRule, -1]); skipped = true; }
+        flushTrivia();
+        if (ensure(tokPos, ovMode)) { rawEvents.push([2, tokPos, -1]); tokPos++; }
+      }
+      if (skipped) {
+        rawEvents.push([1, 0, -1]);
+        errors.push([errPos, -2, pk]);
+        resOk = true; resComm = true;
+      }
+    } else if (tag === 13) {
+      ovMode = fr[1];
+    }
+  }
+
+  // Trailing tokens flush
+  const [, tailPk] = peekNT();
+  if (tailPk >= 0) {
+    const popF = rawEvents.length > 0 && rawEvents[rawEvents.length - 1][0] === 1;
+    if (popF) rawEvents.pop();
+    errors.push([tokPos, -2, tailPk]);
+    rawEvents.push([0, errRule, -1]);
+    while (ensure(tokPos, ovMode)) { rawEvents.push([2, tokPos, -1]); tokPos++; }
+    rawEvents.push([1, 0, -1]);
+    if (popF) rawEvents.push([1, 0, -1]);
+  } else if (ensure(tokPos, ovMode)) {
+    const popF = rawEvents.length > 0 && rawEvents[rawEvents.length - 1][0] === 1;
+    if (popF) rawEvents.pop();
+    while (ensure(tokPos, ovMode)) { rawEvents.push([2, tokPos, -1]); tokPos++; }
+    if (popF) rawEvents.push([1, 0, -1]);
+  }
+
+  // Resolve forward_parent chains in O(N)
+  const isFwd = new Uint8Array(rawEvents.length);
+  for (let i = 0; i < rawEvents.length; i++) {
+    if (rawEvents[i][0] === 0 && rawEvents[i][2] >= 0) isFwd[rawEvents[i][2]] = 1;
+  }
+  const events = [];
+  const chain = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const e = rawEvents[i];
+    if (e[0] === 0) {
+      if (isFwd[i]) continue;
+      chain.length = 0;
+      let cur = i;
+      while (cur >= 0) {
+        const ce = rawEvents[cur];
+        chain.push(ce[1]);
+        cur = ce[2];
+      }
+      for (let j = chain.length - 1; j >= 0; j--) events.push([0, chain[j]]);
+    } else if (e[0] === 1) {
+      events.push([1, 0]);
+    } else if (e[0] === 2) {
+      events.push([2, e[1]]);
+    }
+  }
+  return [events, tokens, dynTexts, errors];
+};
+"#;
