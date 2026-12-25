@@ -369,7 +369,29 @@ function makeTeloraHostImports(host, gcHolder, sdkCallFn) {
       return makeBytesVal(loc, host.readOut());
     },
     hash_eq: (a, b) => host.exports.hash_eq(a, b),
-    sort_string_pairs: () => 0,
+    sort_string_pairs: (ks, vs, len) => {
+      const entries = [];
+      for (let i = 0; i < len; i++) {
+        const kRef = gc().__telora_gc_any_arr_get(ks, i);
+        const vRef = gc().__telora_gc_any_arr_get(vs, i);
+        const kLen = gc().__telora_gc_str_len(kRef);
+        gc().__telora_gc_mem_ensure(kLen + 1);
+        gc().__telora_gc_str_to_mem(kRef, 0);
+        const kb = new Uint8Array(gc().__telora_gc_mem.buffer).slice(0, kLen);
+        entries.push({ k: dec.decode(kb), kb, kRef, vRef });
+      }
+      entries.sort((a, b) => {
+        const n = Math.min(a.kb.length, b.kb.length);
+        for (let i = 0; i < n; i++) if (a.kb[i] !== b.kb[i]) return a.kb[i] - b.kb[i];
+        return a.kb.length - b.kb.length;
+      });
+      for (let i = 0; i < len; i++) {
+        gc().__telora_gc_any_arr_set(ks, i, entries[i].kRef);
+        gc().__telora_gc_any_arr_set(vs, i, entries[i].vRef);
+        if (i > 0 && entries[i].k === entries[i - 1].k) return i;
+      }
+      return -1;
+    },
     path_op: (op, arr, s, e, loc) => {
       const b = readArr(arr, s, e);
       const rc = host.withBytes(b, (p, l) => host.exports.path_op(op, p, l));

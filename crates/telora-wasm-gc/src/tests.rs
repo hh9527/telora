@@ -17,6 +17,7 @@ mod bench_type_structure;
 mod core_lang;
 mod host_wasm;
 mod json_encode;
+mod lexer;
 mod node_compiler_wasm;
 mod sdk_abi_and_auto_plugins;
 mod sdk_host;

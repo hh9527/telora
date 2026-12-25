@@ -1,4 +1,7 @@
 native length: Fn(String) -> Int;
+native byte_len: Fn(String) -> Int;
+native byte_at: Fn(String, Int) -> Int;
+native slice_bytes: Fn(String, Int, Int) -> Option(String);
 native join: Fn(Array(String), String) -> String;
 native join_lines: Fn(Array(String)) -> String;
 native split: Fn(String, String) -> Array(String);
@@ -21,6 +24,9 @@ def parse: for(A: FromStr) Fn(String) -> Result(A, ParseError) = fn(input) {
 
 impl String {
     pub def length: Fn(Self) -> Int = fn(s) { length(s) };
+    pub def byte_len: Fn(Self) -> Int = fn(s) { byte_len(s) };
+    pub def byte_at: Fn(Self, Int) -> Int = fn(s, i) { byte_at(s, i) };
+    pub def slice_bytes: Fn(Self, Int, Int) -> Option(String) = fn(s, start, end) { slice_bytes(s, start, end) };
     pub def is_empty: Fn(Self) -> Bool = fn(s) { length(s) == 0 };
     pub def split: Fn(Self, String) -> Array(String) = fn(s, sep) { split(s, sep) };
     pub def lines: Fn(Self) -> Array(String) = fn(s) { lines(s) };
@@ -39,4 +45,4 @@ impl Array(String) {
     pub def join_lines: Fn(Self) -> String = fn(xs) { join_lines(xs) };
 };
 
-pub use self::{ length, join, join_lines, split, lines, starts_with, ends_with, contains, replace, indent, ensure_trailing_newline, trim_margin, parse, FromStr, ParseError, decode_by_parse, encode_by_display };
+pub use self::{ length, byte_len, byte_at, slice_bytes, join, join_lines, split, lines, starts_with, ends_with, contains, replace, indent, ensure_trailing_newline, trim_margin, parse, FromStr, ParseError, decode_by_parse, encode_by_display };

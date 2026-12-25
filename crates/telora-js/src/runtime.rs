@@ -427,3 +427,118 @@ const __hashUpdateInt = (st, n) => {
 };
 const __hashFinish = (st) => __sha256Bytes(st.__hash);
 "#;
+
+pub const LEXER_PREAMBLE: &str = r#"
+const __decFatal = new TextDecoder("utf-8", { fatal: true });
+const __strByteLen = (s) => __enc.encode(s).length;
+const __strByteAt = (s, i) => {
+  const b = __enc.encode(s);
+  if (!Number.isSafeInteger(i) || i < 0 || i >= b.length) return -1;
+  return b[i];
+};
+const __strSliceBytes = (s, start, end) => {
+  const b = __enc.encode(s);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || end > b.length) {
+    return { tag: "None" };
+  }
+  if (start < b.length && (b[start] & 0xC0) === 0x80) return { tag: "None" };
+  if (end < b.length && (b[end] & 0xC0) === 0x80) return { tag: "None" };
+  try {
+    return { tag: "Some", value: __decFatal.decode(b.subarray(start, end)) };
+  } catch (_e) {
+    return { tag: "None" };
+  }
+};
+const __lexByteToAscii = (b) => {
+  const c = b < 0 ? 0 : b > 127 ? 127 : b | 0;
+  return String.fromCharCode(c);
+};
+const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, accept, ruleKinds, ruleFlags) => {
+  const modeCount = modeStarts.length;
+  const ruleCount = ruleKinds.length;
+  const offModeStarts = 296;
+  const offTrans = offModeStarts + 4 * modeCount;
+  const offAccept = offTrans + 4 * numStates * numClasses;
+  const offRuleKinds = offAccept + 2 * numStates;
+  const offRuleFlags = offRuleKinds + 2 * ruleCount;
+  const totalLen = offRuleFlags + ruleCount;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x54; out[1] = 0x4C; out[2] = 0x58; out[3] = 0x31; // "TLX1"
+  dv.setUint32(4, modeCount, true);
+  dv.setUint32(8, numClasses, true);
+  dv.setUint32(12, numStates, true);
+  dv.setUint32(16, ruleCount, true);
+  dv.setUint32(20, offModeStarts, true);
+  dv.setUint32(24, offTrans, true);
+  dv.setUint32(28, offAccept, true);
+  dv.setUint32(32, offRuleKinds, true);
+  dv.setUint32(36, offRuleFlags, true);
+  for (let i = 0; i < byteClass.length; i++) out[40 + i] = byteClass[i] & 0xFF;
+  for (let i = 0; i < modeCount; i++) dv.setUint32(offModeStarts + i * 4, modeStarts[i] >>> 0, true);
+  for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
+  for (let i = 0; i < accept.length; i++) dv.setUint16(offAccept + i * 2, accept[i] & 0xFFFF, true);
+  for (let i = 0; i < ruleCount; i++) dv.setUint16(offRuleKinds + i * 2, ruleKinds[i] & 0xFFFF, true);
+  for (let i = 0; i < ruleCount; i++) out[offRuleFlags + i] = ruleFlags[i] & 0xFF;
+  return out;
+};
+const __lexStepBytes = (table, dv, bytes, pos, mode) => {
+  const modeCount = dv.getUint32(4, true);
+  const numClasses = dv.getUint32(8, true);
+  const offModeStarts = dv.getUint32(20, true);
+  const offTrans = dv.getUint32(24, true);
+  const offAccept = dv.getUint32(28, true);
+  if (pos < 0 || pos >= bytes.length || mode < 0 || mode >= modeCount) return [0, pos];
+  let state = dv.getUint32(offModeStarts + mode * 4, true);
+  let i = pos;
+  let lastRule = 0;
+  let lastEnd = pos;
+  while (i < bytes.length) {
+    const cls = table[40 + bytes[i]];
+    state = dv.getUint32(offTrans + (state * numClasses + cls) * 4, true);
+    if (state === 0) break;
+    i++;
+    const acc = dv.getUint16(offAccept + state * 2, true);
+    if (acc !== 0) {
+      lastRule = acc;
+      lastEnd = i;
+    }
+  }
+  return [lastRule, lastEnd];
+};
+const __lexDfaStep = (table, src, pos, mode) => {
+  const dv = new DataView(table.buffer, table.byteOffset, table.byteLength);
+  const bytes = __enc.encode(src);
+  return __lexStepBytes(table, dv, bytes, pos, mode);
+};
+const __lexDfaLexAll = (table, src, initMode, errKind) => {
+  const dv = new DataView(table.buffer, table.byteOffset, table.byteLength);
+  const offRuleKinds = dv.getUint32(32, true);
+  const offRuleFlags = dv.getUint32(36, true);
+  const bytes = __enc.encode(src);
+  const tokens = [];
+  const dynTexts = [];
+  let pos = 0;
+  while (pos < bytes.length) {
+    const [ruleId, nextPos] = __lexStepBytes(table, dv, bytes, pos, initMode);
+    if (ruleId > 0 && nextPos > pos) {
+      const idx = ruleId - 1;
+      const kind = dv.getUint16(offRuleKinds + idx * 2, true);
+      const flags = table[offRuleFlags + idx];
+      if ((flags & 2) === 0) {
+        tokens.push([kind, nextPos - pos]);
+        if ((flags & 1) !== 0) dynTexts.push(__decFatal.decode(bytes.subarray(pos, nextPos)));
+      }
+      pos = nextPos;
+    } else {
+      const b = bytes[pos];
+      const rawStep = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
+      const step = Math.min(rawStep, bytes.length - pos);
+      tokens.push([errKind, step]);
+      dynTexts.push(__decFatal.decode(bytes.subarray(pos, pos + step)));
+      pos += step;
+    }
+  }
+  return [tokens, dynTexts];
+};
+"#;

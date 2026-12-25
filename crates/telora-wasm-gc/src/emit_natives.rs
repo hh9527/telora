@@ -71,6 +71,7 @@ impl Emitter<'_> {
             (35, _) => self.native_uri(&name),
             (36, "compute") => self.native_sequence_compute(),
             (41, _) => self.native_map(&name),
+            (43, _) => self.native_lexer(&name),
             other => Err(format!("WasmGC: native {other:?} not implemented")),
         }
     }
@@ -143,6 +144,200 @@ impl Emitter<'_> {
                     I::LocalSet(len),
                 ]);
                 self.scalar_int_from(node, len)
+            }
+            "byte_len" => {
+                let len_i32 = self.local(ValType::I32);
+                let len64 = self.local(ValType::I64);
+                self.push_local(a);
+                self.emit(I::StructGet { struct_type_index: TY_STR, field_index: 3 });
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 2 },
+                    I::I32Sub,
+                    I::LocalTee(len_i32),
+                    I::I64ExtendI32U,
+                    I::LocalSet(len64),
+                ]);
+                self.scalar_int_from(node, len64)
+            }
+            "byte_at" => {
+                let idx_v = self.param(1);
+                let arr = self.local(crate::types::ref_concrete(true, crate::types::TY_BYTES));
+                let start = self.local(ValType::I32);
+                let len = self.local(ValType::I32);
+                let idx64 = self.local(ValType::I64);
+                let out64 = self.local(ValType::I64);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 1 },
+                    I::LocalSet(arr),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 2 },
+                    I::LocalSet(start),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 3 },
+                    I::LocalGet(start),
+                    I::I32Sub,
+                    I::LocalSet(len),
+                ]);
+                self.push_local(idx_v);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalTee(idx64),
+                    I::I64Const(0),
+                    I::I64LtS,
+                    I::LocalGet(idx64),
+                    I::LocalGet(len),
+                    I::I64ExtendI32U,
+                    I::I64GeS,
+                    I::I32Or,
+                    I::If(BlockType::Empty),
+                    I::I64Const(-1),
+                    I::LocalSet(out64),
+                    I::Else,
+                    I::LocalGet(arr),
+                    I::RefAsNonNull,
+                    I::LocalGet(start),
+                    I::LocalGet(idx64),
+                    I::I32WrapI64,
+                    I::I32Add,
+                    I::ArrayGetU(crate::types::TY_BYTES),
+                    I::I64ExtendI32U,
+                    I::LocalSet(out64),
+                    I::End,
+                ]);
+                self.scalar_int_from(node, out64)
+            }
+            "slice_bytes" => {
+                let s_val = self.param(1);
+                let e_val = self.param(2);
+                let arr = self.local(crate::types::ref_concrete(true, crate::types::TY_BYTES));
+                let off = self.local(ValType::I32);
+                let len = self.local(ValType::I32);
+                let s64 = self.local(ValType::I64);
+                let e64 = self.local(ValType::I64);
+                let s32 = self.local(ValType::I32);
+                let e32 = self.local(ValType::I32);
+                let ok_bnd = self.local(ValType::I32);
+                let out = self.local_val(output);
+
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 1 },
+                    I::LocalSet(arr),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 2 },
+                    I::LocalSet(off),
+                ]);
+                self.push_local(a);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_STR, field_index: 3 },
+                    I::LocalGet(off),
+                    I::I32Sub,
+                    I::LocalSet(len),
+                ]);
+                self.push_local(s_val);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalSet(s64),
+                ]);
+                self.push_local(e_val);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalSet(e64),
+                ]);
+
+                // Range check: 0 <= s64 <= e64 <= len
+                self.extend([
+                    I::LocalGet(s64),
+                    I::I64Const(0),
+                    I::I64GeS,
+                    I::LocalGet(s64),
+                    I::LocalGet(e64),
+                    I::I64LeS,
+                    I::I32And,
+                    I::LocalGet(e64),
+                    I::LocalGet(len),
+                    I::I64ExtendI32U,
+                    I::I64LeS,
+                    I::I32And,
+                    I::If(BlockType::Empty),
+                    I::LocalGet(s64),
+                    I::I32WrapI64,
+                    I::LocalSet(s32),
+                    I::LocalGet(e64),
+                    I::I32WrapI64,
+                    I::LocalSet(e32),
+                    // Check start char boundary: s32 == len || (arr[off + s32] & 0xC0) != 0x80
+                    I::LocalGet(s32),
+                    I::LocalGet(len),
+                    I::I32Eq,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::I32Const(1),
+                    I::Else,
+                    I::LocalGet(arr),
+                    I::LocalGet(off),
+                    I::LocalGet(s32),
+                    I::I32Add,
+                    I::ArrayGetU(crate::types::TY_BYTES),
+                    I::I32Const(0xC0),
+                    I::I32And,
+                    I::I32Const(0x80),
+                    I::I32Ne,
+                    I::End,
+                    // Check end char boundary: e32 == len || (arr[off + e32] & 0xC0) != 0x80
+                    I::LocalGet(e32),
+                    I::LocalGet(len),
+                    I::I32Eq,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::I32Const(1),
+                    I::Else,
+                    I::LocalGet(arr),
+                    I::LocalGet(off),
+                    I::LocalGet(e32),
+                    I::I32Add,
+                    I::ArrayGetU(crate::types::TY_BYTES),
+                    I::I32Const(0xC0),
+                    I::I32And,
+                    I::I32Const(0x80),
+                    I::I32Ne,
+                    I::End,
+                    I::I32And,
+                    I::LocalSet(ok_bnd),
+                    I::Else,
+                    I::I32Const(0),
+                    I::LocalSet(ok_bnd),
+                    I::End,
+                ]);
+
+                self.extend([I::LocalGet(ok_bnd), I::If(BlockType::Empty)]);
+                let slice_str = self.local(ref_concrete(true, TY_STR));
+                self.push_call_loc();
+                self.extend([
+                    I::LocalGet(arr),
+                    I::RefAsNonNull,
+                    I::LocalGet(off),
+                    I::LocalGet(s32),
+                    I::I32Add,
+                    I::LocalGet(off),
+                    I::LocalGet(e32),
+                    I::I32Add,
+                    I::StructNew(TY_STR),
+                    I::LocalSet(slice_str),
+                ]);
+                let some_v = self.enum_value(node, output, 1, Some(slice_str))?;
+                self.push_local(some_v);
+                self.extend([I::LocalSet(out), I::Else]);
+                let none_v = self.enum_value(node, output, 0, None)?;
+                self.push_local(none_v);
+                self.extend([I::LocalSet(out), I::End]);
+                Ok(out)
             }
             "starts_with" | "ends_with" | "contains" => {
                 let b = self.param(1);

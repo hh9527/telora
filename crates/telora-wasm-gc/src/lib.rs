@@ -10,6 +10,7 @@ pub mod emit_expr;
 mod emit_json_decode;
 mod emit_json_encode;
 mod emit_json_parse;
+mod emit_lexer;
 pub mod emit_natives;
 pub mod emit_natives_coll;
 pub mod emit_ops;

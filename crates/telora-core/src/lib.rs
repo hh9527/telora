@@ -14,6 +14,7 @@ pub mod type_image;
 pub use telora_data::{data_plan, document, json, source};
 pub use test_protocol::{TestContext, TestHost, TestLimits, TestSource};
 pub mod hir_lower;
+pub mod lexer_rt;
 pub mod meta_lower;
 pub mod mir;
 pub mod mir_query;

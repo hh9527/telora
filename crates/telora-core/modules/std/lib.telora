@@ -13,6 +13,7 @@ pub mod fmt;
 pub mod hash;
 pub mod http;
 pub mod json;
+pub mod lexer;
 pub mod map;
 pub mod meta;
 pub mod option;

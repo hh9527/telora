@@ -15,7 +15,12 @@ impl Emitter<'_> {
             (1, "equal") => Ok("(_a, _b) => __eq(_a, _b)".into()),
             (5, _) => self.native_array(name),
             (6, _) => self.native_dict(name),
-            (7, _) => self.native_string(name),
+            (7, _) => {
+                if matches!(name, "byte_len" | "byte_at" | "slice_bytes") {
+                    self.needs_lexer = true;
+                }
+                self.native_string(name)
+            }
             (8, _) => {
                 self.needs_path = true;
                 self.native_path(name)
@@ -76,6 +81,10 @@ impl Emitter<'_> {
                 self.native_uri(name)
             }
             (41, _) => self.native_map(name),
+            (43, _) => {
+                self.needs_lexer = true;
+                self.native_lexer(name)
+            }
             _ => Err(format!("telora-js: native ({module}, {name:?}) not implemented")),
         }
     }
@@ -143,6 +152,9 @@ impl Emitter<'_> {
     fn native_string(&self, name: &str) -> Result<String, String> {
         Ok(match name {
             "length" => "(_s) => __strChars(_s).length".into(),
+            "byte_len" => "(_s) => __strByteLen(_s)".into(),
+            "byte_at" => "(_s, _i) => __strByteAt(_s, _i)".into(),
+            "slice_bytes" => "(_s, _a, _b) => __strSliceBytes(_s, _a, _b)".into(),
             "starts_with" => "(_s, _p) => _s.startsWith(_p)".into(),
             "ends_with" => "(_s, _p) => _s.endsWith(_p)".into(),
             "contains" => "(_s, _p) => _s.includes(_p)".into(),
@@ -203,6 +215,16 @@ impl Emitter<'_> {
             "update_int" => "(_st, _n) => __hashUpdateInt(_st, _n)".into(),
             "finish" => "(_st) => __hashFinish(_st)".into(),
             _ => return Err(format!("telora-js: unknown hash native {name:?}")),
+        })
+    }
+
+    fn native_lexer(&self, name: &str) -> Result<String, String> {
+        Ok(match name {
+            "byte_to_ascii_str" => "(_b) => __lexByteToAscii(_b)".into(),
+            "pack_dfa_table" => "(_ms, _bc, _nc, _ns, _tr, _ac, _rk, _rf) => __lexPackDfaTable(_ms, _bc, _nc, _ns, _tr, _ac, _rk, _rf)".into(),
+            "dfa_step" => "(_t, _s, _p, _m) => __lexDfaStep(_t, _s, _p, _m)".into(),
+            "dfa_lex_all" => "(_t, _s, _m, _e) => __lexDfaLexAll(_t, _s, _m, _e)".into(),
+            _ => return Err(format!("telora-js: unknown lexer native {name:?}")),
         })
     }
 }
