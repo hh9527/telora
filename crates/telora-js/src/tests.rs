@@ -2197,3 +2197,51 @@ pub def answer: (Int, Int, Array(Int)) = {
         serde_json::json!([1250025000, 21, [15, 14, 13, 12, 11]])
     );
 }
+
+#[test]
+fn p0_p1_array_map_and_linear_push_fbip_in_node() {
+    let source = r#"
+use std::array as array;
+use std::map as map;
+
+def build_seq: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, acc) {
+    if i >= n { acc } else { build_seq(i + 1, n, array::push(acc, i * 2)) }
+};
+
+pub def answer: Bool = {
+    # Caller's seed array must NOT be mutated by linear TCO cloning once on entry.
+    let seed = [100];
+    let built = build_seq(0, 5000, seed);
+    let r1 = seed == [100] && array::length(built) == 5001
+        && array::get(built, 0) == Some(100)
+        && array::get(built, 5000) == Some(9998);
+    # Inline linear `array::fold` with `push` accumulator (conditional branch).
+    let evens = array::fold(array::init(2000, fn(i) { i }), [], fn(acc, x) {
+        if x % 2 == 0 { array::push(acc, x) } else { acc }
+    });
+    let r2 = array::length(evens) == 1000 && array::get(evens, 999) == Some(1998);
+    # Slice & set immutability
+    let base = [0, 10, 20, 30, 40];
+    let sl = array::slice(base, 1, 4);
+    let r3 = array::push(sl, 99) == [10, 20, 30, 99] && base == [0, 10, 20, 30, 40];
+    let r4 = array::set(base, 2, 222) == Some([0, 10, 222, 30, 40])
+        && array::set(base, 5, 0) == None
+        && base == [0, 10, 20, 30, 40];
+    # Map O(N log N) from_pairs, binary search, sorted merge, and O(N) HOFs
+    let m = map::from_pairs([(3, "c"), (1, "a1"), (2, "b"), (1, "a2")]);
+    let r5 = map::pairs(m) == [(1, "a2"), (2, "b"), (3, "c")];
+    let r6 = map::pairs(map::merge(m, map::from_pairs([(2, "B"), (4, "d")])))
+        == [(1, "a2"), (2, "B"), (3, "c"), (4, "d")];
+    let r7 = map::pairs(map::map_values(m, fn(v) { `v:\{v}` })) == [(1, "v:a2"), (2, "v:b"), (3, "v:c")];
+    let r8 = map::pairs(map::filter(m, fn(v) { v != "b" })) == [(1, "a2"), (3, "c")];
+    let r9 = map::fold(m, 0, fn(acc, k, _v) { acc + k }) == 6;
+    let r10 = map::length(map::remove(m, 999)) == 3 && map::get(map::remove(m, 2), 2) == None;
+    let big = map::from_pairs(array::init(500, fn(i) { (500 - i, i) }));
+    let r11 = map::length(big) == 500 && map::get(big, 1) == Some(499) && map::get(big, 500) == Some(0);
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}

@@ -784,7 +784,7 @@ impl TypeRegistry {
                     {
                         let mut fields = vec![f_const(ValType::I64)];
                         for &ft in &lay.field_types {
-                            fields.push(f_const(reg.valtype(ft, false)));
+                            fields.push(f_mut(reg.valtype(ft, false)));
                         }
                         reg.rec_types[(w_idx - REC_BASE) as usize] = final_struct(fields);
                     }

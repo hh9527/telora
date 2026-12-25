@@ -221,6 +221,7 @@ pub struct Plan {
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
     pub fn_regex_dfa_match: Option<u32>,
     pub direct_def_fns: BTreeMap<Key, u32>,
+    pub closure_owner_def: BTreeMap<Key, Key>,
     pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
     pub json_direct_decoders: BTreeMap<TypeId, u32>,
     pub json_decode_closures: BTreeMap<Key, (TypeId, TypeId, u32)>,
@@ -297,6 +298,7 @@ impl Plan {
             regex_dfas: Vec::new(),
             fn_regex_dfa_match: None,
             direct_def_fns: BTreeMap::new(),
+            closure_owner_def: BTreeMap::new(),
             unboxed_def_fns: BTreeMap::new(),
             json_direct_decoders: BTreeMap::new(),
             json_decode_closures: BTreeMap::new(),
@@ -1226,6 +1228,9 @@ impl Plan {
                     && let Some(&fn_idx) = plan.functions.get(&actual)
                 {
                     plan.direct_def_fns.insert(k, fn_idx);
+                    if matches!(mir.hir[actual.node.index()].kind, HirKind::Closure) {
+                        plan.closure_owner_def.insert(actual, k);
+                    }
                 }
             }
         }

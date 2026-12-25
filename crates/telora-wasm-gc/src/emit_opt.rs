@@ -26,6 +26,9 @@ impl Emitter<'_> {
         if let Some(v) = self.try_emit_unboxed_call_boxed(call_node)? {
             return Ok(Some(v));
         }
+        if let Some(v) = self.try_emit_self_tco_call(call_node)? {
+            return Ok(Some(v));
+        }
         self.try_emit_direct_call(call_node)
     }
 
@@ -161,6 +164,53 @@ impl Emitter<'_> {
         Ok(Some(self.unwrap_or_return_null(callee_ret_ty, cur_ret)))
     }
 
+    fn sym_captured_or_subject(&self, root: HirId, sym: SymbolId) -> bool {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Closure => {
+                    let mut inner = vec![cur];
+                    while let Some(ic) = inner.pop() {
+                        let ih = &self.mir.hir[ic.index()];
+                        if matches!(ih.kind, HirKind::Variable(_))
+                            && symbol(self.mir, ic).ok() == Some(sym)
+                        {
+                            return true;
+                        }
+                        for e in &ih.children {
+                            inner.push(e.node);
+                        }
+                    }
+                    continue;
+                }
+                HirKind::Raise(_) | HirKind::Panic => {
+                    for e in &h.children {
+                        if e.role == Role::Subject {
+                            let mut sub = vec![e.node];
+                            while let Some(sc) = sub.pop() {
+                                let sh = &self.mir.hir[sc.index()];
+                                if matches!(sh.kind, HirKind::Variable(_))
+                                    && symbol(self.mir, sc).ok() == Some(sym)
+                                {
+                                    return true;
+                                }
+                                for se in &sh.children {
+                                    sub.push(se.node);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        false
+    }
+
     fn closure_body_is_inlinable(&self, body: HirId) -> bool {
         let mut stack = vec![body];
         while let Some(cur) = stack.pop() {
@@ -249,12 +299,93 @@ impl Emitter<'_> {
             return Ok(None);
         };
         let name = name.to_owned();
-        if !matches!(name.as_str(), "map" | "filter" | "fold") {
+        if !matches!(name.as_str(), "map" | "filter" | "fold" | "init") {
             return Ok(None);
         }
         let args = self.call_arguments(call_node)?;
         let output_ty = self.ty(call_node)?;
         match name.as_str() {
+            "init" if args.len() == 2 => {
+                let n_expr = args[0];
+                let clo_expr = args[1];
+                let Some((params, body)) = self.extract_inline_closure(clo_expr, 1) else {
+                    return Ok(None);
+                };
+                let (p_sym, p_ty) = params[0];
+                let out_elem_ty = self.mir.types[output_ty.index()].arguments[0];
+                let out_arr_w = self.types.layouts[output_ty.index()].backing_arr.unwrap();
+                let n64 = self.eval_i64(n_expr)?;
+                let len = self.local(ValType::I32);
+                self.extend([
+                    I::LocalGet(n64),
+                    I::I64Const(0),
+                    I::I64LeS,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::I32Const(0),
+                    I::Else,
+                    I::LocalGet(n64),
+                    I::I32WrapI64,
+                    I::End,
+                    I::LocalSet(len),
+                ]);
+                let dback = self.local(ref_concrete(true, out_arr_w));
+                let i = self.local(ValType::I32);
+                let i64_l = self.local(ValType::I64);
+                self.extend([
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(out_arr_w),
+                    I::LocalSet(dback),
+                    I::I32Const(0),
+                    I::LocalSet(i),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(i),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                    I::LocalGet(i),
+                    I::I64ExtendI32U,
+                    I::LocalSet(i64_l),
+                ]);
+                let safe_unbox = self.mir.types[p_ty.index()].constructor == T::Int
+                    && self.mir.value_adjustments[body.index()].is_none()
+                    && !self.sym_captured_or_subject(body, p_sym);
+                let mapped = if safe_unbox {
+                    let prev = self.unboxed_i64_bindings.insert(p_sym, i64_l);
+                    let saved_tc = std::mem::take(&mut self.tail_calls);
+                    let res = self.expression(body);
+                    self.tail_calls = saved_tc;
+                    match prev {
+                        Some(old) => {
+                            self.unboxed_i64_bindings.insert(p_sym, old);
+                        }
+                        None => {
+                            self.unboxed_i64_bindings.remove(&p_sym);
+                        }
+                    }
+                    let v = res?;
+                    self.adapt(body, self.effective_ty(body)?, out_elem_ty, v)?
+                } else {
+                    let idx_s = self.scalar_int_from(clo_expr, i64_l)?;
+                    self.emit_inlined_body(&[(p_sym, idx_s)], body, out_elem_ty)?
+                };
+                self.push_local(dback);
+                self.emit(I::LocalGet(i));
+                self.push_local(mapped);
+                self.extend([
+                    I::ArraySet(out_arr_w),
+                    I::LocalGet(i),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(i),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                ]);
+                let z = self.local(ValType::I32);
+                self.extend([I::I32Const(0), I::LocalSet(z)]);
+                self.finish_array_view(call_node, output_ty, dback, z, len).map(Some)
+            }
             "map" if args.len() == 2 => {
                 let src_expr = args[0];
                 let clo_expr = args[1];
