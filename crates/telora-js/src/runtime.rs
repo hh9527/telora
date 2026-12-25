@@ -453,18 +453,17 @@ const __lexByteToAscii = (b) => {
   const c = b < 0 ? 0 : b > 127 ? 127 : b | 0;
   return String.fromCharCode(c);
 };
-const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, accept, ruleKinds, ruleFlags) => {
+const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, accept, ruleActions) => {
   const modeCount = modeStarts.length;
-  const ruleCount = ruleKinds.length;
+  const ruleCount = (ruleActions.length / 6) | 0;
   const offModeStarts = 296;
   const offTrans = offModeStarts + 4 * modeCount;
   const offAccept = offTrans + 4 * numStates * numClasses;
-  const offRuleKinds = offAccept + 2 * numStates;
-  const offRuleFlags = offRuleKinds + 2 * ruleCount;
-  const totalLen = offRuleFlags + ruleCount;
+  const offRuleActions = offAccept + 2 * numStates;
+  const totalLen = offRuleActions + 8 * ruleCount;
   const out = new Uint8Array(totalLen);
   const dv = new DataView(out.buffer);
-  out[0] = 0x54; out[1] = 0x4C; out[2] = 0x58; out[3] = 0x31; // "TLX1"
+  out[0] = 0x54; out[1] = 0x4C; out[2] = 0x58; out[3] = 0x32; // "TLX2"
   dv.setUint32(4, modeCount, true);
   dv.setUint32(8, numClasses, true);
   dv.setUint32(12, numStates, true);
@@ -472,14 +471,22 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
   dv.setUint32(20, offModeStarts, true);
   dv.setUint32(24, offTrans, true);
   dv.setUint32(28, offAccept, true);
-  dv.setUint32(32, offRuleKinds, true);
-  dv.setUint32(36, offRuleFlags, true);
+  dv.setUint32(32, offRuleActions, true);
+  dv.setUint32(36, 0, true);
   for (let i = 0; i < byteClass.length; i++) out[40 + i] = byteClass[i] & 0xFF;
   for (let i = 0; i < modeCount; i++) dv.setUint32(offModeStarts + i * 4, modeStarts[i] >>> 0, true);
   for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
   for (let i = 0; i < accept.length; i++) dv.setUint16(offAccept + i * 2, accept[i] & 0xFFFF, true);
-  for (let i = 0; i < ruleCount; i++) dv.setUint16(offRuleKinds + i * 2, ruleKinds[i] & 0xFFFF, true);
-  for (let i = 0; i < ruleCount; i++) out[offRuleFlags + i] = ruleFlags[i] & 0xFF;
+  for (let r = 0; r < ruleCount; r++) {
+    const si = r * 6;
+    const di = offRuleActions + r * 8;
+    dv.setUint16(di, ruleActions[si] & 0xFFFF, true);
+    dv.setUint16(di + 2, ruleActions[si + 1] & 0xFFFF, true);
+    out[di + 4] = ruleActions[si + 2] & 0xFF;
+    out[di + 5] = ruleActions[si + 3] & 0xFF;
+    out[di + 6] = ruleActions[si + 4] & 0xFF;
+    out[di + 7] = ruleActions[si + 5] & 0xFF;
+  }
   return out;
 };
 const __lexStepBytes = (table, dv, bytes, pos, mode) => {
@@ -513,31 +520,103 @@ const __lexDfaStep = (table, src, pos, mode) => {
 };
 const __lexDfaLexAll = (table, src, initMode, errKind) => {
   const dv = new DataView(table.buffer, table.byteOffset, table.byteLength);
-  const offRuleKinds = dv.getUint32(32, true);
-  const offRuleFlags = dv.getUint32(36, true);
+  const offRuleActions = dv.getUint32(32, true);
   const bytes = __enc.encode(src);
   const tokens = [];
   const dynTexts = [];
+  const stack = [];
+  let curMode = initMode;
+  let curParam = 0;
+  let spanStart = -1;
   let pos = 0;
+  const emitTok = (kind, isDyn, start, end) => {
+    tokens.push([kind, end - start]);
+    if (isDyn) dynTexts.push(__decFatal.decode(bytes.subarray(start, end)));
+  };
   while (pos < bytes.length) {
-    const [ruleId, nextPos] = __lexStepBytes(table, dv, bytes, pos, initMode);
+    const [ruleId, nextPos] = __lexStepBytes(table, dv, bytes, pos, curMode);
     if (ruleId > 0 && nextPos > pos) {
-      const idx = ruleId - 1;
-      const kind = dv.getUint16(offRuleKinds + idx * 2, true);
-      const flags = table[offRuleFlags + idx];
-      if ((flags & 2) === 0) {
-        tokens.push([kind, nextPos - pos]);
-        if ((flags & 1) !== 0) dynTexts.push(__decFatal.decode(bytes.subarray(pos, nextPos)));
+      const base = offRuleActions + (ruleId - 1) * 8;
+      const kind = dv.getUint16(base, true);
+      const altKind = dv.getUint16(base + 2, true);
+      const flags = table[base + 4];
+      const op = table[base + 5];
+      const argMode = table[base + 6];
+      const argParam = table[base + 7];
+      if (op <= 4) {
+        if (op === 1) { curMode = argMode; curParam = 0; }
+        else if (op === 2) { if (stack.length < 256) stack.push([curMode, curParam]); curMode = argMode; curParam = 0; }
+        else if (op === 3) { if (stack.length > 0) { const f = stack.pop(); curMode = f[0]; curParam = f[1]; } }
+        else if (op === 4) { curParam = (curParam + 1) >>> 0; }
+        if ((flags & 8) !== 0) {
+          if (spanStart < 0) spanStart = pos;
+        } else {
+          const s = spanStart >= 0 ? spanStart : pos;
+          spanStart = -1;
+          if ((flags & 4) === 0) emitTok(kind, (flags & 1) !== 0, s, nextPos);
+        }
+        pos = nextPos;
+      } else if (op === 5) {
+        if (curParam > 0) {
+          curParam--;
+          if ((flags & 8) !== 0) {
+            if (spanStart < 0) spanStart = pos;
+          } else {
+            const s = spanStart >= 0 ? spanStart : pos;
+            spanStart = -1;
+            if ((flags & 4) === 0) emitTok(altKind, (flags & 2) !== 0, s, nextPos);
+          }
+        } else {
+          if (stack.length > 0) { const f = stack.pop(); curMode = f[0]; curParam = f[1]; }
+          const s = spanStart >= 0 ? spanStart : pos;
+          spanStart = -1;
+          if ((flags & 4) === 0) emitTok(kind, (flags & 1) !== 0, s, nextPos);
+        }
+        pos = nextPos;
+      } else if (op === 6) {
+        if (spanStart >= 0 && spanStart < pos) {
+          emitTok(altKind, (flags & 2) !== 0, spanStart, pos);
+          spanStart = -1;
+        }
+        const cap = Math.max(0, (nextPos - pos) - argParam);
+        if (stack.length < 256) stack.push([curMode, curParam]);
+        curMode = argMode;
+        curParam = cap >>> 0;
+        if ((flags & 8) !== 0) spanStart = pos;
+        else if ((flags & 4) === 0) emitTok(kind, (flags & 1) !== 0, pos, nextPos);
+        pos = nextPos;
+      } else if (op === 7) {
+        const cand = Math.max(0, (nextPos - pos) - argParam);
+        if (cand >= curParam) {
+          if (spanStart >= 0 && spanStart < pos) {
+            emitTok(altKind, (flags & 2) !== 0, spanStart, pos);
+            spanStart = -1;
+          }
+          const emitEnd = Math.min(nextPos, pos + argParam + curParam);
+          if (stack.length > 0) { const f = stack.pop(); curMode = f[0]; curParam = f[1]; }
+          if ((flags & 4) === 0) emitTok(kind, (flags & 1) !== 0, pos, emitEnd);
+          pos = emitEnd;
+        } else {
+          if (spanStart < 0) spanStart = pos;
+          pos = nextPos;
+        }
+      } else {
+        pos = nextPos;
       }
-      pos = nextPos;
     } else {
+      if (spanStart >= 0 && spanStart < pos) {
+        emitTok(errKind, true, spanStart, pos);
+        spanStart = -1;
+      }
       const b = bytes[pos];
       const rawStep = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4;
       const step = Math.min(rawStep, bytes.length - pos);
-      tokens.push([errKind, step]);
-      dynTexts.push(__decFatal.decode(bytes.subarray(pos, pos + step)));
+      emitTok(errKind, true, pos, pos + step);
       pos += step;
     }
+  }
+  if (spanStart >= 0 && spanStart < bytes.length) {
+    emitTok(errKind, true, spanStart, bytes.length);
   }
   return [tokens, dynTexts];
 };

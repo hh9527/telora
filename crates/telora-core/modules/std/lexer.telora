@@ -1,6 +1,7 @@
-# Declarative multi-mode lexer compiler & self-describing token stream runtime.
-# Compiles pure-Telora `Re` rules into a standardized `"TLX1"` binary DFA jump table
-# consumed identically by `telora-wasm-gc`, `telora-js`, and Rust `telora_core::lexer_rt`.
+# Declarative multi-mode stateful lexer compiler & self-describing token stream runtime.
+# Compiles pure-Telora `Re` rules into a standardized `"TLX2"` binary DFA jump table
+# (zero callbacks, zero host bridge) consumed identically by `telora-wasm-gc`,
+# `telora-js`, and Rust `telora_core::lexer_rt`.
 
 use std::array as array;
 use std::dict as dict;
@@ -9,7 +10,8 @@ use std::string as string;
 
 # Native module ID 43
 native byte_to_ascii_str: Fn(Int) -> String;
-native pack_dfa_table: Fn(Array(Int), Array(Int), Int, Int, Array(Int), Array(Int), Array(Int), Array(Int)) -> Bytes;
+# (mode_starts, byte_class, num_classes, num_states, trans, accept, rule_actions[6 * rule_count])
+native pack_dfa_table: Fn(Array(Int), Array(Int), Int, Int, Array(Int), Array(Int), Array(Int)) -> Bytes;
 native dfa_step: Fn(Bytes, String, Int, Int) -> (Int, Int);
 native dfa_lex_all: Fn(Bytes, String, Int, Int) -> (Array((Int, Int)), Array(String));
 
@@ -355,11 +357,24 @@ def pos_set_key: Fn(Array(Int)) -> String = fn(ps) {
 # Glushkov Position-NFA Construction -> Equivalence Classes -> Subset DFA
 # ============================================================================
 
+type Action = enum {
+    Stay,
+    Switch(Int),
+    Push(Int),
+    Pop,
+    IncParam,
+    DecOrPop(Int),           # (alt_kind_id)
+    PushWithLen((Int, Int)), # (target_mode, fixed_len_delta)
+    PopIfLenGe((Int, Int)),  # (fixed_len_delta, body_alt_kind_id)
+};
+
 type RuleSpec = struct {
     mode: Int,
     kind_id: Int,
     pattern: Re,
     skip: Bool,
+    keep_span: Bool,
+    action: Action,
 };
 
 type TableStats = struct {
@@ -621,17 +636,13 @@ def zeros_array: Fn(Int, Array(Int)) -> Array(Int) = fn(n, acc) {
     if n <= 0 { acc } else { zeros_array(n - 1, array::push(acc, 0)) }
 };
 
-def merge_kind_reprs: Fn(Int, Array(RuleSpec)) -> Array(TokenRepr) = fn(kind_count, rules) {
-    let init = array::fold(array::enumerate(zeros_array(kind_count, [])), [].ty!(Array((Bool, TokenRepr))), fn(acc, _p) {
-        array::push(acc, (False, TokenRepr::Dynamic))
-    });
-    let merged = array::fold(rules, init, fn(acc, rs) {
-        if rs.skip || rs.kind_id < 0 || rs.kind_id >= kind_count {
+def update_repr_entry: Fn(Array((Bool, TokenRepr)), Int, TokenRepr) -> Array((Bool, TokenRepr)) =
+    fn(acc, target_kid, inferred) {
+        if target_kid < 0 || target_kid >= array::length(acc) {
             acc
         } else {
-            let inferred = infer_re_repr(rs.pattern);
             array::fold(array::enumerate(acc), [].ty!(Array((Bool, TokenRepr))), fn(out, pair) {
-                if pair.0 != rs.kind_id {
+                if pair.0 != target_kid {
                     array::push(out, pair.1)
                 } else {
                     let prev = pair.1;
@@ -645,6 +656,32 @@ def merge_kind_reprs: Fn(Int, Array(RuleSpec)) -> Array(TokenRepr) = fn(kind_cou
                     array::push(out, next_r)
                 }
             })
+        }
+    };
+
+def merge_kind_reprs: Fn(Int, Array(RuleSpec)) -> Array(TokenRepr) = fn(kind_count, rules) {
+    let init = array::fold(array::enumerate(zeros_array(kind_count, [])), [].ty!(Array((Bool, TokenRepr))), fn(acc, _p) {
+        array::push(acc, (False, TokenRepr::Dynamic))
+    });
+    let merged = array::fold(rules, init, fn(acc, rs) {
+        let inferred = if rs.keep_span { TokenRepr::Dynamic } else { infer_re_repr(rs.pattern) };
+        let acc1 = if rs.skip {
+            acc
+        } else {
+            update_repr_entry(acc, rs.kind_id, inferred)
+        };
+        match rs.action {
+            Action::DecOrPop(alt_kid) => {
+                if rs.skip {
+                    acc1
+                } else {
+                    update_repr_entry(acc1, alt_kid, inferred)
+                }
+            },
+            Action::PopIfLenGe((_, alt_kid)) => {
+                update_repr_entry(acc1, alt_kid, TokenRepr::Dynamic)
+            },
+            _ => acc1,
         }
     });
     array::map(merged, fn(entry) { entry.1 })
@@ -663,7 +700,13 @@ def count_repr_kinds: Fn(Array(TokenRepr)) -> (Int, Int, Int, Int) = fn(reprs) {
 
 def max_mode_of: Fn(Array(RuleSpec)) -> Int = fn(rules) {
     let m = array::fold(rules, 0, fn(best, rs) {
-        if rs.mode > best { rs.mode } else { best }
+        let b1 = if rs.mode > best { rs.mode } else { best };
+        match rs.action {
+            Action::Switch(tm) => if tm > b1 { tm } else { b1 },
+            Action::Push(tm) => if tm > b1 { tm } else { b1 },
+            Action::PushWithLen((tm, _)) => if tm > b1 { tm } else { b1 },
+            _ => b1,
+        }
     });
     m + 1
 };
@@ -725,15 +768,58 @@ type Cursor(K) = struct {
 };
 
 def rule: Fn(Int, Re) -> RuleSpec = fn(kind_id, pattern) {
-    { mode: 0, kind_id: kind_id, pattern: pattern, skip: False }
+    { mode: 0, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: Action::Stay }
 };
 
 def rule_in: Fn(Int, Int, Re) -> RuleSpec = fn(mode, kind_id, pattern) {
-    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False }
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: Action::Stay }
 };
 
 def skip_rule: Fn(Int, Re) -> RuleSpec = fn(mode, pattern) {
-    { mode: mode, kind_id: 0, pattern: pattern, skip: True }
+    { mode: mode, kind_id: 0, pattern: pattern, skip: True, keep_span: False, action: Action::Stay }
+};
+
+def rule_action: Fn(Int, Int, Re, Action) -> RuleSpec = fn(mode, kind_id, pattern, action) {
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: action }
+};
+
+def rule_keep: Fn(Int, Int, Re, Action) -> RuleSpec = fn(mode, kind_id, pattern, action) {
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: True, action: action }
+};
+
+def skip_action: Fn(Int, Re, Action) -> RuleSpec = fn(mode, pattern, action) {
+    { mode: mode, kind_id: 0, pattern: pattern, skip: True, keep_span: False, action: action }
+};
+
+def repr_dyn_bit: Fn(Array(TokenRepr), Int) -> Int = fn(reprs, kid) {
+    match array::get(reprs, kid) {
+        Some(rp) => if is_repr_dynamic(rp) { 1 } else { 0 },
+        None => 1,
+    }
+};
+
+def encode_rule_action: Fn(Array(TokenRepr), RuleSpec, Int) -> Array(Int) = fn(reprs, rs, err_kid) {
+    let encoded = match rs.action {
+        Action::Stay => (err_kid, 0, 0, 0),
+        Action::Switch(tm) => (err_kid, 1, tm, 0),
+        Action::Push(tm) => (err_kid, 2, tm, 0),
+        Action::Pop => (err_kid, 3, 0, 0),
+        Action::IncParam => (err_kid, 4, 0, 0),
+        Action::DecOrPop(alt_kid) => (alt_kid, 5, 0, 0),
+        Action::PushWithLen((tm, delta)) => (err_kid, 6, tm, delta),
+        Action::PopIfLenGe((delta, alt_kid)) => (alt_kid, 7, 0, delta),
+    };
+    let alt_kid = encoded.0;
+    let op = encoded.1;
+    let arg_mode = encoded.2;
+    let arg_param = encoded.3;
+    let p_dyn = if rs.skip { 0 } else { repr_dyn_bit(reprs, rs.kind_id) };
+    let a_dyn = repr_dyn_bit(reprs, alt_kid);
+    let flags = p_dyn
+        + (if a_dyn != 0 { 2 } else { 0 })
+        + (if rs.skip { 4 } else { 0 })
+        + (if rs.keep_span { 8 } else { 0 });
+    [rs.kind_id, alt_kid, flags, op, arg_mode, arg_param]
 };
 
 def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
@@ -748,7 +834,6 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
                 { pos_bs: [].ty!(Array(ByteSet)), pos_acc: [].ty!(Array(Int)), edges: [].ty!(Array((Int, Int))) },
                 init_mode_firsts(mode_count, []),
                 [].ty!(Array(Int)),
-                [].ty!(Array(Int)),
             ),
             fn(acc, pair) {
                 let rule_id = pair.0 + 1;
@@ -761,26 +846,16 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
                     let edges2 = add_edges_cartesian(sentinel.0.edges, frag.last, [sentinel.1]);
                     let nfa2 = sentinel.0 <~ { edges: edges2 };
                     let mf2 = update_mode_first(acc.1, rs.mode, frag.first);
-                    let rk2 = array::push(acc.2, rs.kind_id);
-                    let is_dyn = if rs.skip {
-                        0
-                    } else {
-                        match array::get(reprs, rs.kind_id) {
-                            Some(rp) => if is_repr_dynamic(rp) { 1 } else { 0 },
-                            None => 1,
-                        }
-                    };
-                    let flags = is_dyn + (if rs.skip { 2 } else { 0 });
-                    let rf2 = array::push(acc.3, flags);
-                    (nfa2, mf2, rk2, rf2)
+                    let ra = encode_rule_action(reprs, rs, error_kind_id);
+                    let ra2 = array::fold(ra, acc.2, fn(out, v) { array::push(out, v) });
+                    (nfa2, mf2, ra2)
                 }
             },
         );
 
         let nfa = compiled.0;
         let mode_firsts = compiled.1;
-        let rule_kinds = compiled.2;
-        let rule_flags = compiled.3;
+        let rule_actions = compiled.2;
         let num_pos = array::length(nfa.pos_bs);
         let sorted_edges = sort_dedup_edges(nfa.edges);
         let follow = build_follow_lists(num_pos, sorted_edges, 0, 0, [], []);
@@ -802,7 +877,7 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
         let db_final = expand_dfa_queue(started.0, nfa.pos_bs, nfa.pos_acc, follow, class_rep, 1);
         let num_states = array::length(db_final.states);
 
-        # 4) Pack into standardized "TLX1" binary jump table
+        # 4) Pack into standardized "TLX2" binary jump table
         let table = pack_dfa_table(
             started.1,
             byte_class,
@@ -810,8 +885,7 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
             num_states,
             db_final.trans,
             db_final.accept,
-            rule_kinds,
-            rule_flags,
+            rule_actions,
         );
 
         let rc = count_repr_kinds(reprs);
@@ -986,7 +1060,7 @@ pub use self::{
     bs_empty, bs_single, bs_range, bs_any, bs_union, bs_diff, bs_contains,
     lit, byte, range, any, not_bytes, diff, class_of, seq, alt, opt, star, plus,
     infer_re_repr, repr_eq, is_repr_dynamic,
-    rule, rule_in, skip_rule, compile,
+    rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile,
     lex_raw, lex_all, start, next_in, next,
     reconstruct_raw, reconstruct, table_bytes,
     dfa_step, dfa_lex_all, pack_dfa_table, byte_to_ascii_str,

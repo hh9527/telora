@@ -1,13 +1,36 @@
-//! Zero-`fs` Rust consumer for Telora `"TLX1"` binary DFA jump tables.
+//! Zero-`fs` Rust consumer for Telora `"TLX2"` binary stateful DFA jump tables.
+//! Zero callbacks, zero host bridge: fixed 8-byte `(mode, param)` stack frames + finite actions.
 //! Matches the exact semantics of `telora-wasm-gc/src/emit_lexer.rs` and `telora-js`.
 
-pub const TLX1_MAGIC: &[u8; 4] = b"TLX1";
-pub const TLX1_HEADER_LEN: usize = 40;
-pub const TLX1_BYTE_CLASS_LEN: usize = 256;
-pub const TLX1_OFF_MODE_STARTS: usize = TLX1_HEADER_LEN + TLX1_BYTE_CLASS_LEN; // 296
+pub const TLX2_MAGIC: &[u8; 4] = b"TLX2";
+pub const TLX2_HEADER_LEN: usize = 40;
+pub const TLX2_BYTE_CLASS_LEN: usize = 256;
+pub const TLX2_OFF_MODE_STARTS: usize = TLX2_HEADER_LEN + TLX2_BYTE_CLASS_LEN; // 296
+pub const RULE_ACTION_STRIDE: usize = 8;
 
-pub const RULE_FLAG_DYNAMIC: u8 = 1;
-pub const RULE_FLAG_SKIP: u8 = 2;
+pub const RULE_FLAG_PRIMARY_DYNAMIC: u8 = 1;
+pub const RULE_FLAG_ALT_DYNAMIC: u8 = 2;
+pub const RULE_FLAG_SKIP: u8 = 4;
+pub const RULE_FLAG_KEEP_SPAN: u8 = 8;
+
+pub const OP_STAY: u8 = 0;
+pub const OP_SWITCH: u8 = 1;
+pub const OP_PUSH: u8 = 2;
+pub const OP_POP: u8 = 3;
+pub const OP_INC_PARAM: u8 = 4;
+pub const OP_DEC_OR_POP: u8 = 5;
+pub const OP_PUSH_WITH_LEN: u8 = 6;
+pub const OP_POP_IF_LEN_GE: u8 = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleAction {
+    pub kind_id: u16,
+    pub alt_kind_id: u16,
+    pub flags: u8,
+    pub op: u8,
+    pub arg_mode: u8,
+    pub arg_param: u8,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DfaTable {
@@ -19,40 +42,39 @@ pub struct DfaTable {
     pub mode_starts: Vec<u32>,
     pub trans: Vec<u32>,
     pub accept: Vec<u16>,
-    pub rule_kinds: Vec<u16>,
-    pub rule_flags: Vec<u8>,
+    pub rule_actions: Vec<RuleAction>,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
     let end = off
         .checked_add(2)
-        .ok_or_else(|| "TLX1: offset overflow".to_string())?;
+        .ok_or_else(|| "TLX2: offset overflow".to_string())?;
     let slice = bytes
         .get(off..end)
-        .ok_or_else(|| format!("TLX1: truncated u16 at {off}"))?;
+        .ok_or_else(|| format!("TLX2: truncated u16 at {off}"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
     let end = off
         .checked_add(4)
-        .ok_or_else(|| "TLX1: offset overflow".to_string())?;
+        .ok_or_else(|| "TLX2: offset overflow".to_string())?;
     let slice = bytes
         .get(off..end)
-        .ok_or_else(|| format!("TLX1: truncated u32 at {off}"))?;
+        .ok_or_else(|| format!("TLX2: truncated u32 at {off}"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 impl DfaTable {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < TLX1_OFF_MODE_STARTS {
+        if bytes.len() < TLX2_OFF_MODE_STARTS {
             return Err(format!(
-                "TLX1: buffer too short ({} < {TLX1_OFF_MODE_STARTS})",
+                "TLX2: buffer too short ({} < {TLX2_OFF_MODE_STARTS})",
                 bytes.len()
             ));
         }
-        if &bytes[0..4] != TLX1_MAGIC {
-            return Err("TLX1: invalid magic header".into());
+        if &bytes[0..4] != TLX2_MAGIC {
+            return Err("TLX2: invalid magic header".into());
         }
         let mode_count = read_u32_le(bytes, 4)? as usize;
         let num_classes = read_u32_le(bytes, 8)? as usize;
@@ -61,63 +83,62 @@ impl DfaTable {
         let off_mode_starts = read_u32_le(bytes, 20)? as usize;
         let off_trans = read_u32_le(bytes, 24)? as usize;
         let off_accept = read_u32_le(bytes, 28)? as usize;
-        let off_rule_kinds = read_u32_le(bytes, 32)? as usize;
-        let off_rule_flags = read_u32_le(bytes, 36)? as usize;
+        let off_rule_actions = read_u32_le(bytes, 32)? as usize;
 
         if mode_count == 0 {
-            return Err("TLX1: mode_count must be >= 1".into());
+            return Err("TLX2: mode_count must be >= 1".into());
         }
         if num_classes == 0 || num_classes > 256 {
-            return Err(format!("TLX1: num_classes out of range ({num_classes})"));
+            return Err(format!("TLX2: num_classes out of range ({num_classes})"));
         }
         if num_states < 2 {
-            return Err(format!("TLX1: num_states must be >= 2 ({num_states})"));
+            return Err(format!("TLX2: num_states must be >= 2 ({num_states})"));
         }
         if rule_count == 0 {
-            return Err("TLX1: rule_count must be >= 1".into());
+            return Err("TLX2: rule_count must be >= 1".into());
         }
 
         let trans_len = num_states
             .checked_mul(num_classes)
-            .ok_or_else(|| "TLX1: trans size overflow".to_string())?;
-        let exp_mode_starts = TLX1_OFF_MODE_STARTS;
+            .ok_or_else(|| "TLX2: trans size overflow".to_string())?;
+        let exp_mode_starts = TLX2_OFF_MODE_STARTS;
         let exp_trans = exp_mode_starts
-            .checked_add(mode_count.checked_mul(4).ok_or("TLX1: offset overflow")?)
-            .ok_or("TLX1: offset overflow")?;
+            .checked_add(mode_count.checked_mul(4).ok_or("TLX2: offset overflow")?)
+            .ok_or("TLX2: offset overflow")?;
         let exp_accept = exp_trans
-            .checked_add(trans_len.checked_mul(4).ok_or("TLX1: offset overflow")?)
-            .ok_or("TLX1: offset overflow")?;
-        let exp_rule_kinds = exp_accept
-            .checked_add(num_states.checked_mul(2).ok_or("TLX1: offset overflow")?)
-            .ok_or("TLX1: offset overflow")?;
-        let exp_rule_flags = exp_rule_kinds
-            .checked_add(rule_count.checked_mul(2).ok_or("TLX1: offset overflow")?)
-            .ok_or("TLX1: offset overflow")?;
-        let exp_total = exp_rule_flags
-            .checked_add(rule_count)
-            .ok_or("TLX1: offset overflow")?;
+            .checked_add(trans_len.checked_mul(4).ok_or("TLX2: offset overflow")?)
+            .ok_or("TLX2: offset overflow")?;
+        let exp_rule_actions = exp_accept
+            .checked_add(num_states.checked_mul(2).ok_or("TLX2: offset overflow")?)
+            .ok_or("TLX2: offset overflow")?;
+        let exp_total = exp_rule_actions
+            .checked_add(
+                rule_count
+                    .checked_mul(RULE_ACTION_STRIDE)
+                    .ok_or("TLX2: offset overflow")?,
+            )
+            .ok_or("TLX2: offset overflow")?;
 
         if off_mode_starts != exp_mode_starts
             || off_trans != exp_trans
             || off_accept != exp_accept
-            || off_rule_kinds != exp_rule_kinds
-            || off_rule_flags != exp_rule_flags
+            || off_rule_actions != exp_rule_actions
         {
-            return Err("TLX1: header section offsets do not match dimensions".into());
+            return Err("TLX2: header section offsets do not match dimensions".into());
         }
         if bytes.len() < exp_total {
             return Err(format!(
-                "TLX1: buffer too short ({} < {exp_total})",
+                "TLX2: buffer too short ({} < {exp_total})",
                 bytes.len()
             ));
         }
 
         let mut byte_class = [0u8; 256];
-        byte_class.copy_from_slice(&bytes[TLX1_HEADER_LEN..TLX1_OFF_MODE_STARTS]);
+        byte_class.copy_from_slice(&bytes[TLX2_HEADER_LEN..TLX2_OFF_MODE_STARTS]);
         for (b, &cls) in byte_class.iter().enumerate() {
             if (cls as usize) >= num_classes {
                 return Err(format!(
-                    "TLX1: byte_class[{b}] = {cls} >= num_classes ({num_classes})"
+                    "TLX2: byte_class[{b}] = {cls} >= num_classes ({num_classes})"
                 ));
             }
         }
@@ -126,7 +147,7 @@ impl DfaTable {
         for i in 0..mode_count {
             let st = read_u32_le(bytes, off_mode_starts + i * 4)?;
             if (st as usize) >= num_states {
-                return Err(format!("TLX1: mode_starts[{i}] = {st} >= {num_states}"));
+                return Err(format!("TLX2: mode_starts[{i}] = {st} >= {num_states}"));
             }
             mode_starts.push(st);
         }
@@ -135,7 +156,7 @@ impl DfaTable {
         for i in 0..trans_len {
             let st = read_u32_le(bytes, off_trans + i * 4)?;
             if (st as usize) >= num_states {
-                return Err(format!("TLX1: trans[{i}] = {st} >= {num_states}"));
+                return Err(format!("TLX2: trans[{i}] = {st} >= {num_states}"));
             }
             trans.push(st);
         }
@@ -144,17 +165,23 @@ impl DfaTable {
         for i in 0..num_states {
             let rule = read_u16_le(bytes, off_accept + i * 2)?;
             if (rule as usize) > rule_count {
-                return Err(format!("TLX1: accept[{i}] = {rule} > {rule_count}"));
+                return Err(format!("TLX2: accept[{i}] = {rule} > {rule_count}"));
             }
             accept.push(rule);
         }
 
-        let mut rule_kinds = Vec::with_capacity(rule_count);
+        let mut rule_actions = Vec::with_capacity(rule_count);
         for i in 0..rule_count {
-            rule_kinds.push(read_u16_le(bytes, off_rule_kinds + i * 2)?);
+            let base = off_rule_actions + i * RULE_ACTION_STRIDE;
+            rule_actions.push(RuleAction {
+                kind_id: read_u16_le(bytes, base)?,
+                alt_kind_id: read_u16_le(bytes, base + 2)?,
+                flags: bytes[base + 4],
+                op: bytes[base + 5],
+                arg_mode: bytes[base + 6],
+                arg_param: bytes[base + 7],
+            });
         }
-
-        let rule_flags = bytes[off_rule_flags..off_rule_flags + rule_count].to_vec();
 
         Ok(Self {
             mode_count,
@@ -165,8 +192,7 @@ impl DfaTable {
             mode_starts,
             trans,
             accept,
-            rule_kinds,
-            rule_flags,
+            rule_actions,
         })
     }
 
@@ -205,21 +231,187 @@ impl DfaTable {
         let bytes = src.as_bytes();
         let mut tokens = Vec::new();
         let mut dynamic_texts = Vec::new();
+        let mut cur_mode = init_mode;
+        let mut cur_param: u32 = 0;
+        let mut stack: Vec<(usize, u32)> = Vec::new();
+        let mut span_start: isize = -1;
         let mut pos = 0usize;
+
+        let mut emit_tok = |kind: u16, is_dyn: bool, start: usize, end: usize| {
+            tokens.push((kind, (end - start) as u32));
+            if is_dyn {
+                dynamic_texts.push(src[start..end].to_string());
+            }
+        };
+
         while pos < bytes.len() {
-            let (rule_id, next_pos) = self.step(bytes, pos, init_mode);
+            let (rule_id, next_pos) = self.step(bytes, pos, cur_mode);
             if rule_id > 0 && next_pos > pos {
-                let idx = (rule_id - 1) as usize;
-                let kind = self.rule_kinds[idx];
-                let flags = self.rule_flags[idx];
-                if (flags & RULE_FLAG_SKIP) == 0 {
-                    tokens.push((kind, (next_pos - pos) as u32));
-                    if (flags & RULE_FLAG_DYNAMIC) != 0 {
-                        dynamic_texts.push(src[pos..next_pos].to_string());
+                let act = self.rule_actions[(rule_id - 1) as usize];
+                let flags = act.flags;
+                match act.op {
+                    OP_STAY | OP_SWITCH | OP_PUSH | OP_POP | OP_INC_PARAM => {
+                        match act.op {
+                            OP_SWITCH => {
+                                cur_mode = act.arg_mode as usize;
+                                cur_param = 0;
+                            }
+                            OP_PUSH => {
+                                if stack.len() < 256 {
+                                    stack.push((cur_mode, cur_param));
+                                }
+                                cur_mode = act.arg_mode as usize;
+                                cur_param = 0;
+                            }
+                            OP_POP => {
+                                if let Some((pm, pp)) = stack.pop() {
+                                    cur_mode = pm;
+                                    cur_param = pp;
+                                }
+                            }
+                            OP_INC_PARAM => {
+                                cur_param = cur_param.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                        if (flags & RULE_FLAG_KEEP_SPAN) != 0 {
+                            if span_start < 0 {
+                                span_start = pos as isize;
+                            }
+                        } else {
+                            let s = if span_start >= 0 {
+                                span_start as usize
+                            } else {
+                                pos
+                            };
+                            span_start = -1;
+                            if (flags & RULE_FLAG_SKIP) == 0 {
+                                emit_tok(
+                                    act.kind_id,
+                                    (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                    s,
+                                    next_pos,
+                                );
+                            }
+                        }
+                        pos = next_pos;
+                    }
+                    OP_DEC_OR_POP => {
+                        if cur_param > 0 {
+                            cur_param -= 1;
+                            if (flags & RULE_FLAG_KEEP_SPAN) != 0 {
+                                if span_start < 0 {
+                                    span_start = pos as isize;
+                                }
+                            } else {
+                                let s = if span_start >= 0 {
+                                    span_start as usize
+                                } else {
+                                    pos
+                                };
+                                span_start = -1;
+                                if (flags & RULE_FLAG_SKIP) == 0 {
+                                    emit_tok(
+                                        act.alt_kind_id,
+                                        (flags & RULE_FLAG_ALT_DYNAMIC) != 0,
+                                        s,
+                                        next_pos,
+                                    );
+                                }
+                            }
+                        } else {
+                            if let Some((pm, pp)) = stack.pop() {
+                                cur_mode = pm;
+                                cur_param = pp;
+                            }
+                            let s = if span_start >= 0 {
+                                span_start as usize
+                            } else {
+                                pos
+                            };
+                            span_start = -1;
+                            if (flags & RULE_FLAG_SKIP) == 0 {
+                                emit_tok(
+                                    act.kind_id,
+                                    (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                    s,
+                                    next_pos,
+                                );
+                            }
+                        }
+                        pos = next_pos;
+                    }
+                    OP_PUSH_WITH_LEN => {
+                        if span_start >= 0 && (span_start as usize) < pos {
+                            emit_tok(
+                                act.alt_kind_id,
+                                (flags & RULE_FLAG_ALT_DYNAMIC) != 0,
+                                span_start as usize,
+                                pos,
+                            );
+                            span_start = -1;
+                        }
+                        let cap = (next_pos - pos).saturating_sub(act.arg_param as usize) as u32;
+                        if stack.len() < 256 {
+                            stack.push((cur_mode, cur_param));
+                        }
+                        cur_mode = act.arg_mode as usize;
+                        cur_param = cap;
+                        if (flags & RULE_FLAG_KEEP_SPAN) != 0 {
+                            span_start = pos as isize;
+                        } else if (flags & RULE_FLAG_SKIP) == 0 {
+                            emit_tok(
+                                act.kind_id,
+                                (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                pos,
+                                next_pos,
+                            );
+                        }
+                        pos = next_pos;
+                    }
+                    OP_POP_IF_LEN_GE => {
+                        let cand = (next_pos - pos).saturating_sub(act.arg_param as usize) as u32;
+                        if cand >= cur_param {
+                            if span_start >= 0 && (span_start as usize) < pos {
+                                emit_tok(
+                                    act.alt_kind_id,
+                                    (flags & RULE_FLAG_ALT_DYNAMIC) != 0,
+                                    span_start as usize,
+                                    pos,
+                                );
+                                span_start = -1;
+                            }
+                            let emit_end =
+                                (pos + act.arg_param as usize + cur_param as usize).min(next_pos);
+                            if let Some((pm, pp)) = stack.pop() {
+                                cur_mode = pm;
+                                cur_param = pp;
+                            }
+                            if (flags & RULE_FLAG_SKIP) == 0 {
+                                emit_tok(
+                                    act.kind_id,
+                                    (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                    pos,
+                                    emit_end,
+                                );
+                            }
+                            pos = emit_end;
+                        } else {
+                            if span_start < 0 {
+                                span_start = pos as isize;
+                            }
+                            pos = next_pos;
+                        }
+                    }
+                    _ => {
+                        pos = next_pos;
                     }
                 }
-                pos = next_pos;
             } else {
+                if span_start >= 0 && (span_start as usize) < pos {
+                    emit_tok(error_kind, true, span_start as usize, pos);
+                    span_start = -1;
+                }
                 let b = bytes[pos];
                 let raw_step = if b < 0x80 {
                     1
@@ -231,10 +423,12 @@ impl DfaTable {
                     4
                 };
                 let step = raw_step.min(bytes.len() - pos);
-                tokens.push((error_kind, step as u32));
-                dynamic_texts.push(src[pos..pos + step].to_string());
+                emit_tok(error_kind, true, pos, pos + step);
                 pos += step;
             }
+        }
+        if span_start >= 0 && (span_start as usize) < bytes.len() {
+            emit_tok(error_kind, true, span_start as usize, bytes.len());
         }
         (tokens, dynamic_texts)
     }
@@ -249,7 +443,6 @@ mod tests {
         // rule 1: "ab" (kind 10, fixed)
         // rule 2: "a"  (kind 11, fixed)
         // rule 3: " "+ (kind 12, skip)
-        // states: 0=dead, 1=start, 2=after 'a' (accept 2), 3=after 'ab' (accept 1), 4=after ' ' (accept 3)
         let mode_count = 1u32;
         let num_classes = 4u32;
         let num_states = 5u32;
@@ -257,11 +450,10 @@ mod tests {
         let off_mode_starts = 296u32;
         let off_trans = off_mode_starts + 4 * mode_count;
         let off_accept = off_trans + 4 * num_states * num_classes;
-        let off_rule_kinds = off_accept + 2 * num_states;
-        let off_rule_flags = off_rule_kinds + 2 * rule_count;
+        let off_rule_actions = off_accept + 2 * num_states;
 
         let mut buf = Vec::new();
-        buf.extend_from_slice(TLX1_MAGIC);
+        buf.extend_from_slice(TLX2_MAGIC);
         for v in [
             mode_count,
             num_classes,
@@ -270,8 +462,8 @@ mod tests {
             off_mode_starts,
             off_trans,
             off_accept,
-            off_rule_kinds,
-            off_rule_flags,
+            off_rule_actions,
+            0u32,
         ] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -293,17 +485,25 @@ mod tests {
         for a in [0u16, 0, 2, 1, 3] {
             buf.extend_from_slice(&a.to_le_bytes());
         }
-        for k in [10u16, 11, 12] {
-            buf.extend_from_slice(&k.to_le_bytes());
-        }
-        buf.extend_from_slice(&[0u8, 0u8, RULE_FLAG_SKIP]);
+        // rule 1: kind=10, alt=99, flags=0, op=Stay
+        buf.extend_from_slice(&10u16.to_le_bytes());
+        buf.extend_from_slice(&99u16.to_le_bytes());
+        buf.extend_from_slice(&[0u8, OP_STAY, 0, 0]);
+        // rule 2: kind=11, alt=99, flags=0, op=Stay
+        buf.extend_from_slice(&11u16.to_le_bytes());
+        buf.extend_from_slice(&99u16.to_le_bytes());
+        buf.extend_from_slice(&[0u8, OP_STAY, 0, 0]);
+        // rule 3: kind=12, alt=99, flags=SKIP, op=Stay
+        buf.extend_from_slice(&12u16.to_le_bytes());
+        buf.extend_from_slice(&99u16.to_le_bytes());
+        buf.extend_from_slice(&[RULE_FLAG_SKIP, OP_STAY, 0, 0]);
         buf
     }
 
     #[test]
     fn parse_step_longest_match_and_utf8_recovery() {
         let raw = build_sample_table();
-        let table = DfaTable::parse(&raw).expect("valid TLX1");
+        let table = DfaTable::parse(&raw).expect("valid TLX2");
         assert_eq!(table.step(b"aba", 0, 0), (1, 2));
         assert_eq!(table.step(b"aa", 0, 0), (2, 1));
         assert_eq!(table.step(b"x", 0, 0), (0, 0));

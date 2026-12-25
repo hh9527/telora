@@ -259,7 +259,7 @@ pub def answer: (
     let GcValue::Bytes(table_bytes) = &fields[0] else {
         panic!("expected Bytes table");
     };
-    assert_eq!(&table_bytes[0..4], b"TLX1");
+    assert_eq!(&table_bytes[0..4], b"TLX2");
 
     // 1) Auto-inferred TokenRepr counts: 35 Fixed, 3 Repeat, 0 Affix, 6 Dynamic
     let GcValue::Tuple(counts) = &fields[1] else {
@@ -347,4 +347,283 @@ pub def answer: (
     };
     assert_eq!(decode_js_raw(&j[2]), (w_toks1, w_dyns1));
     assert_eq!(decode_js_raw(&j[5]), (w_toks2, w_dyns2));
+}
+
+#[test]
+fn stateful_tlx2_interpolation_nested_comment_and_raw_string_parity() {
+    // One declarative, ZERO-callback Telora lexer exercising ALL 4 stateful TLX2 strategies:
+    //   Mode 0: Normal
+    //   Mode 1: Double-quoted string with `${ ... }` interpolation
+    //   Mode 2: Nested block comment `/* /* ... */ */` (KeepSpan + IncParam + DecOrPop)
+    //   Mode 3: Raw string `r#*"..."#*` (PushWithLen + PopIfLenGe + auto AffixRepeat!)
+    //
+    // Token kinds (0..18, Error=18):
+    //   0: Spaces (Repeat " ")
+    //   1: Ident (Dynamic)
+    //   2: Int (Dynamic)
+    //   3: Colon (Fixed ":")
+    //   4: LBrace (Fixed "{")
+    //   5: RBrace (Fixed "}")
+    //   6: InterpStart (Fixed "${")
+    //   7: InterpEnd (Fixed "}")
+    //   8: StrStart (Fixed "\"")
+    //   9: StrEnd (Fixed "\"")
+    //  10: StrText (Dynamic)
+    //  11: BlockComment (Dynamic — KeepSpan!)
+    //  12: RawStrStart (AffixRepeat ("r", "#", "\""))
+    //  13: RawStrBody (Dynamic — accumulated span!)
+    //  14: RawStrEnd (AffixRepeat ("\"", "#", ""))
+    //  15: Hash (Fixed "#")
+    //  16: EscapedChar (Dynamic)
+    //  17: Lf (Repeat "\n")
+    //  18: Error (Dynamic)
+    let sample_interp = r#"/* a /* inner */ b */ "hi ${ { x: 1 } } and ${ "nested" }!""#;
+    let sample_raw = r#####"r##"a "b"# c"## r###""#### r"plain""#####;
+    let sample_unclosed_comment = "x /* unclosed";
+    let sample_unclosed_raw = r###"x r##"unclosed"###;
+
+    let src = format!(
+        r##"
+use std::array as array;
+use std::lexer as lex;
+
+type K = enum {{
+    Spaces, Ident, Int, Colon, LBrace, RBrace,
+    InterpStart, InterpEnd, StrStart, StrEnd, StrText,
+    BlockComment, RawStrStart, RawStrBody, RawStrEnd,
+    Hash, EscapedChar, Lf, Error,
+}};
+
+def k_from_id: Fn(Int) -> K = fn(id) {{
+    match id {{
+        0 => K::Spaces, 1 => K::Ident, 2 => K::Int, 3 => K::Colon,
+        4 => K::LBrace, 5 => K::RBrace, 6 => K::InterpStart, 7 => K::InterpEnd,
+        8 => K::StrStart, 9 => K::StrEnd, 10 => K::StrText, 11 => K::BlockComment,
+        12 => K::RawStrStart, 13 => K::RawStrBody, 14 => K::RawStrEnd,
+        15 => K::Hash, 16 => K::EscapedChar, 17 => K::Lf, _ => K::Error,
+    }}
+}};
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_ident: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+def bs_str_plain: lex::ByteSet = lex::diff(
+    lex::bs_any(),
+    lex::bs_union(lex::bs_union(lex::bs_single(34), lex::bs_single(92)), lex::bs_single(36)),
+);
+def bs_comment_plain: lex::ByteSet = lex::diff(
+    lex::bs_any(),
+    lex::bs_union(lex::bs_single(47), lex::bs_single(42)),
+);
+def bs_raw_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_single(34));
+
+def rules: Array(lex::RuleSpec) = [
+    # Mode 0: Normal
+    lex::rule_action(0, 12, lex::seq([lex::lit("r"), lex::star(lex::byte(35)), lex::lit("\"")]), lex::Action::PushWithLen((3, 2))),
+    lex::rule_keep(0, 11, lex::lit("/*"), lex::Action::Push(2)),
+    lex::rule_action(0, 8, lex::byte(34), lex::Action::Push(1)),
+    lex::rule_action(0, 4, lex::lit("{{"), lex::Action::IncParam),
+    lex::rule_action(0, 7, lex::lit("}}"), lex::Action::DecOrPop(5)),
+    lex::rule(0, lex::plus(lex::lit(" "))),
+    lex::rule(17, lex::plus(lex::lit("\n"))),
+    lex::rule(3, lex::lit(":")),
+    lex::rule(15, lex::byte(35)),
+    lex::rule(1, lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
+    lex::rule(2, lex::plus(lex::class_of(bs_digit))),
+
+    # Mode 1: Double-quoted string with `${{ ... }}` interpolation
+    lex::rule_action(1, 9, lex::byte(34), lex::Action::Pop),
+    lex::rule_action(1, 6, lex::lit("${{"), lex::Action::Push(0)),
+    lex::rule_in(1, 16, lex::seq([lex::byte(92), lex::any()])),
+    lex::rule_in(1, 10, lex::plus(lex::class_of(bs_str_plain))),
+    lex::rule_in(1, 10, lex::byte(36)),
+
+    # Mode 2: Nested block comment (KeepSpan accumulates into ONE BlockComment token)
+    lex::rule_keep(2, 11, lex::lit("/*"), lex::Action::IncParam),
+    lex::rule_keep(2, 11, lex::lit("*/"), lex::Action::DecOrPop(11)),
+    lex::rule_keep(2, 11, lex::plus(lex::class_of(bs_comment_plain)), lex::Action::Stay),
+    lex::rule_keep(2, 11, lex::byte(47), lex::Action::Stay),
+    lex::rule_keep(2, 11, lex::byte(42), lex::Action::Stay),
+
+    # Mode 3: Raw string `r#*"..."#*` (PopIfLenGe rewinds extra trailing `#`!)
+    lex::rule_action(3, 14, lex::seq([lex::byte(34), lex::star(lex::byte(35))]), lex::Action::PopIfLenGe((1, 13))),
+    lex::rule_keep(3, 13, lex::plus(lex::class_of(bs_raw_plain)), lex::Action::Stay),
+];
+
+def stateful_lexer: lex::Lexer(K) = lex::compile(19, rules, k_from_id, 18);
+
+def repr_tag: Fn(lex::TokenRepr) -> String = fn(r) {{
+    match r {{
+        lex::TokenRepr::Fixed(_) => "Fixed",
+        lex::TokenRepr::Repeat(_) => "Repeat",
+        lex::TokenRepr::AffixRepeat((p, f, s)) =>
+            match (p, f, s) {{
+                ("r", "#", "\"") => "Affix:r#\"",
+                ("\"", "#", "") => "Affix:\"#",
+                _ => "Affix:other",
+            }},
+        lex::TokenRepr::Dynamic => "Dynamic",
+    }}
+}};
+
+pub def answer: (
+    Bytes,
+    (String, String, String, String, String),
+    (Array((Int, Int)), Array(String)),
+    String,
+    (Array((Int, Int)), Array(String)),
+    String,
+    (Array((Int, Int)), Array(String)),
+    String,
+    (Array((Int, Int)), Array(String)),
+    String,
+) = {{
+    let s1 = {s1:?};
+    let s2 = {s2:?};
+    let s3 = {s3:?};
+    let s4 = {s4:?};
+    let r1 = lex::lex_raw(stateful_lexer, s1);
+    let r2 = lex::lex_raw(stateful_lexer, s2);
+    let r3 = lex::lex_raw(stateful_lexer, s3);
+    let r4 = lex::lex_raw(stateful_lexer, s4);
+    let rs = stateful_lexer.reprs;
+    let rtag = fn(i: Int) {{
+        match array::get(rs, i) {{
+            Some(rp) => repr_tag(rp),
+            None => "Missing",
+        }}
+    }};
+    (
+        lex::table_bytes(stateful_lexer),
+        (rtag(11), rtag(12), rtag(13), rtag(14), rtag(7)),
+        r1, lex::reconstruct_raw(stateful_lexer, r1.0, r1.1),
+        r2, lex::reconstruct_raw(stateful_lexer, r2.0, r2.1),
+        r3, lex::reconstruct_raw(stateful_lexer, r3.0, r3.1),
+        r4, lex::reconstruct_raw(stateful_lexer, r4.0, r4.1),
+    )
+}};
+"##,
+        s1 = sample_interp,
+        s2 = sample_raw,
+        s3 = sample_unclosed_comment,
+        s4 = sample_unclosed_raw,
+    );
+
+    let w = eval_val(&src);
+    let GcValue::Tuple(fields) = w else {
+        panic!("expected tuple");
+    };
+    let GcValue::Bytes(table_bytes) = &fields[0] else {
+        panic!("expected Bytes TLX2 table");
+    };
+    assert_eq!(&table_bytes[0..4], b"TLX2");
+
+    // 1) Auto-inferred TokenRepr verification:
+    //    BlockComment(11)=Dynamic, RawStrStart(12)=AffixRepeat("r","#","\""),
+    //    RawStrBody(13)=Dynamic, RawStrEnd(14)=AffixRepeat("\"","#",""), InterpEnd(7)=Fixed
+    let GcValue::Tuple(tags) = &fields[1] else {
+        panic!("expected repr tags tuple");
+    };
+    assert_eq!(tags[0], GcValue::String("Dynamic".into()));
+    assert_eq!(tags[1], GcValue::String("Affix:r#\"".into()));
+    assert_eq!(tags[2], GcValue::String("Dynamic".into()));
+    assert_eq!(tags[3], GcValue::String("Affix:\"#".into()));
+    assert_eq!(tags[4], GcValue::String("Fixed".into()));
+
+    // 2) Source-free lossless reconstruction for ALL 4 samples (including unclosed EOF!)
+    assert_eq!(fields[3], GcValue::String(sample_interp.into()));
+    assert_eq!(fields[5], GcValue::String(sample_raw.into()));
+    assert_eq!(fields[7], GcValue::String(sample_unclosed_comment.into()));
+    assert_eq!(fields[9], GcValue::String(sample_unclosed_raw.into()));
+
+    let decode_raw = |val: &GcValue| -> (Vec<(u16, u32)>, Vec<String>) {
+        let GcValue::Tuple(pair) = val else { panic!("expected pair"); };
+        let GcValue::Array(toks) = &pair[0] else { panic!("expected toks"); };
+        let GcValue::Array(dyns) = &pair[1] else { panic!("expected dyns"); };
+        let ts = toks.iter().map(|t| {
+            let GcValue::Tuple(f) = t else { panic!("expected tok tuple"); };
+            let (GcValue::Int(k), GcValue::Int(n)) = (&f[0], &f[1]) else { panic!("expected ints"); };
+            (*k as u16, *n as u32)
+        }).collect();
+        let ds = dyns.iter().map(|d| {
+            let GcValue::String(s) = d else { panic!("expected string"); };
+            s.clone()
+        }).collect();
+        (ts, ds)
+    };
+
+    let r1 = decode_raw(&fields[2]);
+    let r2 = decode_raw(&fields[4]);
+    let r3 = decode_raw(&fields[6]);
+    let r4 = decode_raw(&fields[8]);
+
+    // 3) Check exact stateful semantics:
+    //    - Nested comment merged into ONE BlockComment(11) of length 21 ("/* a /* inner */ b */")
+    assert_eq!(r1.0[0], (11, 21));
+    assert_eq!(r1.1[0], "/* a /* inner */ b */");
+    //    - Nested braces `{ x: 1 }` produce LBrace(4)/RBrace(5), outer `}` produces InterpEnd(7)
+    let r1_kinds: Vec<u16> = r1.0.iter().map(|&(k, _)| k).collect();
+    assert_eq!(
+        r1_kinds,
+        vec![
+            11, 0, // BlockComment, Spaces
+            8, 10, 6, 0, 4, 0, 1, 3, 0, 2, 0, 5, 0, 7, // "hi ${ { x: 1 } }
+            10, 6, 0, 8, 10, 9, 0, 7, // and ${ "nested" }
+            10, 9, // !"
+        ]
+    );
+
+    //    - Raw strings:
+    //      r##"a "b"# c"## => RawStrStart(12, 4), RawStrBody(13, 9), RawStrEnd(14, 3)
+    //      r###""####     => RawStrStart(12, 5), RawStrEnd(14, 4), Hash(15, 1)  [rewound extra `#`!]
+    //      r"plain"       => RawStrStart(12, 2), RawStrBody(13, 5), RawStrEnd(14, 1)
+    assert_eq!(
+        r2.0,
+        vec![
+            (12, 4), (13, 8), (14, 3),
+            (0, 1),
+            (12, 5), (14, 4), (15, 1),
+            (0, 1),
+            (12, 2), (13, 5), (14, 1),
+        ]
+    );
+    assert_eq!(r2.1, vec!["a \"b\"# c", "plain"]);
+
+    //    - Unclosed comment & unclosed raw string flushed cleanly as Error(18) at EOF
+    assert_eq!(r3.0.last().copied(), Some((18, 11))); // "/* unclosed"
+    assert_eq!(r4.0.last().copied(), Some((18, 8)));  // "unclosed"
+
+    // 4) Rust `DfaTable::parse` parity on ALL 4 stateful inputs!
+    let rust_table = DfaTable::parse(table_bytes).expect("Rust DfaTable::parse TLX2");
+    assert_eq!(rust_table.lex_all(sample_interp, 0, 18), r1);
+    assert_eq!(rust_table.lex_all(sample_raw, 0, 18), r2);
+    assert_eq!(rust_table.lex_all(sample_unclosed_comment, 0, 18), r3);
+    assert_eq!(rust_table.lex_all(sample_unclosed_raw, 0, 18), r4);
+
+    // 5) JS backend parity on ALL 4 stateful inputs!
+    let j = run_js_answer(&src);
+    let js_table: Vec<u8> = j[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(js_table, *table_bytes);
+    assert_eq!(j[3].as_str().unwrap(), sample_interp);
+    assert_eq!(j[5].as_str().unwrap(), sample_raw);
+    assert_eq!(j[7].as_str().unwrap(), sample_unclosed_comment);
+    assert_eq!(j[9].as_str().unwrap(), sample_unclosed_raw);
+
+    let decode_js_raw = |v: &serde_json::Value| -> (Vec<(u16, u32)>, Vec<String>) {
+        let ts = v[0].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as u16, p[1].as_u64().unwrap() as u32)).collect();
+        let ds = v[1].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        (ts, ds)
+    };
+    assert_eq!(decode_js_raw(&j[2]), r1);
+    assert_eq!(decode_js_raw(&j[4]), r2);
+    assert_eq!(decode_js_raw(&j[6]), r3);
+    assert_eq!(decode_js_raw(&j[8]), r4);
 }

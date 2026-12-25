@@ -221,7 +221,7 @@ impl Emitter<'_> {
     fn native_lexer(&self, name: &str) -> Result<String, String> {
         Ok(match name {
             "byte_to_ascii_str" => "(_b) => __lexByteToAscii(_b)".into(),
-            "pack_dfa_table" => "(_ms, _bc, _nc, _ns, _tr, _ac, _rk, _rf) => __lexPackDfaTable(_ms, _bc, _nc, _ns, _tr, _ac, _rk, _rf)".into(),
+            "pack_dfa_table" => "(_ms, _bc, _nc, _ns, _tr, _ac, _ra) => __lexPackDfaTable(_ms, _bc, _nc, _ns, _tr, _ac, _ra)".into(),
             "dfa_step" => "(_t, _s, _p, _m) => __lexDfaStep(_t, _s, _p, _m)".into(),
             "dfa_lex_all" => "(_t, _s, _m, _e) => __lexDfaLexAll(_t, _s, _m, _e)".into(),
             _ => return Err(format!("telora-js: unknown lexer native {name:?}")),
