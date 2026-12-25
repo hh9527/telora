@@ -1,4 +1,4 @@
-use super::{AutoImplId, HirId, HirKind, Mir, Role, SymbolId};
+use super::{AutoImplId, AutoInherentId, HirId, HirKind, Mir, Role, SymbolId};
 use crate::source::Location;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -52,6 +52,27 @@ pub struct AutoImplAttrUse {
 #[derive(Clone, Debug)]
 pub struct AutoImplRecord {
     pub id: AutoImplId,
+    pub target_symbol: SymbolId,
+    pub trait_symbol: SymbolId,
+    pub plugin_entry: String,
+    pub param_mode: AutoImplParamMode,
+    pub attr_uses: Vec<AutoImplAttrUse>,
+    pub location: Location,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoInherentTraitSpec {
+    pub trait_symbol: SymbolId,
+    pub plugin_entry: String,
+    pub param_mode: AutoImplParamMode,
+    pub spec_node: HirId,
+    pub marker_nodes: Vec<HirId>,
+    pub location: Location,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoInherentRecord {
+    pub id: AutoInherentId,
     pub target_symbol: SymbolId,
     pub trait_symbol: SymbolId,
     pub plugin_entry: String,

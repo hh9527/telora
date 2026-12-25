@@ -496,3 +496,141 @@ pub def bad: Array(String) = Array::empty@[String]();
         arity_mir.diagnostics
     );
 }
+
+#[test]
+fn constrained_inherent_impl_resolves_when_bound_holds_and_rejects_missing_bound() {
+    let ok_src = r#"
+use std::fmt as fmt;
+use std::fmt::{ Display };
+
+type Wrap(A) = struct { value: A };
+impl(A: Display) Wrap(A) {
+    pub def label: Fn(Self) -> String = fn(w) {
+        fmt::render(w.value.fmt(fmt::empty()))
+    };
+};
+
+pub def ok: String = {
+    let w: Wrap(Int) = { value: 42 };
+    w.label()
+};
+"#;
+    let mut ok_mir = graph(&[("@src/main", ok_src)]);
+    resolve(&mut ok_mir);
+    assert!(ok_mir.diagnostics.is_empty(), "{:?}", ok_mir.diagnostics);
+    ok_mir.seal().unwrap_or_else(|d| panic!("{d:?}"));
+
+    let bad_src = r#"
+use std::fmt as fmt;
+use std::fmt::{ Display };
+
+type Raw = struct { n: Int };
+type Wrap(A) = struct { value: A };
+impl(A: Display) Wrap(A) {
+    pub def label: Fn(Self) -> String = fn(w) {
+        fmt::render(w.value.fmt(fmt::empty()))
+    };
+};
+
+pub def bad: String = {
+    let w: Wrap(Raw) = { value: { n: 1 } };
+    w.label()
+};
+"#;
+    let mut bad_mir = graph(&[("@src/main", bad_src)]);
+    resolve(&mut bad_mir);
+    assert!(
+        bad_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method named `label`")),
+        "{:?}",
+        bad_mir.diagnostics
+    );
+}
+
+#[test]
+fn auto_inherent_trait_registers_records_coexists_with_auto_impl_and_rejects_duplicate() {
+    let src = r#"
+use std::meta as meta;
+
+@meta::auto_inherent("plugins/entity:expand")
+trait Entity {
+    @meta::attr(Type) decl label: Fn(String);
+    @meta::attr(Field) decl id;
+};
+
+@meta::auto_impl("plugins/both:expand_trait")
+@meta::auto_inherent("plugins/both:expand_inherent")
+trait Dual {
+    @meta::attr(Type) decl tag: Fn(String);
+    decl get_tag: Fn(Self) -> String;
+};
+
+@Entity::label("user")
+type User = struct {
+    @Entity::id
+    user_id: Int,
+};
+
+@Dual::tag("order")
+type Order = struct {
+    order_id: Int,
+};
+"#;
+    let mut mir = graph(&[("@src/main", src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    assert_eq!(mir.auto_inherent_traits.len(), 2);
+    assert_eq!(mir.auto_inherents.len(), 2);
+    assert_eq!(mir.auto_impls.len(), 1);
+    assert_eq!(
+        mir.symbols[mir.auto_impls[0].target_symbol.index()].name,
+        "Order"
+    );
+    let user_rec = mir
+        .auto_inherents
+        .iter()
+        .find(|r| mir.symbols[r.target_symbol.index()].name == "User")
+        .expect("User auto_inherent record");
+    assert_eq!(user_rec.attr_uses.len(), 2);
+
+    let dup_src = r#"
+use std::meta as meta;
+@meta::auto_inherent("plugins/a:one")
+@meta::auto_inherent("plugins/b:two")
+trait Dup {
+    @meta::attr(Type) decl mark;
+};
+"#;
+    let mut dup_mir = graph(&[("@src/main", dup_src)]);
+    resolve(&mut dup_mir);
+    assert!(
+        dup_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("duplicate @meta::auto_inherent")),
+        "{:?}",
+        dup_mir.diagnostics
+    );
+
+    let bad_site_src = r#"
+use std::meta as meta;
+@meta::auto_inherent("plugins/entity:expand")
+trait Entity {
+    @meta::attr(Field) decl id;
+};
+@Entity::id
+type Bad = struct { x: Int };
+"#;
+    let mut bad_site_mir = graph(&[("@src/main", bad_site_src)]);
+    resolve(&mut bad_site_mir);
+    assert!(
+        bad_site_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("only valid on struct fields")),
+        "{:?}",
+        bad_site_mir.diagnostics
+    );
+}

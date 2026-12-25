@@ -20,7 +20,7 @@ mod type_fn;
 mod type_schemes;
 pub use auto_impl::{
     AutoImplAttrSpec, AutoImplAttrUse, AutoImplParamMode, AutoImplRecord, AutoImplSite,
-    AutoImplTraitSpec,
+    AutoImplTraitSpec, AutoInherentRecord, AutoInherentTraitSpec,
 };
 pub use declaration_contracts::{DeclarationContract, DeclarationContractState};
 pub use executable::{ExecutionClosure, ExecutionRoot, SealedExecutable};
@@ -78,6 +78,7 @@ pub enum SchemeNode {
 id!(TypeTermId, TypeConflictId);
 id!(GenericInstanceId);
 id!(AutoImplId);
+id!(AutoInherentId);
 id!(FuncId, FuncProtoId);
 
 /// The type pass decides whether a reference publishes a quantified contract
@@ -817,6 +818,8 @@ pub struct Mir {
     pub auto_impl_traits: Vec<AutoImplTraitSpec>,
     pub auto_impl_attrs: Vec<AutoImplAttrSpec>,
     pub auto_impls: Vec<AutoImplRecord>,
+    pub auto_inherent_traits: Vec<AutoInherentTraitSpec>,
+    pub auto_inherents: Vec<AutoInherentRecord>,
     pub type_fns: Vec<TypeFnSpec>,
     pub indexed_types: std::collections::BTreeMap<SymbolId, HirId>,
     pub type_indices: Vec<CanonicalTypeIndex>,
