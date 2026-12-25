@@ -109,6 +109,24 @@ def bs_diff: Fn(ByteSet, ByteSet) -> ByteSet = fn(a, b) {
     })
 };
 
+def bs_chars_loop: Fn(String, Int, Int, ByteSet) -> ByteSet = fn(s, i, n, acc) {
+    if i >= n {
+        acc
+    } else if i + 2 < n && string::byte_at(s, i + 1) == 45 {
+        bs_chars_loop(s, i + 3, n, bs_union(acc, bs_range(string::byte_at(s, i), string::byte_at(s, i + 2))))
+    } else {
+        bs_chars_loop(s, i + 1, n, bs_union(acc, bs_single(string::byte_at(s, i))))
+    }
+};
+
+def bs_chars: Fn(String) -> ByteSet = fn(s) {
+    bs_chars_loop(s, 0, string::byte_len(s), bs_empty())
+};
+
+def bs_not_chars: Fn(String) -> ByteSet = fn(s) {
+    bs_diff(bs_any(), bs_chars(s))
+};
+
 def bs_contains: Fn(ByteSet, Int) -> Bool = fn(bs, b) {
     array::any(bs, fn(r) { b >= r.lo && b <= r.hi })
 };
@@ -141,6 +159,8 @@ type Re = enum {
 def lit: Fn(String) -> Re = fn(s) { Re::Lit(s) };
 def byte: Fn(Int) -> Re = fn(b) { Re::Class(bs_single(b)) };
 def range: Fn(Int, Int) -> Re = fn(lo, hi) { Re::Class(bs_range(lo, hi)) };
+def chars: Fn(String) -> Re = fn(s) { Re::Class(bs_chars(s)) };
+def not_chars: Fn(String) -> Re = fn(s) { Re::Class(bs_not_chars(s)) };
 def any: Fn() -> Re = fn() { Re::Class(bs_any()) };
 def not_bytes: Fn(ByteSet) -> Re = fn(bs) { Re::Class(bs_diff(bs_any(), bs)) };
 def diff: Fn(ByteSet, ByteSet) -> ByteSet = fn(a, b) { bs_diff(a, b) };
@@ -150,6 +170,13 @@ def alt: Fn(Array(Re)) -> Re = fn(xs) { Re::Alt(xs) };
 def opt: Fn(Re) -> Re = fn(r) { Re::Opt(r) };
 def star: Fn(Re) -> Re = fn(r) { Re::Star(r) };
 def plus: Fn(Re) -> Re = fn(r) { Re::Plus(r) };
+
+impl Re {
+    pub def opt: Fn(Self) -> Self = fn(r) { opt(r) };
+    pub def star: Fn(Self) -> Self = fn(r) { star(r) };
+    pub def plus: Fn(Self) -> Self = fn(r) { plus(r) };
+    pub def or: Fn(Self, Self) -> Self = fn(a, b) { alt([a, b]) };
+};
 
 # ============================================================================
 # Self-Describing TokenRepr & Automatic Inference
@@ -1078,8 +1105,8 @@ def table_bytes: for(K) Fn(Lexer(K)) -> Bytes = fn(lx) {
 pub use self::{
     ByteRange, ByteSet, Re, TokenRepr, RuleSpec, TableStats,
     Lexer, LexToken, LexStream, Cursor,
-    bs_empty, bs_single, bs_range, bs_any, bs_union, bs_diff, bs_contains,
-    lit, byte, range, any, not_bytes, diff, class_of, seq, alt, opt, star, plus,
+    bs_empty, bs_single, bs_range, bs_any, bs_union, bs_diff, bs_contains, bs_chars, bs_not_chars,
+    lit, byte, range, chars, not_chars, any, not_bytes, diff, class_of, seq, alt, opt, star, plus,
     infer_re_repr, repr_eq, is_repr_dynamic,
     rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile,
     lex_raw, lex_all, start, next_in, next,

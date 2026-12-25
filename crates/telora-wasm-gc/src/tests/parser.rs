@@ -1415,3 +1415,138 @@ pub def answer: (
     let t6: Vec<u16> = decode_gc_parse_output(&w_outs_raw[5]).1.iter().map(|t| t.0).collect();
     assert_eq!(t6.iter().filter(|&&k| k == 14).count(), 1, "expected Float(14) in x.foo(1.5): {t6:?}");
 }
+
+#[test]
+fn ergonomic_dsl_and_define_grammar_auto_collection_parity() {
+    let source = r##"
+use std::array as array;
+use std::lexer as lex;
+use std::lexer::{ lit, chars, not_chars, seq as rseq };
+use std::parser as par;
+use std::parser::{
+    n_tok as t, n_expect as exp, n_ref as r,
+    n_seq as seq, n_choice as any_of,
+    n_rule as rule, n_pratt as pratt,
+    n_infix_left as infix_l, n_postfix as postfix,
+};
+use std::string as string;
+
+def re_digits: lex::Re = chars("0-9").plus();
+def re_ident: lex::Re = rseq([chars("A-Za-z_"), chars("A-Za-z0-9_").star()]);
+def re_num: lex::Re = re_digits.or(rseq([re_digits, lit("."), re_digits]));
+
+def code_rules: Fn(String) -> Array(par::NamedLexRule) = fn(mode) {
+    par::lex_concat([
+        par::lex_lits(mode, [
+            ("KwLet", "let"),
+            ("Equal", "="),
+            ("Plus", "+"),
+            ("Dot", "."),
+            ("Comma", ","),
+            ("LParen", "("),
+            ("RParen", ")"),
+            ("Semi", ";"),
+        ]),
+        [par::lex_rule_action(mode, "StrStart", lit("\""), par::act_push("Str"))],
+        par::lex_rules_in(mode, [
+            ("Spaces", lit(" ").plus()),
+            ("Num", re_num),
+            ("Ident", re_ident),
+        ]),
+    ])
+};
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "ergonomic_mini",
+    error_token: "Error",
+    trivia: ["Spaces"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        code_rules("Normal"),
+        code_rules("AfterDot"),
+        [par::lex_rule_action("Str", "StrEnd", lit("\""), par::act_pop)],
+        par::lex_rules_in("Str", [
+            ("StrText", not_chars("\"").plus()),
+        ]),
+    ]),
+    parser_rules: [
+        rule("Program", r("Stmt").many_until([])),
+        rule("Stmt", any_of([r("LetStmt").try(), seq([r("Expr"), t("Semi").opt()])])),
+        rule("LetStmt", seq([
+            t("KwLet"),
+            t("Ident").peek(),
+            t("Ident").req(),
+            exp("Equal"),
+            r("Expr").req(),
+            exp("Semi"),
+        ])),
+        rule("Expr", pratt({
+            atom: any_of([
+                t("Num"),
+                t("Ident"),
+                t("StrText").many().delim("StrStart", "StrEnd").node("StrLit"),
+                r("Expr").sep_by_trailing("Comma").delim("LParen", "RParen").node("Tuple"),
+            ]),
+            prefix: [],
+            infix: [infix_l(10, "Plus", "BinExpr")],
+            postfix: [
+                postfix(20, seq([t("Dot"), t("Num").in_mode("AfterDot").node("FieldIdx")]), "DotExpr"),
+                postfix(20, r("Expr").sep_by("Comma").delim("LParen", "RParen").node("Args"), "CallExpr"),
+            ],
+        })),
+    ],
+});
+
+pub def answer: (Int, Int, Int, Bool, Int, Int, Bool, Int) = {
+    let s1 = "let a = \"hi\" + x.0;";
+    let s2 = "let = ;";
+    let t1 = par::parse_grammar(g, s1);
+    let t2 = par::parse_grammar(g, s2);
+    let bindings = par::emit_rust_bindings(g, "ErgonomicMini", "", "");
+    (
+        array::length(g.modes),
+        array::length(g.tokens),
+        array::length(g.nodes),
+        par::node_text(t1, t1.root) == s1,
+        array::length(t1.errors),
+        array::length(t2.errors),
+        par::node_text(t2, t2.root) == s2,
+        string::byte_len(bindings),
+    )
+};
+"##;
+
+    let res = eval_val(source);
+    let GcValue::Tuple(f) = &res else {
+        panic!("expected tuple, got {res:?}");
+    };
+    let modes = match f[0] { GcValue::Int(n) => n, ref v => panic!("modes: {v:?}") };
+    let toks = match f[1] { GcValue::Int(n) => n, ref v => panic!("toks: {v:?}") };
+    let nodes = match f[2] { GcValue::Int(n) => n, ref v => panic!("nodes: {v:?}") };
+    let lossless1 = match f[3] { GcValue::Bool(b) => b, ref v => panic!("lossless1: {v:?}") };
+    let err1 = match f[4] { GcValue::Int(n) => n, ref v => panic!("err1: {v:?}") };
+    let err2 = match f[5] { GcValue::Int(n) => n, ref v => panic!("err2: {v:?}") };
+    let lossless2 = match f[6] { GcValue::Bool(b) => b, ref v => panic!("lossless2: {v:?}") };
+    let bindings_len = match f[7] { GcValue::Int(n) => n, ref v => panic!("bindings_len: {v:?}") };
+
+    assert!(modes >= 3, "expected at least 3 auto-collected modes, got {modes}");
+    assert!(toks >= 14, "expected at least 14 auto-collected tokens, got {toks}");
+    assert!(nodes >= 10, "expected at least 10 auto-collected nodes, got {nodes}");
+    assert!(lossless1, "valid input must round-trip losslessly");
+    assert_eq!(err1, 0, "valid input must have 0 errors");
+    assert!(err2 > 0, "malformed input must emit recovery error");
+    assert!(lossless2, "malformed input must round-trip losslessly");
+    assert!(bindings_len > 200, "emit_rust_bindings unexpectedly short: {bindings_len}");
+
+    let js_val = run_js_answer(source);
+    let js_arr = js_val.as_array().expect("js tuple");
+    assert_eq!(js_arr[0].as_i64(), Some(modes));
+    assert_eq!(js_arr[1].as_i64(), Some(toks));
+    assert_eq!(js_arr[2].as_i64(), Some(nodes));
+    assert_eq!(js_arr[3].as_bool(), Some(lossless1));
+    assert_eq!(js_arr[4].as_i64(), Some(err1));
+    assert_eq!(js_arr[5].as_i64(), Some(err2));
+    assert_eq!(js_arr[6].as_bool(), Some(lossless2));
+    assert_eq!(js_arr[7].as_i64(), Some(bindings_len));
+}

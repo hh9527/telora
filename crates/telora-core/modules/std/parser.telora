@@ -1410,6 +1410,16 @@ type GrammarSpec = struct {
     parser_rules: Array(NamedRuleDef),
 };
 
+type AutoGrammarSpec = struct {
+    name: String,
+    error_token: String,
+    trivia: Array(String),
+    root_node: String,
+    error_node: String,
+    lex_rules: Array(NamedLexRule),
+    parser_rules: Array(NamedRuleDef),
+};
+
 type CompiledGrammar = struct {
     name: String,
     modes: Array(String),
@@ -1453,6 +1463,17 @@ def lex_skip: Fn(String, lex::Re) -> NamedLexRule = fn(mode, pattern) {
 def lex_skip_action: Fn(String, lex::Re, NamedAction) -> NamedLexRule = fn(mode, pattern, action) {
     { mode: mode, token: "", pattern: pattern, skip: True, keep_span: False, action: action }
 };
+def lex_lits: Fn(String, Array((String, String))) -> Array(NamedLexRule) = fn(mode, pairs) {
+    array::map(pairs, fn(pair) { lex_rule_in(mode, pair.0, lex::lit(pair.1)) })
+};
+def lex_rules_in: Fn(String, Array((String, lex::Re))) -> Array(NamedLexRule) = fn(mode, pairs) {
+    array::map(pairs, fn(pair) { lex_rule_in(mode, pair.0, pair.1) })
+};
+def lex_concat: Fn(Array(Array(NamedLexRule))) -> Array(NamedLexRule) = fn(groups) {
+    array::fold(groups, [].ty!(Array(NamedLexRule)), fn(acc, grp) {
+        array::fold(grp, acc, fn(a, lr) { array::push(a, lr) })
+    })
+};
 
 # Named parser combinator constructors
 def n_tok: Fn(String) -> NamedPat = fn(t) { NamedPat::Tok(t) };
@@ -1490,6 +1511,24 @@ def n_postfix: Fn(Int, NamedPat, String) -> NamedPostfixRule = fn(bp, pat, node_
 };
 def n_rule: Fn(String, NamedPat) -> NamedRuleDef = fn(name, pat) {
     { name: name, pat: pat }
+};
+def n_tok_any: Fn(Array(String)) -> NamedPat = fn(names) {
+    n_choice(array::map(names, fn(n) { n_tok(n) }))
+};
+
+impl NamedPat {
+    pub def opt: Fn(Self) -> Self = fn(p) { n_opt(p) };
+    pub def many: Fn(Self) -> Self = fn(p) { n_many(p) };
+    pub def many_until: Fn(Self, Array(String)) -> Self = fn(p, stop) { n_many_until(p, stop) };
+    pub def sep_by: Fn(Self, String) -> Self = fn(p, sep) { n_sep_by(p, sep, False) };
+    pub def sep_by_trailing: Fn(Self, String) -> Self = fn(p, sep) { n_sep_by(p, sep, True) };
+    pub def delim: Fn(Self, String, String) -> Self = fn(p, open, close) { n_delimited(open, p, close) };
+    pub def req: Fn(Self) -> Self = fn(p) { n_required(p) };
+    pub def try: Fn(Self) -> Self = fn(p) { n_try(p) };
+    pub def peek: Fn(Self) -> Self = fn(p) { n_peek(p) };
+    pub def node: Fn(Self, String) -> Self = fn(p, name) { n_node(name, p) };
+    pub def in_mode: Fn(Self, String) -> Self = fn(p, mode) { n_with_mode(mode, p) };
+    pub def recover: Fn(Self, Array(String)) -> Self = fn(p, sync) { n_recover_until(p, sync) };
 };
 
 def find_name_idx: Fn(Array(String), String) -> Option(Int) = fn(names, target) {
@@ -1594,24 +1633,133 @@ def lower_named_pat: Fn(Array(String), Array(String), Array(String), NamedPat) -
         }
     };
 
+def push_unique_str: Fn(Array(String), String) -> Array(String) = fn(arr, s) {
+    if s == "" || array::any(arr, fn(x) { x == s }) {
+        arr
+    } else {
+        array::push(arr, s)
+    }
+};
+
+def collect_modes_from_pat: Fn(NamedPat, Array(String)) -> Array(String) = fn(np, acc) {
+    match np {
+        NamedPat::Tok(_) => acc,
+        NamedPat::Expect(_) => acc,
+        NamedPat::Ref(_) => acc,
+        NamedPat::Node((_, inner)) => collect_modes_from_pat(inner, acc),
+        NamedPat::Seq(ps) => array::fold(ps, acc, fn(a, p) { collect_modes_from_pat(p, a) }),
+        NamedPat::Choice(ps) => array::fold(ps, acc, fn(a, p) { collect_modes_from_pat(p, a) }),
+        NamedPat::Opt(inner) => collect_modes_from_pat(inner, acc),
+        NamedPat::Many(inner) => collect_modes_from_pat(inner, acc),
+        NamedPat::SepBy((elem, _, _)) => collect_modes_from_pat(elem, acc),
+        NamedPat::Delimited((_, inner, _)) => collect_modes_from_pat(inner, acc),
+        NamedPat::Pratt(spec) => {
+            let a1 = collect_modes_from_pat(spec.atom, acc);
+            array::fold(spec.postfix, a1, fn(a, pf) { collect_modes_from_pat(pf.pat, a) })
+        },
+        NamedPat::RecoverUntil((inner, _)) => collect_modes_from_pat(inner, acc),
+        NamedPat::WithMode((m, inner)) => collect_modes_from_pat(inner, push_unique_str(acc, m)),
+        NamedPat::Required(inner) => collect_modes_from_pat(inner, acc),
+        NamedPat::ManyUntil((inner, _)) => collect_modes_from_pat(inner, acc),
+        NamedPat::Try(inner) => collect_modes_from_pat(inner, acc),
+        NamedPat::Peek(inner) => collect_modes_from_pat(inner, acc),
+    }
+};
+
+def collect_modes: Fn(Array(NamedLexRule), Array(NamedRuleDef)) -> Array(String) = fn(lex_rules, parser_rules) {
+    let m1 = array::fold(lex_rules, [].ty!(Array(String)), fn(acc, lr) {
+        let a0 = push_unique_str(acc, lr.mode);
+        match lr.action {
+            NamedAction::Switch(m) => push_unique_str(a0, m),
+            NamedAction::Push(m) => push_unique_str(a0, m),
+            NamedAction::PushWithLen((m, _)) => push_unique_str(a0, m),
+            _ => a0,
+        }
+    });
+    let m2 = array::fold(parser_rules, m1, fn(acc, rd) {
+        collect_modes_from_pat(rd.pat, acc)
+    });
+    if array::length(m2) == 0 { ["Normal"] } else { m2 }
+};
+
+def collect_tokens: Fn(Array(NamedLexRule), String) -> Array(String) = fn(lex_rules, error_token) {
+    let t1 = array::fold(lex_rules, [].ty!(Array(String)), fn(acc, lr) {
+        let a0 = if lr.skip { acc } else { push_unique_str(acc, lr.token) };
+        match lr.action {
+            NamedAction::DecOrPop(alt_tok) => push_unique_str(a0, alt_tok),
+            NamedAction::PopIfLenGe((_, alt_tok)) => push_unique_str(a0, alt_tok),
+            _ => a0,
+        }
+    });
+    push_unique_str(t1, error_token)
+};
+
+def collect_nodes_from_pat: Fn(NamedPat, Array(String)) -> Array(String) = fn(np, acc) {
+    match np {
+        NamedPat::Tok(_) => acc,
+        NamedPat::Expect(_) => acc,
+        NamedPat::Ref(_) => acc,
+        NamedPat::Node((name, inner)) => collect_nodes_from_pat(inner, push_unique_str(acc, name)),
+        NamedPat::Seq(ps) => array::fold(ps, acc, fn(a, p) { collect_nodes_from_pat(p, a) }),
+        NamedPat::Choice(ps) => array::fold(ps, acc, fn(a, p) { collect_nodes_from_pat(p, a) }),
+        NamedPat::Opt(inner) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Many(inner) => collect_nodes_from_pat(inner, acc),
+        NamedPat::SepBy((elem, _, _)) => collect_nodes_from_pat(elem, acc),
+        NamedPat::Delimited((_, inner, _)) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Pratt(spec) => {
+            let a1 = collect_nodes_from_pat(spec.atom, acc);
+            let a2 = array::fold(spec.prefix, a1, fn(a, pr) { push_unique_str(a, pr.node_name) });
+            let a3 = array::fold(spec.infix, a2, fn(a, inf) { push_unique_str(a, inf.node_name) });
+            array::fold(spec.postfix, a3, fn(a, pf) { collect_nodes_from_pat(pf.pat, push_unique_str(a, pf.node_name)) })
+        },
+        NamedPat::RecoverUntil((inner, _)) => collect_nodes_from_pat(inner, acc),
+        NamedPat::WithMode((_, inner)) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Required(inner) => collect_nodes_from_pat(inner, acc),
+        NamedPat::ManyUntil((inner, _)) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Try(inner) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Peek(inner) => collect_nodes_from_pat(inner, acc),
+    }
+};
+
+def collect_nodes: Fn(String, String, Array(NamedRuleDef)) -> Array(String) = fn(root_node, error_node, parser_rules) {
+    let n0 = push_unique_str(push_unique_str([].ty!(Array(String)), root_node), error_node);
+    array::fold(parser_rules, n0, fn(acc, rd) {
+        collect_nodes_from_pat(rd.pat, push_unique_str(acc, rd.name))
+    })
+};
+
 def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
-    let modes = if array::length(spec.modes) == 0 { ["Normal"] } else { spec.modes };
-    if array::length(spec.tokens) == 0 {
+    let modes = if array::length(spec.modes) == 0 {
+        collect_modes(spec.lex_rules, spec.parser_rules)
+    } else {
+        spec.modes
+    };
+    let tokens = if array::length(spec.tokens) == 0 {
+        collect_tokens(spec.lex_rules, spec.error_token)
+    } else {
+        spec.tokens
+    };
+    let nodes = if array::length(spec.nodes) == 0 {
+        collect_nodes(spec.root_node, spec.error_node, spec.parser_rules)
+    } else {
+        spec.nodes
+    };
+    if array::length(tokens) == 0 {
         fail!("grammar spec requires at least one token")
-    } else if array::length(spec.nodes) == 0 {
+    } else if array::length(nodes) == 0 {
         fail!("grammar spec requires at least one node")
     } else {
         check_unique_names("mode", modes);
-        check_unique_names("token", spec.tokens);
-        check_unique_names("node", spec.nodes);
-        let err_tok_id = require_name_idx("token", spec.tokens, spec.error_token);
-        let root_id = require_name_idx("node", spec.nodes, spec.root_node);
-        let err_node_id = require_name_idx("node", spec.nodes, spec.error_node);
-        let trivia_ids = array::map(spec.trivia, fn(t) { require_name_idx("token", spec.tokens, t) });
+        check_unique_names("token", tokens);
+        check_unique_names("node", nodes);
+        let err_tok_id = require_name_idx("token", tokens, spec.error_token);
+        let root_id = require_name_idx("node", nodes, spec.root_node);
+        let err_node_id = require_name_idx("node", nodes, spec.error_node);
+        let trivia_ids = array::map(spec.trivia, fn(t) { require_name_idx("token", tokens, t) });
         let lowered_lex = array::map(spec.lex_rules, fn(lr) {
             let mid = if lr.mode == "" { 0 } else { require_name_idx("mode", modes, lr.mode) };
-            let kid = if lr.skip { 0 } else { require_name_idx("token", spec.tokens, lr.token) };
-            let act = lower_named_action(modes, spec.tokens, lr.action);
+            let kid = if lr.skip { 0 } else { require_name_idx("token", tokens, lr.token) };
+            let act = lower_named_action(modes, tokens, lr.action);
             {
                 mode: mid,
                 kind_id: kid,
@@ -1623,17 +1771,17 @@ def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
         });
         let lowered_par = array::map(spec.parser_rules, fn(rd) {
             define_rule(
-                require_name_idx("node", spec.nodes, rd.name),
-                lower_named_pat(modes, spec.tokens, spec.nodes, rd.pat),
+                require_name_idx("node", nodes, rd.name),
+                lower_named_pat(modes, tokens, nodes, rd.pat),
             )
         });
-        let lx = lex::compile(array::length(spec.tokens), lowered_lex, fn(id) { id }, err_tok_id);
-        let cp = compile(array::length(spec.tokens), array::length(spec.nodes), root_id, err_node_id, trivia_ids, lowered_par);
+        let lx = lex::compile(array::length(tokens), lowered_lex, fn(id) { id }, err_tok_id);
+        let cp = compile(array::length(tokens), array::length(nodes), root_id, err_node_id, trivia_ids, lowered_par);
         {
             name: spec.name,
             modes: modes,
-            tokens: spec.tokens,
-            nodes: spec.nodes,
+            tokens: tokens,
+            nodes: nodes,
             trivia_tokens: spec.trivia,
             root_node: spec.root_node,
             error_node: spec.error_node,
@@ -1642,6 +1790,21 @@ def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
             parser: cp,
         }
     }
+};
+
+def define_grammar: Fn(AutoGrammarSpec) -> CompiledGrammar = fn(spec) {
+    compile_grammar({
+        name: spec.name,
+        modes: [],
+        tokens: [],
+        error_token: spec.error_token,
+        trivia: spec.trivia,
+        nodes: [],
+        root_node: spec.root_node,
+        error_node: spec.error_node,
+        lex_rules: spec.lex_rules,
+        parser_rules: spec.parser_rules,
+    })
 };
 
 # Named ID lookups & CST query helpers on CompiledGrammar
@@ -1826,7 +1989,7 @@ pub use self::{
     CompiledParser, ParseOutput,
     CstToken, CstNode, CstChild, CstTree,
     NamedAction, NamedLexRule, NamedPrefixRule, NamedInfixRule, NamedPostfixRule,
-    NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, CompiledGrammar,
+    NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, AutoGrammarSpec, CompiledGrammar,
     tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
     pratt, recover_until, with_mode, required, many_until, try_pat, peek, prefix, infix_left, infix_right, postfix,
     define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
@@ -1839,9 +2002,10 @@ pub use self::{
     act_stay, act_switch, act_push, act_pop, act_inc_param, act_dec_or_pop,
     act_push_with_len, act_pop_if_len_ge, act_pop_replay,
     lex_rule, lex_rule_in, lex_rule_action, lex_rule_keep, lex_skip, lex_skip_action,
+    lex_lits, lex_rules_in, lex_concat,
     n_tok, n_expect, n_ref, n_node, n_seq, n_choice, n_opt, n_many, n_sep_by,
     n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_try, n_peek, n_prefix, n_infix_left,
-    n_infix_right, n_postfix, n_rule, compile_grammar,
+    n_infix_right, n_postfix, n_rule, n_tok_any, compile_grammar, define_grammar,
     try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id,
     token_name, node_name, node_kind_name, tok_kind_name,
     parse_grammar_output, parse_grammar, child_nodes_named, first_child_named,
