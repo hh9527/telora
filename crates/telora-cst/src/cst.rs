@@ -97,7 +97,7 @@ impl Iterator for CstChildren<'_> {
 
 pub type Span = core::ops::Range<usize>;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CstData {
     spans: Vec<Span>,
     nodes: Vec<Node>,

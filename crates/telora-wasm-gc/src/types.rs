@@ -350,7 +350,13 @@ fn collect_reachable_types(executable: &SealedExecutable<'_>) -> Vec<bool> {
     if let Some(str_ty) = find_string_type_id(mir) {
         mark_ty(&mut reachable, &mut work, str_ty);
     }
-    if (!mir.abi_imports.is_empty() || !mir.abi_exports.is_empty())
+    let root_is_fn1 = matches!(
+        mir.ty_slots[executable.root().index()],
+        TypeState::Known(ty)
+            if mir.types[ty.index()].constructor == T::Function
+                && mir.types[ty.index()].arguments.len() == 2
+    );
+    if (!mir.abi_imports.is_empty() || !mir.abi_exports.is_empty() || root_is_fn1)
         && let Some(vty) = find_value_type_id(mir)
     {
         mark_ty(&mut reachable, &mut work, vty);

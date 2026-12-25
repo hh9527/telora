@@ -46,13 +46,45 @@ pub fn resolve_with_requests_cancellable(
     resolve_with_discovery_cancellable(inventory, roots, read, request_name, |_, _| None, cancelled)
 }
 
+pub fn resolve_with_meta_root(
+    inventory: Vec<ModuleSpec>,
+    root_name: &str,
+    dsl_source_name: &str,
+    dsl_source_text: String,
+    meta_module: &crate::meta_lower::MetaModule,
+    read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+) -> Mir {
+    resolve_inner(
+        inventory,
+        &[root_name.to_owned()],
+        read,
+        canonical_request,
+        |_, _| None,
+        &mut || false,
+        Some((root_name, dsl_source_name, dsl_source_text, meta_module)),
+    )
+    .expect("uncancelled module graph")
+}
+
 pub fn resolve_with_discovery_cancellable(
+    inventory: Vec<ModuleSpec>,
+    roots: &[String],
+    read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+    request_name: impl FnMut(&str, &str) -> Option<String>,
+    discover: impl FnMut(&str, &str) -> Option<ModuleSpec>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<Mir> {
+    resolve_inner(inventory, roots, read, request_name, discover, cancelled, None)
+}
+
+fn resolve_inner(
     mut inventory: Vec<ModuleSpec>,
     roots: &[String],
     mut read: impl FnMut(ModuleId, &str) -> Result<String, String>,
     mut request_name: impl FnMut(&str, &str) -> Option<String>,
     mut discover: impl FnMut(&str, &str) -> Option<ModuleSpec>,
     cancelled: &mut dyn FnMut() -> bool,
+    mut meta_root: Option<(&str, &str, String, &crate::meta_lower::MetaModule)>,
 ) -> Option<Mir> {
     if cancelled() {
         return None;
@@ -108,81 +140,120 @@ pub fn resolve_with_discovery_cancellable(
         let spec_name = inventory[id.index()].name.clone();
         let spec_kind = inventory[id.index()].kind;
         let implicit_imports = inventory[id.index()].implicit_imports.clone();
-        // Data bytes are not an input to the static phase. This source is a
-        // compiler-owned interface, whose Value reference resolves normally.
-        let text = match if spec_kind == ModuleKind::Data {
-            Ok("use std::value::{ Value }; decl data: Value; pub use self::{ data };".into())
-        } else {
-            read(id, &spec_name)
-        } {
-            Ok(text) => text,
-            Err(message) => {
-                mir.diagnostics.push(crate::source::Diagnostic {
-                    severity: crate::source::Severity::Error,
-                    message: format!("cannot read module {spec_name}: {message}"),
-                    locs: vec![],
-                });
-                mir.modules[id.index()].state = ModuleState::Unavailable(message);
-                continue;
-            }
-        };
-        let source_name = if spec_kind == ModuleKind::Data {
-            format!("{spec_name} (static contract)")
-        } else {
-            spec_name.clone()
-        };
-        let source = match mir.sources.try_add(source_name, text) {
-            Ok(source) => source,
-            Err(error) => {
-                let message = format!("cannot register module {spec_name}: {error}");
-                mir.diagnostics.push(crate::source::Diagnostic {
-                    severity: crate::source::Severity::Error,
-                    message: message.clone(),
-                    locs: vec![],
-                });
-                mir.modules[id.index()].state = ModuleState::Unavailable(message);
-                continue;
-            }
-        };
-        if cancelled() {
-            return None;
-        }
-        let parsed = crate::syntax::telora::parse_document_cancellable(
-            source,
-            mir.sources
-                .get(source)
-                .text()
-                .document()
-                .expect("code source"),
-            cancelled,
-        )?;
-        if cancelled() {
-            return None;
-        }
         let hir_start = mir.hir.len();
-        let lowered = hir_lower::lower_module(&mut mir, id, source, &parsed.syntax);
-        if cancelled() {
-            return None;
-        }
-        let syntax_valid = parsed.diagnostics.is_empty() && lowered.diagnostics.is_empty();
-        mir.diagnostics.extend(parsed.diagnostics);
-        mir.diagnostics.extend(lowered.diagnostics);
-        let body = lowered.body;
-        mir.modules[id.index()].state = if spec_kind == ModuleKind::Data {
-            ModuleState::Data { body }
-        } else {
-            ModuleState::Source {
+        let mut meta_extra_modules = BTreeSet::<String>::new();
+        let body = if meta_root.as_ref().is_some_and(|(r, ..)| *r == spec_name) {
+            let (_, dsl_source_name, dsl_source_text, meta_module) = meta_root.take().unwrap();
+            let source = match mir.sources.try_add(dsl_source_name.to_owned(), dsl_source_text) {
+                Ok(source) => source,
+                Err(error) => {
+                    let message = format!("cannot register meta root {spec_name}: {error}");
+                    mir.diagnostics.push(crate::source::Diagnostic {
+                        severity: crate::source::Severity::Error,
+                        message: message.clone(),
+                        locs: vec![],
+                    });
+                    mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                    continue;
+                }
+            };
+            meta_extra_modules = meta_module.referenced_modules(&spec_name);
+            let (body, diags) = crate::meta_lower::lower_meta_module(&mut mir, id, source, meta_module);
+            let syntax_valid = diags.is_empty();
+            mir.diagnostics.extend(diags);
+            mir.modules[id.index()].state = ModuleState::Source {
                 source,
                 syntax_valid,
-                cst: parsed.syntax,
+                cst: Default::default(),
                 body,
+            };
+            body
+        } else {
+            // Data bytes are not an input to the static phase. This source is a
+            // compiler-owned interface, whose Value reference resolves normally.
+            let text = match if spec_kind == ModuleKind::Data {
+                Ok("use std::value::{ Value }; decl data: Value; pub use self::{ data };".into())
+            } else {
+                read(id, &spec_name)
+            } {
+                Ok(text) => text,
+                Err(message) => {
+                    mir.diagnostics.push(crate::source::Diagnostic {
+                        severity: crate::source::Severity::Error,
+                        message: format!("cannot read module {spec_name}: {message}"),
+                        locs: vec![],
+                    });
+                    mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                    continue;
+                }
+            };
+            let source_name = if spec_kind == ModuleKind::Data {
+                format!("{spec_name} (static contract)")
+            } else {
+                spec_name.clone()
+            };
+            let source = match mir.sources.try_add(source_name, text) {
+                Ok(source) => source,
+                Err(error) => {
+                    let message = format!("cannot register module {spec_name}: {error}");
+                    mir.diagnostics.push(crate::source::Diagnostic {
+                        severity: crate::source::Severity::Error,
+                        message: message.clone(),
+                        locs: vec![],
+                    });
+                    mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                    continue;
+                }
+            };
+            if cancelled() {
+                return None;
             }
+            let parsed = crate::syntax::telora::parse_document_cancellable(
+                source,
+                mir.sources
+                    .get(source)
+                    .text()
+                    .document()
+                    .expect("code source"),
+                cancelled,
+            )?;
+            if cancelled() {
+                return None;
+            }
+            let lowered = hir_lower::lower_module(&mut mir, id, source, &parsed.syntax);
+            if cancelled() {
+                return None;
+            }
+            let syntax_valid = parsed.diagnostics.is_empty() && lowered.diagnostics.is_empty();
+            mir.diagnostics.extend(parsed.diagnostics);
+            mir.diagnostics.extend(lowered.diagnostics);
+            let body = lowered.body;
+            mir.modules[id.index()].state = if spec_kind == ModuleKind::Data {
+                ModuleState::Data { body }
+            } else {
+                ModuleState::Source {
+                    source,
+                    syntax_valid,
+                    cst: parsed.syntax,
+                    body,
+                }
+            };
+            body
         };
         let mut requests = implicit_imports
             .iter()
             .cloned()
             .map(|name| (None, name))
             .collect::<Vec<_>>();
+        for extra in meta_extra_modules {
+            demanded.insert(extra.clone());
+            if let Some(target) = names
+                .get(&extra)
+                .and_then(|targets| (targets.len() == 1).then_some(targets[0]))
+            {
+                pending.insert(target);
+            }
+        }
         let static_roots = mir.hir[hir_start..]
             .iter()
             .filter(|node| node.module == id)

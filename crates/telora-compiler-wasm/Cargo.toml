@@ -1,0 +1,15 @@
+[package]
+name = "telora-compiler-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+telora-core = { path = "../telora-core", default-features = false }
+telora-js = { path = "../telora-js" }
+telora-wasm-gc = { path = "../telora-wasm-gc", default-features = false }
+telora-sha256 = { path = "../telora-sha256" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

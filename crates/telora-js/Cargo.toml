@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-telora-core = { path = "../telora-core" }
+telora-core = { path = "../telora-core", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]

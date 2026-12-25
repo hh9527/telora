@@ -224,7 +224,11 @@ pub fn compile_with_mode_and_sdk(
 ) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
     let mut types = TypeRegistry::build_for_executable(executable)?;
-    let plan = Plan::new_with_sdk(executable, &mut types, sdk_ops)?;
+    let emit_js_trampolines = matches!(
+        mode,
+        CompileMode::Export | CompileMode::Service | CompileMode::Sdk
+    );
+    let plan = Plan::new_with_sdk_and_js(executable, &mut types, sdk_ops, sdk_stage0, emit_js_trampolines)?;
     let root_ty = plan.root.result_type(mir)?;
     let mut manifest = types.build_manifest(mir, root_ty);
 
@@ -1087,6 +1091,49 @@ pub fn compile_with_mode_and_sdk(
         }
     }
 
+    let first_helper_idx =
+        crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32 + internal_helpers.len() as u32;
+    if emit_js_trampolines {
+        let find_h = |target: &str| -> Option<u32> {
+            helpers
+                .iter()
+                .position(|h| h.name == target)
+                .map(|i| first_helper_idx + i as u32)
+        };
+        if let (Some(mem_ensure), Some(bytes_from_mem), Some(bytes_to_mem), Some(root)) = (
+            find_h("__telora_gc_mem_ensure"),
+            find_h("__telora_gc_bytes_from_mem"),
+            find_h("__telora_gc_bytes_to_mem"),
+            find_h("__telora_root"),
+        ) {
+            let refs = crate::js_json_trampolines::JsHelperRefs {
+                mem_ensure,
+                bytes_from_mem,
+                bytes_to_mem,
+                root,
+                apply_root: find_h("__telora_apply_root"),
+                sdk_call: find_h("__telora_sdk_call"),
+                sdk_stage0_call: find_h("__telora_sdk_stage0_call"),
+            };
+            for t in crate::js_json_trampolines::build_js_json_trampolines(
+                mir,
+                &mut types,
+                &plan,
+                mode,
+                root_ty,
+                sdk_ops.len(),
+                sdk_stage0,
+                &refs,
+            ) {
+                helpers.push(Helper {
+                    name: t.name,
+                    ty_idx: t.ty_idx,
+                    func: t.func,
+                });
+            }
+        }
+    }
+
     let mut functions = FunctionSection::new();
     for &(_, ty_idx) in &key_type_indices {
         functions.function(ty_idx);
@@ -1094,8 +1141,6 @@ pub fn compile_with_mode_and_sdk(
     for h in &internal_helpers {
         functions.function(h.ty_idx);
     }
-    let first_helper_idx =
-        crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32 + internal_helpers.len() as u32;
     for h in &helpers {
         functions.function(h.ty_idx);
     }

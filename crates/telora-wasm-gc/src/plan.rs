@@ -245,6 +245,16 @@ impl Plan {
         types: &mut TypeRegistry,
         sdk_ops: &[(SymbolId, SdkOpKind)],
     ) -> Result<Self, String> {
+        Self::new_with_sdk_and_js(executable, types, sdk_ops, &[], false)
+    }
+
+    pub fn new_with_sdk_and_js(
+        executable: &SealedExecutable<'_>,
+        types: &mut TypeRegistry,
+        sdk_ops: &[(SymbolId, SdkOpKind)],
+        sdk_stage0: &[SymbolId],
+        emit_js_json: bool,
+    ) -> Result<Self, String> {
         let mir = executable.sealed_mir().mir();
         let root = Key {
             node: executable.root(),
@@ -428,7 +438,7 @@ impl Plan {
 
         plan.plan_comparisons(executable, types)?;
         plan.plan_encoders(executable, types, sdk_ops)?;
-        plan.plan_decoders(executable, types, sdk_ops)?;
+        plan.plan_decoders(executable, types, sdk_ops, sdk_stage0, emit_js_json)?;
         plan.plan_parsers(executable, types)?;
         plan.plan_never_coercions(executable, types);
 
@@ -845,6 +855,46 @@ impl Plan {
                 );
             }
         }
+        if emit_js_json {
+            let mut extra_json_roots = Vec::new();
+            if let Ok(root_ty) = plan.root.result_type(mir) {
+                extra_json_roots.push(root_ty);
+                if sdk_ops.is_empty()
+                    && sdk_stage0.is_empty()
+                    && mir.types[root_ty.index()].constructor == T::Function
+                    && mir.types[root_ty.index()].arguments.len() == 2
+                {
+                    extra_json_roots.push(mir.types[root_ty.index()].arguments[1]);
+                }
+            }
+            for &s0_sym in sdk_stage0 {
+                if let Some(&s0_key) = plan.globals.get(&s0_sym)
+                    && let Ok(s0_fn_ty) = s0_key.ty(mir, s0_key.node)
+                    && mir.types[s0_fn_ty.index()].constructor == T::Function
+                    && mir.types[s0_fn_ty.index()].arguments.len() == 2
+                {
+                    extra_json_roots.push(mir.types[s0_fn_ty.index()].arguments[1]);
+                }
+            }
+            for et in extra_json_roots {
+                if crate::emit_json_encode::is_direct_json_encode_target(
+                    mir,
+                    &plan,
+                    types,
+                    et,
+                    &mut BTreeSet::new(),
+                ) {
+                    crate::emit_json_encode::collect_direct_json_encode_types(
+                        mir,
+                        &plan,
+                        types,
+                        et,
+                        true,
+                        &mut json_direct_encode_types,
+                    );
+                }
+            }
+        }
         while let Some((src, dst)) = fallback_encode_pairs.pop() {
             let ek = Key {
                 special: Special::Encode(src, dst),
@@ -1023,6 +1073,23 @@ impl Plan {
                 Some((19, "compile")) => has_regex_compile = true,
                 Some((19, "is_match")) => has_regex_is_match = true,
                 _ => {}
+            }
+        }
+        if emit_js_json {
+            if !sdk_ops.is_empty() || !sdk_stage0.is_empty() || has_external_staged_call {
+                has_json_parse = true;
+            }
+            if !sdk_ops.is_empty() {
+                has_json_stringify = true;
+            }
+            if types.value_type_id.is_some()
+                && sdk_ops.is_empty()
+                && sdk_stage0.is_empty()
+                && let Ok(root_ty) = plan.root.result_type(mir)
+                && mir.types[root_ty.index()].constructor == T::Function
+                && mir.types[root_ty.index()].arguments.len() == 2
+            {
+                has_json_parse = true;
             }
         }
         if has_regex_compile && has_regex_is_match {
@@ -1385,10 +1452,63 @@ impl Plan {
         executable: &SealedExecutable<'_>,
         types: &TypeRegistry,
         sdk_ops: &[(SymbolId, SdkOpKind)],
+        sdk_stage0: &[SymbolId],
+        emit_js_json: bool,
     ) -> Result<(), String> {
         let mir = executable.sealed_mir().mir();
         self.parse_codecs.extend(bridge_subjects(mir, 27));
         let mut pending = Vec::new();
+        if emit_js_json && let Some(value_ty) = types.value_type_id {
+            let is_decodable = |ty: TypeId| -> bool {
+                let mut visited = BTreeSet::new();
+                let mut stack = vec![ty];
+                while let Some(cur) = stack.pop() {
+                    if !visited.insert(cur) {
+                        continue;
+                    }
+                    match &mir.types[cur.index()].constructor {
+                        T::Function
+                        | T::Type
+                        | T::TypeOf
+                        | T::Never
+                        | T::Namespace(_)
+                        | T::Parameter(_)
+                        | T::Native(_) => return false,
+                        T::Int | T::Float | T::String | T::Bool | T::Bytes => {}
+                        _ => {
+                            stack.extend(mir.types[cur.index()].arguments.iter().copied());
+                            let lay = &types.layouts[cur.index()];
+                            stack.extend(lay.field_types.iter().copied());
+                            stack.extend(lay.variant_payloads.iter().flatten().copied());
+                        }
+                    }
+                }
+                true
+            };
+            for &s0_sym in sdk_stage0 {
+                if let Some(&s0_key) = self.globals.get(&s0_sym)
+                    && let Ok(s0_fn_ty) = s0_key.ty(mir, s0_key.node)
+                    && mir.types[s0_fn_ty.index()].constructor == T::Function
+                    && mir.types[s0_fn_ty.index()].arguments.len() == 2
+                {
+                    let arg_ty = mir.types[s0_fn_ty.index()].arguments[0];
+                    if is_decodable(arg_ty) {
+                        pending.push((value_ty, arg_ty));
+                    }
+                }
+            }
+            if sdk_ops.is_empty()
+                && sdk_stage0.is_empty()
+                && let Ok(root_ty) = self.root.result_type(mir)
+                && mir.types[root_ty.index()].constructor == T::Function
+                && mir.types[root_ty.index()].arguments.len() == 2
+            {
+                let arg_ty = mir.types[root_ty.index()].arguments[0];
+                if is_decodable(arg_ty) {
+                    pending.push((value_ty, arg_ty));
+                }
+            }
+        }
         for &(rt_sym, kind) in sdk_ops {
             if kind != SdkOpKind::AbiExport {
                 continue;
