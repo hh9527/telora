@@ -1,4 +1,4 @@
-# RFC 0329：预构建 SDK（`sdk.wasm`）导出固有方法、显式 RPC 函数与 Stage 0 自动派生插件
+# RFC 0329：预构建 SDK（`sdk.wasm`）导出固有方法、显式 ABI 函数（`@meta::abi_export`）与 Stage 0 自动派生插件
 
 - 状态：Proposed（待检视确认后实施）
 - 日期：2026-12-25
@@ -33,9 +33,9 @@ RFC 0326 引入了单文件预构建制品 `sdk.wasm`，使上游领域包可以
 - `.rlib` 式静态 IR 链接包（序列化 MIR 供下游单态化泛型/高阶函数，留作后续独立方向评估，与本 RFC 正交）；
 - 将 `WarmSdkRuntime` 内的本地 Stage 0 函数直接用作 `@meta::auto_inherent(local_fn)` / `@meta::auto_impl(local_fn)` 入口（留待 RFC 0330）。
 
-## 能力一：显式 `@meta::sdk_export` 导出普通函数与固有方法（`a.wasm` RPC 链接）
+## 能力一：显式 `@meta::abi_export` 导出普通函数与固有方法（`a.wasm` RPC 链接）
 
-借鉴 Rust `cdylib` / `extern "C"` 的显式 ABI 契约设计，**只有显式标注 `@meta::sdk_export` 的公开函数与固有方法才会跨越 `a.wasm` RPC 边界**。未标注的普通 `pub def` 与泛型/高阶方法继续留在普通 package 依赖中正常使用，`telora build --sdk` 既不报错也不暴露它们，确保双用途 crate 友好。
+借鉴 Rust `cdylib` / `extern "C"` 的显式 ABI 契约设计，**只有显式标注 `@meta::abi_export` 的公开函数与固有方法才会跨越 `a.wasm` RPC 边界**。该标注表达的是脱离具体打包形态的稳定数据 ABI 契约（非泛型、参数与返回值可 `codec` 序列化），当前由 `telora build --sdk` 消费，未来也可直接复用于独立 Host 绑定、多语言绑定或远端 RPC 服务。未标注的普通 `pub def` 与泛型/高阶方法继续留在普通 package 依赖中正常使用，`telora build --sdk` 既不报错也不暴露它们，确保双用途 crate 友好。
 
 ### 1. 用户语法
 
@@ -48,14 +48,14 @@ pub type Order = struct {
 };
 
 # ① 顶层公开函数导出
-@meta::sdk_export
+@meta::abi_export
 pub def make_order: Fn(Int, Int) -> Order = fn(id, amount) {
     { id: id, amount: amount }
 };
 
 # ② 公开具名类型的固有方法导出（需支持 ImplMember 前置装饰器）
 impl Order {
-    @meta::sdk_export
+    @meta::abi_export
     pub def is_large: Fn(Self) -> Bool = fn(o) {
         o.amount > 100
     };
@@ -71,7 +71,7 @@ impl Order {
 
 ### 2. 严格契约校验（零静默丢失）
 
-一旦标注了 `@meta::sdk_export`，编译器与 `telora build --sdk` 必须执行严格校验，不满足时直接报错并定位到原声明：
+一旦标注了 `@meta::abi_export`，编译器与 `telora build --sdk` 必须执行严格校验，不满足时直接报错并定位到原声明：
 
 1. **声明位置与可见性**：
    - 只允许标注在**顶层 `pub def`** 或**公开具名类型（无类型参数）的非泛型固有 `impl` 的 `pub def` 成员**上；
@@ -87,31 +87,31 @@ impl Order {
    - 每个导出的 `SdkRuntimeOp` 使用稳定唯一名 `op_name`：
      - 顶层函数：`<module>:<fn_name>`；
      - 固有方法：`<module>:<TypeName>::<method_name>`；
-   - 与已有 `staged_fn` 或其他 `sdk_export` 的 `op_name` 冲突时在 `build --sdk` 阶段报错。
+   - 与已有 `staged_fn` 或其他 `abi_export` 的 `op_name` 冲突时在 `build --sdk` 阶段报错。
 
-### 3. 零源码接口桩协议（内部 `@meta::sdk_op`）
+### 3. 零源码接口桩协议（内部 `@meta::abi_import`）
 
-在 `std/meta.telora` 中新增：
+在 `std/meta.telora` 中新增严格对偶的一对标记：
 
-- 面向用户的公开标记：`def sdk_export: Unit = ();`
-- 仅供 `telora.sdk.meta` 接口头使用的内部桩标记：`def sdk_op: Fn(String) -> Unit = fn(_target) { () };`
+- 面向用户的公开导出标记：`def abi_export: Unit = ();`
+- 仅供接口头（如 `telora.sdk.meta`）使用的内部导入桩标记：`def abi_import: Fn(String) -> Unit = fn(_target) { () };`
 
-`telora build --sdk` 为每个合法的 `@meta::sdk_export` 在 `telora.sdk.meta` 中生成零源码接口桩（函数体固定为占位 `panic!("sdk_op stub")`，不包含任何上游实现代码）：
+`telora build --sdk` 为每个合法的 `@meta::abi_export` 在 `telora.sdk.meta` 中生成零源码接口桩（函数体固定为占位 `panic!("abi_import stub")`，不包含任何上游实现代码）：
 
 ```telora
-@__sdk_meta::sdk_op("sdk:onto_sdk:make_order")
-pub def make_order: Fn(Int, Int) -> Order = panic!("sdk_op stub");
+@__sdk_meta::abi_import("sdk:onto_sdk:make_order")
+pub def make_order: Fn(Int, Int) -> Order = panic!("abi_import stub");
 
 impl Order {
-    @__sdk_meta::sdk_op("sdk:onto_sdk:Order::is_large")
-    pub def is_large: Fn(Self) -> Bool = panic!("sdk_op stub");
+    @__sdk_meta::abi_import("sdk:onto_sdk:Order::is_large")
+    pub def is_large: Fn(Self) -> Bool = panic!("abi_import stub");
 };
 ```
 
 #### 下游（Stage 1，`telora-wasm-gc` 与 `telora-js`）语义
 
-- `type_resolve` 识别 `@meta::sdk_op("sdk:<op_name>")` 并登记到 `Mir::sdk_ops: BTreeMap<SymbolId, SdkOpSpec>`，校验其参数必须符合 `"sdk:<op_name>"` 形式、声明必须为带完整签名的非泛型 `pub def`（顶层或固有成员），且跳过对占位 `panic!` 函数体的求值依赖收集。
-- 代码生成（`telora-wasm-gc` 与 `telora-js`）为每个被引用的 `sdk_ops` 符号合成普通闭包体：
+- `type_resolve` 识别 `@meta::abi_import("sdk:<op_name>")` 并登记到 `Mir::abi_imports: BTreeMap<SymbolId, AbiImportSpec>`，校验其参数必须符合 `"sdk:<op_name>"` 形式、声明必须为带完整签名的非泛型 `pub def`（顶层或固有成员），且跳过对占位 `panic!` 函数体的求值依赖收集。
+- 代码生成（`telora-wasm-gc` 与 `telora-js`）为每个被引用的 `abi_imports` 符号合成普通闭包体：
   1. 将参数 `p0, p1, ..., pn-1` 依次 `codec::encode` 打包为 `args: Array(Value)`；
   2. 调用既有外部桥接：`sdk_staged_call(op_name, Value::None, args)`（WasmGC）或 `ctx.wasmModel.callOp(op_name, null, args)`（JS）；
   3. 将返回的 `Value` 通过 `codec::decode@[R]` 解码为真实返回类型 `R`（失败保留来源诊断）。
@@ -133,8 +133,8 @@ pub enum SdkOpKind {
     /// 现有 @meta::staged_fn：Fn(plan: Value, args: Array(Value)) -> Value
     #[default]
     StagedFn,
-    /// @meta::sdk_export：按 param_types 解码 args -> 调用真实函数 -> 按 ret_type 编码 Value
-    SdkExport,
+    /// @meta::abi_export：按 param_types 解码 args -> 调用真实函数 -> 按 ret_type 编码 Value
+    AbiExport,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,7 +148,7 @@ pub struct SdkRuntimeOp {
 ```
 
 - `#[serde(default)]` 确保既有 `SDK_VERSION = 1` 制品无需重新构建即可正常加载。
-- 对于 `SdkOpKind::SdkExport`，`compile_sdk` 在 `__telora_sdk_call` 分发分支中自动生成解码胶水：校验 `args.len() == params.len()`，按每个参数的真实 `TypeId` 调用 `codec::decode` 还原实参，调用 `rt_sym`，再按返回类型 `R` 调用 `codec::encode` 产出 `Value`。
+- 对于 `SdkOpKind::AbiExport`，`compile_sdk` 在 `__telora_sdk_call` 分发分支中自动生成解码胶水：校验 `args.len() == params.len()`，按每个参数的真实 `TypeId` 调用 `codec::decode` 还原实参，调用 `rt_sym`，再按返回类型 `R` 调用 `codec::encode` 产出 `Value`。
 - 上游 `rt_sym` 内部可自由访问 SDK 私有函数、私有类型与已初始化的预加载 `data` 表（例如 ontology 元数据），不向外部暴露任何内部细节。
 
 ## 能力二：SDK 导出 `@meta::auto_inherent` / `@meta::auto_impl` Trait 宿主与预构建插件（`a-plugin.wasm`）
@@ -169,7 +169,7 @@ pub struct SdkRuntimeOp {
    - 纯 `@meta::auto_inherent` 宿主 trait（无普通运行时 `decl`）；
    - 纯 `@meta::auto_impl` 宿主 trait；
    - 同时挂载 `@meta::auto_inherent` 与 `@meta::auto_impl` 的双宿主 trait。
-4. 同时支持 SDK 内部类型为自己应用 `@meta::auto_inherent` 生成的成员：若生成的方法上不带 `@meta::sdk_export`（默认），它仅在 SDK 内部可用；若未来由插件主动为某方法输出 `sdk_export` 属性，也自然服从同一显式契约（本 RFC 第一期先聚焦手写 `@meta::sdk_export`，保留插件输出扩展空间）。
+4. 同时支持 SDK 内部类型为自己应用 `@meta::auto_inherent` 生成的成员：若生成的方法上不带 `@meta::abi_export`（默认），它仅在 SDK 内部可用；若未来由插件主动为某方法输出 `abi_export` 属性，也自然服从同一显式契约（本 RFC 第一期先聚焦手写 `@meta::abi_export`，保留插件输出扩展空间）。
 
 ### 2. `SdkHost` 接入完整 Stage 0 展开循环
 
@@ -189,7 +189,7 @@ pub struct SdkRuntimeOp {
 ```telora
 # ===== 上游 plugin crate (onto_meta) =====
 # 根据 @Entity::id 和字段生成本地零开销 key() / with_<field>()，
-# 也可以调用 SDK 的 @meta::sdk_export 固有方法或关联函数。
+# 也可以调用 SDK 的 @meta::abi_export 固有方法或关联函数。
 
 # ===== 上游 SDK crate (onto_sdk) =====
 @meta::auto_inherent("onto_meta/lib:expand")
@@ -199,11 +199,11 @@ pub trait Entity {
 
 pub type Policy = struct { min_amount: Int };
 impl Policy {
-    @meta::sdk_export
+    @meta::abi_export
     pub def is_strict: Fn(Self) -> Bool = fn(p) { p.min_amount >= 100 };
 };
 
-@meta::sdk_export
+@meta::abi_export
 pub def default_policy: Fn() -> Policy = fn() { { min_amount: 100 } };
 
 # ===== 下游瞬态脚本 (plan.telora，零上游源码) =====
@@ -227,7 +227,7 @@ pub def answer: (Int, Int, Bool) = {
 ## 放弃或延后的备选方案
 
 1. **自动导出所有符合数据边界的 `pub def`（静默跳过泛型/`Fn`）**：
-   - 放弃原因：用户更偏好类似 Rust `extern "C"` 的显式 `@meta::sdk_export` 契约——导出面可审计，写错签名（如误加泛型或 `Fn` 参数）能立刻得到明确诊断，不会悄无声息地漏导出。
+   - 放弃原因：用户更偏好类似 Rust `extern "C"` 的显式 `@meta::abi_export` 契约——导出面可审计，写错签名（如误加泛型或 `Fn` 参数）能立刻得到明确诊断，不会悄无声息地漏导出。
 2. **将 SDK 方法体源码内联进 `telora.sdk.meta`**：
    - 放弃原因：破坏 RFC 0326 的零源码泄漏承诺，且内联方法体无法访问上游私有模块或预加载数据。
 3. **WasmGC 原生跨模块动态链接**：
@@ -241,21 +241,21 @@ pub def answer: (Int, Int, Bool) = {
 
 - **Phase 1（语法、`std::meta` 协议与核心校验）**：
   - 在 `telora-cst`、`hir_lower`、`source_format` 与 `tree-sitter-telora` 中支持 `ImplMember` 前置装饰器；
-  - 在 `crates/telora-core/modules/std/meta.telora` 新增并导出 `sdk_export` 与 `sdk_op`；
-  - 在 `crates/telora-core/src/mir/` 新增 `SdkOpSpec`、`Mir::sdk_ops`（以及 `sdk_exports` 记录与 `seal.rs` 装饰器节点校验）；
-  - 在 `type_resolve` 中实现 `@meta::sdk_export`（位置/可见性/非泛型/RPC-safe 可序列化校验）与 `@meta::sdk_op`（接口桩登记与跳过占位体检查）；
+  - 在 `crates/telora-core/modules/std/meta.telora` 新增并导出 `abi_export` 与 `abi_import`；
+  - 在 `crates/telora-core/src/mir/` 新增 `AbiImportSpec`、`Mir::abi_imports`（以及 `abi_exports` 记录与 `seal.rs` 装饰器节点校验）；
+  - 在 `type_resolve` 中实现 `@meta::abi_export`（位置/可见性/非泛型/RPC-safe 可序列化校验）与 `@meta::abi_import`（接口桩登记与跳过占位体检查）；
   - 补充核心单元测试（合法导出、私有用例拒绝、泛型/闭包参数拒绝、私有类型泄漏拒绝、重复导出拒绝）。
 - **Phase 2（`sdk.wasm` 打包与 WasmGC 桥接代码生成）**：
-  - 扩展 `crates/telora-wasm-gc/src/sdk.rs`（`SdkOpKind::{StagedFn, SdkExport}`，`#[serde(default)]`）；
+  - 扩展 `crates/telora-wasm-gc/src/sdk.rs`（`SdkOpKind::{StagedFn, AbiExport}`，`#[serde(default)]`）；
   - 扩展 `crates/telora-wasm-gc/src/sdk_build.rs`：
-    - 导出 `@meta::sdk_export` 顶层函数与固有方法为 `SdkRuntimeOp` + 零源码 `@__sdk_meta::sdk_op` 桩；
+    - 导出 `@meta::abi_export` 顶层函数与固有方法为 `SdkRuntimeOp` + 零源码 `@__sdk_meta::abi_import` 桩；
     - 导出公开 `trait` 宿主（`@meta::auto_inherent` / `@meta::auto_impl` / `@meta::attr` / `@meta::auto_impl_params`）并打包对应外部 plugin crate 到 `telora.sdk.stage0`；
-  - 扩展 `crates/telora-wasm-gc/src/codegen.rs`：`compile_sdk` 为 `SdkOpKind::SdkExport` 生成 `codec::decode` 实参 → 调用真实 `rt_sym` → `codec::encode` 返回值的分发胶水；
-  - 扩展 `crates/telora-wasm-gc/src/emit*.rs` 与 `plan.rs`：对下游 `Mir::sdk_ops` 符号合成 `codec::encode(args)` → `sdk_staged_call` → `codec::decode(ret)` 闭包体；
+  - 扩展 `crates/telora-wasm-gc/src/codegen.rs`：`compile_sdk` 为 `SdkOpKind::AbiExport` 生成 `codec::decode` 实参 → 调用真实 `rt_sym` → `codec::encode` 返回值的分发胶水；
+  - 扩展 `crates/telora-wasm-gc/src/emit*.rs` 与 `plan.rs`：对下游 `Mir::abi_imports` 符号合成 `codec::encode(args)` → `sdk_staged_call` → `codec::decode(ret)` 闭包体；
   - 扩展 `crates/telora-wasm-gc/src/sdk_host.rs`：接入 `expand_auto_impls`（`PluginResolver::Prebuilt` + 内存 `AutoImplCache` + 无插件快路径 + 禁止修改 SDK 只读接口头）。
 - **Phase 3（`telora-js` 与 CLI 端到端集成）**：
-  - 扩展 `crates/telora-js/src/emit.rs` 与 `plan.rs`：对下游 `Mir::sdk_ops` 符号合成 `codec::encode(args)` → `ctx.wasmModel.callOp(op, null, args)` → `codec::decode(ret)` 闭包体；
-  - 补充 `telora build --sdk`、`telora compile-js`、`telora sdk-host` 的端到端测试（覆盖直接调用、`a.f(...)`、`Order::is_large`、一等函数传递、预加载数据访问、`@meta::auto_inherent` + `@meta::sdk_export` 联动、零源码泄漏断言）。
+  - 扩展 `crates/telora-js/src/emit.rs` 与 `plan.rs`：对下游 `Mir::abi_imports` 符号合成 `codec::encode(args)` → `ctx.wasmModel.callOp(op, null, args)` → `codec::decode(ret)` 闭包体；
+  - 补充 `telora build --sdk`、`telora compile-js`、`telora sdk-host` 的端到端测试（覆盖直接调用、`a.f(...)`、`Order::is_large`、一等函数传递、预加载数据访问、`@meta::auto_inherent` + `@meta::abi_export` 联动、零源码泄漏断言）。
 - **Phase 4（SSOT 文档同步与全量验收）**：
   - 同步更新 `docs/design/LANGUAGE.md`、`docs/design/IMPLEMENTATION.md`、`guide/TELORA.md`、`guide/LIBSTD.md`；
   - 将本 RFC 状态更新为 `Implemented`；
@@ -263,16 +263,16 @@ pub def answer: (Int, Int, Bool) = {
 
 ## 可执行验收条件
 
-1. **显式 `@meta::sdk_export` 顶层函数与固有方法**：
-   - SDK crate 中带 `@meta::sdk_export` 的顶层 `pub def` 与非泛型公开类型固有 `pub def` 可经 `telora build --sdk` 成功打包为单文件 `sdk.wasm`，且二进制与 `telora.sdk.meta` 中不包含上游函数体源码或私有标识；
-   - 未标注 `@meta::sdk_export` 的泛型或含 `Fn` 参数的 `pub def` 不影响 `build --sdk` 成功，且不出现在 `telora.sdk.meta` 中；
+1. **显式 `@meta::abi_export` 顶层函数与固有方法**：
+   - SDK crate 中带 `@meta::abi_export` 的顶层 `pub def` 与非泛型公开类型固有 `pub def` 可经 `telora build --sdk` 成功打包为单文件 `sdk.wasm`，且二进制与 `telora.sdk.meta` 中不包含上游函数体源码或私有标识；
+   - 未标注 `@meta::abi_export` 的泛型或含 `Fn` 参数的 `pub def` 不影响 `build --sdk` 成功，且不出现在 `telora.sdk.meta` 中；
    - 下游脚本在零上游源码环境下可通过 `make_order(...)`、`order.is_large()`、`Order::is_large(order)` 以及一等函数值 `array::map(orders, Order::is_large)` 调用，且在 WasmGC（`SdkHost`）与 Node.js（`telora compile-js`）得到完全一致结果；
-   - 导出的 `@meta::sdk_export` 函数/方法可访问 SDK 内部私有函数与已初始化的预加载 `data` 表。
+   - 导出的 `@meta::abi_export` 函数/方法可访问 SDK 内部私有函数与已初始化的预加载 `data` 表。
 2. **契约错误诊断**：
-   - `@meta::sdk_export` 标在私有绑定、`trait impl` 成员、泛型函数/泛型 `impl` 成员、含 `Fn` 参数或返回值的函数、含 `Type`/`TypeOf` 的函数或引用 SDK 私有类型的函数上时，报清晰静态错误并精确定位。
+   - `@meta::abi_export` 标在私有绑定、`trait impl` 成员、泛型函数/泛型 `impl` 成员、含 `Fn` 参数或返回值的函数、含 `Type`/`TypeOf` 的函数或引用 SDK 私有类型的函数上时，报清晰静态错误并精确定位。
 3. **SDK 导出 `@meta::auto_inherent` / `@meta::auto_impl` Trait 宿主**：
    - 纯 `@meta::auto_inherent`、纯 `@meta::auto_impl` 以及双宿主 `trait` 均可随 `telora build --sdk` 导出并预编译插件进 `telora.sdk.stage0`；
-   - 下游脚本在 `SdkHost::check_source`、`eval_export`、`eval_fn_json` 与 `telora compile-js` 中均能展开并执行生成的方法，且生成的方法体可以调用 SDK 导出的 `@meta::sdk_export` 函数/固有方法；
+   - 下游脚本在 `SdkHost::check_source`、`eval_export`、`eval_fn_json` 与 `telora compile-js` 中均能展开并执行生成的方法，且生成的方法体可以调用 SDK 导出的 `@meta::abi_export` 函数/固有方法；
    - 插件返回的 `Err(Diagnostic)` 精确定位回下游脚本源码位置；
    - 下游脚本不使用 `@meta::auto_inherent` / `@meta::auto_impl` 时保持零 Stage 0 执行快路径；
    - 现有全部 RFC 0326 SDK 测试保持 100% 向后兼容通过。
