@@ -457,6 +457,17 @@ impl Mir {
                 recorded[attr_use.decorator_node.index()] = true;
             }
         }
+        for record in &self.auto_inherents {
+            for attr_use in &record.attr_uses {
+                let Some(hir) = self.hir.get(attr_use.decorator_node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[attr_use.decorator_node.index()] = true;
+            }
+        }
         for spec in &self.type_fns {
             let Some(hir) = self.hir.get(spec.marker_node.index()) else {
                 return false;
