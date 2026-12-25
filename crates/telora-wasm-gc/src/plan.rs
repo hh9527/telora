@@ -1,10 +1,10 @@
 //! Execution closure planner for WasmGC code generation.
-use crate::{host_abi::HOST_IMPORT_COUNT, types::TypeRegistry};
+use crate::{host_abi::HOST_IMPORT_COUNT, sdk::SdkOpKind, types::TypeRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
-    EvidenceNode, GenericInstanceId, HirId, HirKind, MemberSelection, Mir, ResolveState, Role,
-    SealedExecutable, StagedCallRecord, SymbolId, TypeConstructor as T, TypeId, TypeState,
-    ValueMaterialization,
+    AbiImportSpec, EvidenceNode, GenericInstanceId, HirId, HirKind, MemberSelection, Mir,
+    ResolveState, Role, SealedExecutable, StagedCallRecord, SymbolId, TypeConstructor as T,
+    TypeId, TypeState, ValueMaterialization,
 };
 use telora_core::syntax::kinds::{BinaryOperator as B, BindingKind};
 
@@ -44,6 +44,7 @@ pub enum Special {
     Decode(TypeId, TypeId),
     DecodeVariant(TypeId, TypeId, u32),
     NeverCoerce(TypeId, TypeId),
+    SdkAbiWrapper(SymbolId),
 }
 
 impl Key {
@@ -103,6 +104,9 @@ impl Key {
                 .arguments
                 .last()
                 .ok_or("WasmGC: missing NeverCoerce return type")?,
+            Special::SdkAbiWrapper(_) => {
+                return Err("WasmGC: SdkAbiWrapper result type comes from Value type".into());
+            }
             Special::Normal | Special::Configured | Special::Unboxed if self.callable => {
                 let signature = self.effective_ty(mir, self.node)?;
                 *mir.types[signature.index()]
@@ -122,6 +126,20 @@ impl Key {
             None => mir.generic_references[node.index()].and_then(|r| r.instance()),
         }
     }
+}
+
+pub fn abi_import_spec(mir: &Mir, node: HirId) -> Option<&AbiImportSpec> {
+    if !matches!(
+        mir.hir[node.index()].kind,
+        HirKind::Binding {
+            kind: BindingKind::Def,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let sym = mir.hir_symbols[node.index()]?;
+    mir.abi_imports.get(&sym)
 }
 
 pub fn native_identity(mir: &Mir, node: HirId) -> Option<(u32, &str)> {
@@ -219,6 +237,14 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(executable: &SealedExecutable<'_>, types: &mut TypeRegistry) -> Result<Self, String> {
+        Self::new_with_sdk(executable, types, &[])
+    }
+
+    pub fn new_with_sdk(
+        executable: &SealedExecutable<'_>,
+        types: &mut TypeRegistry,
+        sdk_ops: &[(SymbolId, SdkOpKind)],
+    ) -> Result<Self, String> {
         let mir = executable.sealed_mir().mir();
         let root = Key {
             node: executable.root(),
@@ -347,7 +373,8 @@ impl Plan {
                         kind: BindingKind::Native,
                         ..
                     }
-            ) || is_ctor
+            ) || abi_import_spec(mir, r.node).is_some()
+                || is_ctor
             {
                 plan.functions.insert(key, 0);
                 if matches!(native_identity(mir, r.node), Some((17, "stringify_pretty"))) {
@@ -400,10 +427,27 @@ impl Plan {
         plan.demands.insert(plan.root, 0);
 
         plan.plan_comparisons(executable, types)?;
-        plan.plan_encoders(executable, types)?;
-        plan.plan_decoders(executable, types)?;
+        plan.plan_encoders(executable, types, sdk_ops)?;
+        plan.plan_decoders(executable, types, sdk_ops)?;
         plan.plan_parsers(executable, types)?;
         plan.plan_never_coercions(executable, types);
+
+        for &(rt_sym, kind) in sdk_ops {
+            if kind != SdkOpKind::AbiExport {
+                continue;
+            }
+            let rt_key = *plan
+                .globals
+                .get(&rt_sym)
+                .ok_or("WasmGC SDK abi_export missing from sealed plan")?;
+            let wrapper_key = Key {
+                node: rt_key.node,
+                instance: None,
+                callable: true,
+                special: Special::SdkAbiWrapper(rt_sym),
+            };
+            plan.functions.insert(wrapper_key, 0);
+        }
 
         // Canonicalize constructor aliases.
         let mut constructors = BTreeMap::new();
@@ -441,7 +485,9 @@ impl Plan {
                     | Special::Decode(_, _)
                     | Special::DecodeVariant(_, _, _)
                     | Special::NeverCoerce(_, _)
-            ) {
+                    | Special::SdkAbiWrapper(_)
+            ) || abi_import_spec(mir, key.node).is_some()
+            {
                 continue;
             }
             let mut pending = vec![key.node];
@@ -700,6 +746,45 @@ impl Plan {
         let mut has_external_staged_call = false;
         let mut fallback_encode_pairs: Vec<(TypeId, TypeId)> = Vec::new();
         for r in executable.closure().nodes() {
+            if abi_import_spec(mir, r.node).is_some() {
+                has_external_staged_call = true;
+                let value_ty = types
+                    .value_type_id
+                    .ok_or("WasmGC: abi_import requires std::value::Value")?;
+                let rkey = Key {
+                    node: r.node,
+                    instance: r.instance,
+                    callable: true,
+                    special: Special::Normal,
+                };
+                let fn_ty = rkey.ty(mir, r.node)?;
+                let Some((_, param_tys)) = mir.types[fn_ty.index()].arguments.split_last() else {
+                    return Err("WasmGC: abi_import binding lacks Function type".into());
+                };
+                for &param_ty in param_tys {
+                    if param_ty == value_ty {
+                        continue;
+                    }
+                    if crate::emit_json_encode::is_direct_json_encode_target(
+                        mir,
+                        &plan,
+                        types,
+                        param_ty,
+                        &mut BTreeSet::new(),
+                    ) {
+                        crate::emit_json_encode::collect_direct_json_encode_types(
+                            mir,
+                            &plan,
+                            types,
+                            param_ty,
+                            false,
+                            &mut json_direct_encode_types,
+                        );
+                    } else {
+                        fallback_encode_pairs.push((param_ty, value_ty));
+                    }
+                }
+            }
             if let Some(record) = mir.staged_calls.get(&r.node)
                 && matches!(
                     record.runtime_target,
@@ -911,6 +996,7 @@ impl Plan {
                         | Special::JsonDecodeDirect(_)
                         | Special::JsonEncodeDirect(_)
                         | Special::JsonSink
+                        | Special::SdkAbiWrapper(_)
                 )
             {
                 plan.declared_funcs.insert(fidx);
@@ -1043,7 +1129,14 @@ impl Plan {
                     kind: BindingKind::Def,
                     ..
                 } => {
-                    if let Ok(rhs) = child(mir, k.node, Role::Value)
+                    if abi_import_spec(mir, k.node).is_some() {
+                        Some(Key {
+                            node: k.node,
+                            instance: k.instance,
+                            callable: true,
+                            special: Special::Normal,
+                        })
+                    } else if let Ok(rhs) = child(mir, k.node, Role::Value)
                         && matches!(mir.hir[rhs.index()].kind, HirKind::Closure)
                         && k.ty(mir, k.node).ok() == k.effective_ty(mir, k.node).ok()
                         && k.ty(mir, rhs).ok() == k.effective_ty(mir, rhs).ok()
@@ -1204,6 +1297,7 @@ impl Plan {
         &mut self,
         executable: &SealedExecutable<'_>,
         types: &TypeRegistry,
+        sdk_ops: &[(SymbolId, SdkOpKind)],
     ) -> Result<(), String> {
         let mir = executable.sealed_mir().mir();
         self.display_codecs.extend(bridge_subjects(mir, 20));
@@ -1215,6 +1309,25 @@ impl Plan {
             }
         }
         let mut pending = Vec::new();
+        for &(rt_sym, kind) in sdk_ops {
+            if kind != SdkOpKind::AbiExport {
+                continue;
+            }
+            let rt_key = *self
+                .globals
+                .get(&rt_sym)
+                .ok_or("WasmGC SDK abi_export missing from sealed plan")?;
+            let fn_ty = rt_key.ty(mir, rt_key.node)?;
+            let Some(&ret_ty) = mir.types[fn_ty.index()].arguments.last() else {
+                return Err("WasmGC SDK abi_export lacks Function return type".into());
+            };
+            let value_ty = types
+                .value_type_id
+                .ok_or("WasmGC SDK abi_export requires std::value::Value")?;
+            if ret_ty != value_ty {
+                pending.push((ret_ty, value_ty));
+            }
+        }
         for r in executable.closure().nodes() {
             if let Some(record) = mir.staged_calls.get(&r.node)
                 && matches!(
@@ -1271,11 +1384,51 @@ impl Plan {
         &mut self,
         executable: &SealedExecutable<'_>,
         types: &TypeRegistry,
+        sdk_ops: &[(SymbolId, SdkOpKind)],
     ) -> Result<(), String> {
         let mir = executable.sealed_mir().mir();
         self.parse_codecs.extend(bridge_subjects(mir, 27));
         let mut pending = Vec::new();
+        for &(rt_sym, kind) in sdk_ops {
+            if kind != SdkOpKind::AbiExport {
+                continue;
+            }
+            let rt_key = *self
+                .globals
+                .get(&rt_sym)
+                .ok_or("WasmGC SDK abi_export missing from sealed plan")?;
+            let fn_ty = rt_key.ty(mir, rt_key.node)?;
+            let Some((_, param_tys)) = mir.types[fn_ty.index()].arguments.split_last() else {
+                return Err("WasmGC SDK abi_export lacks Function type".into());
+            };
+            let value_ty = types
+                .value_type_id
+                .ok_or("WasmGC SDK abi_export requires std::value::Value")?;
+            for &param_ty in param_tys {
+                if param_ty != value_ty {
+                    pending.push((value_ty, param_ty));
+                }
+            }
+        }
         for r in executable.closure().nodes() {
+            if abi_import_spec(mir, r.node).is_some() {
+                let value_ty = types
+                    .value_type_id
+                    .ok_or("WasmGC: abi_import requires std::value::Value")?;
+                let rkey = Key {
+                    node: r.node,
+                    instance: r.instance,
+                    callable: true,
+                    special: Special::Normal,
+                };
+                let fn_ty = rkey.ty(mir, r.node)?;
+                let Some(&ret_ty) = mir.types[fn_ty.index()].arguments.last() else {
+                    return Err("WasmGC: abi_import binding lacks Function return type".into());
+                };
+                if ret_ty != value_ty {
+                    pending.push((value_ty, ret_ty));
+                }
+            }
             if let Some(record) = mir.staged_calls.get(&r.node) {
                 let value_ty = self.staged_call_value_ty(mir, record)?;
                 if record.result_type != value_ty {

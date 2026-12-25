@@ -964,6 +964,17 @@ impl Emitter<'_> {
             }
             HirKind::FieldProjection => self.field_projection(node),
             HirKind::Tuple => self.tuple_expression(node),
+            HirKind::Binding { kind: BindingKind::Def, .. }
+                if crate::plan::abi_import_spec(self.mir, node).is_some() =>
+            {
+                let key = Key {
+                    node,
+                    instance: self.key.instance,
+                    callable: true,
+                    special: Special::Normal,
+                };
+                self.function_value(node, key, self.ty(node)?, &[])
+            }
             HirKind::Binding { kind, .. } => {
                 if *kind == BindingKind::Decl
                     && self.mir.modules[self.mir.hir[node.index()].module.index()].kind

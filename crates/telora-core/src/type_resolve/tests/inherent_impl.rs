@@ -634,3 +634,159 @@ type Bad = struct { x: Int };
         bad_site_mir.diagnostics
     );
 }
+
+#[test]
+fn abi_export_and_abi_import_validate_contracts_and_seal() {
+    let valid_src = r#"
+use std::meta as meta;
+use std::value::{ Value };
+
+pub type Status = enum { Active, Paused };
+pub type Order = struct {
+    id: Int,
+    amount: Int,
+    status: Status,
+    tags: Array(String),
+    meta: Dict(Value),
+};
+
+@meta::abi_export
+pub def make_order: Fn(Int, Int) -> Order = fn(id, amount) {
+    { id: id, amount: amount, status: Status::Active, tags: [], meta: {} }
+};
+
+@meta::abi_export
+pub def try_scale: Fn(Option(Order)) -> Result(Order, String) = fn(opt) {
+    match opt {
+        Some(o) => Ok(o <~ { amount: o.amount * 2 }),
+        None => Err("missing"),
+    }
+};
+
+impl Order {
+    @meta::abi_export
+    pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount > 100 };
+
+    pub def check_with: Fn(Self, Fn(Int) -> Bool) -> Bool = fn(o, pred) { pred(o.amount) };
+};
+
+@meta::abi_import("sdk:onto:fetch_order")
+pub def fetch_order: Fn(Int) -> Order = panic!("abi_import stub");
+
+impl Order {
+    @meta::abi_import("sdk:onto:Order::label")
+    pub def label: Fn(Self) -> String = panic!("abi_import stub");
+};
+"#;
+    let mut mir = graph(&[("@src/main", valid_src)]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    assert_eq!(mir.abi_exports.len(), 3);
+    assert!(
+        mir.abi_exports
+            .iter()
+            .any(|r| r.member_name == "is_large"
+                && r.inherent_target
+                    .is_some_and(|t| mir.symbols[t.index()].name == "Order"))
+    );
+    assert_eq!(mir.abi_imports.len(), 2);
+    assert!(
+        mir.abi_imports
+            .values()
+            .any(|s| s.op_name == "onto:Order::label"
+                && s.inherent_target
+                    .is_some_and(|t| mir.symbols[t.index()].name == "Order"))
+    );
+    mir.seal().unwrap_or_else(|ds| panic!("seal failed: {ds:?}"));
+
+    let cases: &[(&str, &str)] = &[
+        // Private top-level def
+        (
+            "use std::meta as meta;\n@meta::abi_export\ndef hidden: Fn(Int) -> Int = fn(x) { x };\n",
+            "must be `pub`",
+        ),
+        // Private inherent method
+        (
+            "use std::meta as meta;\npub type O = struct { n: Int };\nimpl O {\n@meta::abi_export\ndef h: Fn(Self) -> Int = fn(o) { o.n };\n};\n",
+            "must be `pub`",
+        ),
+        // Private target type
+        (
+            "use std::meta as meta;\ntype Priv = struct { n: Int };\nimpl Priv {\n@meta::abi_export\npub def h: Fn(Self) -> Int = fn(o) { o.n };\n};\n",
+            "publicly exported nominal target type",
+        ),
+        // Generic top-level function
+        (
+            "use std::meta as meta;\n@meta::abi_export\npub def id: for(T) Fn(T) -> T = fn(x) { x };\n",
+            "must not be generic",
+        ),
+        // Generic inherent impl
+        (
+            "use std::meta as meta;\npub type Box(A) = struct { v: A };\nimpl(A) Box(A) {\n@meta::abi_export\npub def get: Fn(Self) -> A = fn(b) { b.v };\n};\n",
+            "generic inherent impl",
+        ),
+        // Closure parameter
+        (
+            "use std::meta as meta;\n@meta::abi_export\npub def hof: Fn(Fn(Int) -> Int) -> Int = fn(f) { f(1) };\n",
+            "closure type",
+        ),
+        // Type metadata parameter
+        (
+            "use std::meta as meta;\n@meta::abi_export\npub def meta_fn: Fn(Type) -> Int = fn(_t) { 1 };\n",
+            "type metadata",
+        ),
+        // Non-function binding
+        (
+            "use std::meta as meta;\n@meta::abi_export\npub def x: Int = 1;\n",
+            "requires a function binding",
+        ),
+        // Duplicate @meta::abi_export
+        (
+            "use std::meta as meta;\n@meta::abi_export\n@meta::abi_export\npub def f: Fn(Int) -> Int = fn(x) { x };\n",
+            "duplicate @meta::abi_export",
+        ),
+        // Malformed @meta::abi_import
+        (
+            "use std::meta as meta;\n@meta::abi_import(\"bad\")\npub def f: Fn(Int) -> Int = panic!(\"stub\");\n",
+            "must have form",
+        ),
+        // Struct containing Fn field rejected transitively
+        (
+            "use std::meta as meta;\npub type WithCb = struct { cb: Fn(Int) -> Int };\n@meta::abi_export\npub def take_cb: Fn(WithCb) -> Int = fn(w) { (w.cb)(1) };\n",
+            "closure type",
+        ),
+        // Non-String Map key rejected as non-RPC-safe
+        (
+            "use std::meta as meta;\n@meta::abi_export\npub def bad_map: Fn(Map(Int, String)) -> Int = fn(_m) { 0 };\n",
+            "Map with non-String keys is not RPC-safe",
+        ),
+    ];
+    for (src, expected) in cases {
+        let mut m = graph(&[("@src/main", src)]);
+        resolve(&mut m);
+        assert!(
+            m.diagnostics.iter().any(|d| d.message.contains(expected)),
+            "expected {expected:?} for:\n{src}\ngot: {:?}",
+            m.diagnostics
+        );
+    }
+
+    // Decorator on trait impl member is rejected during HIR lowering.
+    let trait_impl_src = "use std::meta as meta;\ntrait T { decl f: Fn(Self) -> Int; };\nimpl T for Int {\n@meta::abi_export\ndef f = fn(x) { x };\n};\n";
+    let inv = vec![ModuleSpec {
+        native: None,
+        name: "@src/main".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec![],
+    }];
+    let lowered_mir =
+        module_resolve::resolve(inv, &["@src/main".into()], |_, _| Ok(trait_impl_src.into()));
+    assert!(
+        lowered_mir
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("decorators are not allowed on trait impl members")),
+        "{:?}",
+        lowered_mir.diagnostics
+    );
+}

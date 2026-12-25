@@ -6,6 +6,7 @@ use crate::syntax::kinds::{
 use crate::syntax::telora::cst::{CstData, NodeRef};
 use std::fmt::Write;
 
+mod abi;
 mod auto_impl;
 mod constraint_outcomes;
 mod declaration_contracts;
@@ -18,6 +19,7 @@ mod seal;
 mod substitution;
 mod type_fn;
 mod type_schemes;
+pub use abi::{AbiExportRecord, AbiImportSpec};
 pub use auto_impl::{
     AutoImplAttrSpec, AutoImplAttrUse, AutoImplParamMode, AutoImplRecord, AutoImplSite,
     AutoImplTraitSpec, AutoInherentRecord, AutoInherentTraitSpec,
@@ -827,6 +829,8 @@ pub struct Mir {
     pub type_fn_const_nodes: Vec<bool>,
     pub staged_fns: Vec<StagedFnSpec>,
     pub staged_calls: std::collections::BTreeMap<HirId, StagedCallRecord>,
+    pub abi_exports: Vec<AbiExportRecord>,
+    pub abi_imports: std::collections::BTreeMap<SymbolId, AbiImportSpec>,
     pub evidence: Vec<EvidenceNode>,
     pub parse_adapters: Vec<ParseAdapter>,
     pub type_conflicts: Vec<TypeConflict>,

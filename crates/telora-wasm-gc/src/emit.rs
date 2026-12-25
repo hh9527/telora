@@ -6,7 +6,7 @@ use crate::{
     },
     host_abi::*,
     loc,
-    plan::{Key, Plan, Special, child, native_identity},
+    plan::{Key, Plan, Special, abi_import_spec, child, native_identity},
     types::{TY_BYTES, TY_HANDLE, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +128,12 @@ impl<'a> Emitter<'a> {
                 let p = ref_concrete(false, TY_STR);
                 (vec![p, p, ValType::I64], Some(2))
             }
+            Special::SdkAbiWrapper(_) => {
+                let vty = types
+                    .value_type_id
+                    .ok_or("WasmGC: SdkAbiWrapper missing std::value::Value")?;
+                (vec![types.valtype(vty, false), ValType::I64], Some(1))
+            }
             Special::NeverCoerce(_, expected) => {
                 let (&_, args) = mir.types[expected.index()]
                     .arguments
@@ -235,7 +241,8 @@ impl<'a> Emitter<'a> {
     pub fn is_native_body(&self) -> bool {
         self.key.callable
             && matches!(self.key.special, Special::Normal | Special::Configured)
-            && native_identity(self.mir, self.key.node).is_some()
+            && (native_identity(self.mir, self.key.node).is_some()
+                || abi_import_spec(self.mir, self.key.node).is_some())
     }
 
     pub fn push_node_loc(&mut self, node: HirId) -> Result<(), String> {
@@ -340,6 +347,13 @@ impl<'a> Emitter<'a> {
             | Special::Encode(_, t)
             | Special::Decode(_, t)
             | Special::DecodeVariant(_, t, _) => Ok(self.types.valtype(t, true)),
+            Special::SdkAbiWrapper(_) => {
+                let vty = self
+                    .types
+                    .value_type_id
+                    .ok_or("WasmGC: SdkAbiWrapper missing std::value::Value")?;
+                Ok(self.types.valtype(vty, true))
+            }
             _ => {
                 let rty = self.key.result_type(self.mir)?;
                 Ok(self.types.valtype(rty, true))
@@ -758,8 +772,16 @@ pub fn compile_function(
         Special::NeverCoerce(actual, expected) => {
             emit.emit_never_coerce(actual, expected)?;
         }
+        Special::SdkAbiWrapper(rt_sym) => {
+            let v = emit.emit_sdk_abi_wrapper(rt_sym)?;
+            emit.push_local(v);
+        }
         _ if key.callable && native_identity(mir, key.node).is_some() => {
             let v = emit.emit_native()?;
+            emit.push_local(v);
+        }
+        _ if key.callable && abi_import_spec(mir, key.node).is_some() => {
+            let v = emit.emit_abi_import_call()?;
             emit.push_local(v);
         }
         _ if key.callable && !matches!(mir.hir[key.node.index()].kind, HirKind::Closure) => {

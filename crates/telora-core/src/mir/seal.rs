@@ -495,6 +495,24 @@ impl Mir {
             }
             recorded[marker_node.index()] = true;
         }
+        for record in &self.abi_exports {
+            let Some(hir) = self.hir.get(record.marker_node.index()) else {
+                return false;
+            };
+            if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            recorded[record.marker_node.index()] = true;
+        }
+        for spec in self.abi_imports.values() {
+            let Some(hir) = self.hir.get(spec.marker_node.index()) else {
+                return false;
+            };
+            if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                return false;
+            }
+            recorded[spec.marker_node.index()] = true;
+        }
         if self
             .hir
             .iter()

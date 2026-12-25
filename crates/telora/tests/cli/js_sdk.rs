@@ -505,3 +505,199 @@ try {{
         v["badUi"]
     );
 }
+
+#[test]
+fn cli_build_sdk_compile_js_and_sdk_host_support_abi_exports_and_auto_plugins() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let plugin_src_dir = ws.join("acme_plugin/src");
+    let acme_src_dir = ws.join("acme/src");
+    fs::create_dir_all(&plugin_src_dir).unwrap();
+    fs::create_dir_all(&acme_src_dir).unwrap();
+
+    fs::write(
+        ws.join("telora-config.json"),
+        r#"{"version":1,"members":["acme_plugin","acme"],"runtime":{"initializationFuel":200000,"requestFuel":200000,"memoryLimit":256}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("acme_plugin/telora-crate.json"),
+        r#"{"name":"acme_plugin","dependencies":[],"metaDependencies":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("acme/telora-crate.json"),
+        r#"{"name":"acme","dependencies":[],"metaDependencies":["acme_plugin"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin_src_dir.join("lib.telora"),
+        r#"
+use std::meta as meta;
+use std::array as array;
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(input) {
+    let table_name = array::fold(input.target.attrs, "default", fn(acc, attr) {
+        if attr.attr.name == "table" {
+            match array::get(attr.args, 0) {
+                Some(meta::AttrArg::String(s)) => s,
+                _ => acc,
+            }
+        } else {
+            acc
+        }
+    });
+    Ok({
+        bounds: [],
+        methods: [
+            {
+                name: "qualified_name",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], meta::TypeRef::String)),
+                body: meta::Expr::Lambda((
+                    ["self"],
+                    meta::Expr::SymRef((
+                        { module: "acme", name: "qualify_table" },
+                        [meta::Expr::LitString(table_name)],
+                    )),
+                )),
+            },
+        ],
+    })
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        acme_src_dir.join("lib.telora"),
+        r#"
+use std::meta as meta;
+
+pub type Order = struct {
+    id: Int,
+    amount: Int,
+};
+
+@meta::abi_export
+pub def qualify_table: Fn(String) -> String = fn(name) { `prod.\{name}` };
+
+@meta::abi_export
+pub def add_fee: Fn(Int) -> Int = fn(amount) { amount + 15 };
+
+impl Order {
+    @meta::abi_export
+    pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount >= 100 };
+};
+
+@meta::auto_inherent("acme_plugin/lib:expand")
+@meta::auto_impl_params(meta::ParamMode::None)
+pub trait Entity {
+    @meta::attr(Type) decl table: Fn(String);
+};
+"#,
+    )
+    .unwrap();
+
+    let lock = telora(&ws).arg("lock").output().unwrap();
+    assert!(
+        lock.status.success(),
+        "telora lock failed: {}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+
+    let sdk_path = dir.path().join("acme.sdk.wasm");
+    let build = telora(&ws.join("acme"))
+        .args(["build", "--sdk", "acme", "-o", sdk_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build --sdk acme failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let script_path = dir.path().join("script.telora");
+    fs::write(
+        &script_path,
+        r#"
+use acme::{ Order, Entity, add_fee };
+use std::array as array;
+
+@Entity::table("orders")
+type LocalOrder = struct { id: Int };
+
+pub def run: Fn(Int) -> (Int, Array(Bool), String) = fn(base) {
+    let o1: Order = { id: 1, amount: 120 };
+    let o2: Order = { id: 2, amount: 20 };
+    let flags = array::map([o1, o2], Order::is_large);
+    let lo: LocalOrder = { id: 7 };
+    (add_fee(base), flags, lo.qualified_name())
+};
+"#,
+    )
+    .unwrap();
+
+    let js_path = dir.path().join("script.mjs");
+    let compile = Command::new(env!("CARGO_BIN_EXE_telora"))
+        .args([
+            "compile-js",
+            "--sdk",
+            sdk_path.to_str().unwrap(),
+            script_path.to_str().unwrap(),
+            "-o",
+            js_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "compile-js failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let host_js_url = format!(
+        "file://{}",
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plan-js/wasm_model_host.mjs")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    let js_url = format!("file://{}", js_path.to_str().unwrap());
+    let driver = format!(
+        r#"
+import {{ createWasmModelHost }} from {host_js_url_json};
+import {{ createModule }} from {js_url_json};
+const wasmModel = createWasmModelHost({{ sdkPath: {sdk_json} }});
+try {{
+  const mod = createModule({{ wasmModel }});
+  console.log(JSON.stringify(mod.run(10)));
+}} finally {{
+  wasmModel.close();
+}}
+"#,
+        host_js_url_json = serde_json::to_string(&host_js_url).unwrap(),
+        js_url_json = serde_json::to_string(&js_url).unwrap(),
+        sdk_json = serde_json::to_string(sdk_path.to_str().unwrap()).unwrap(),
+    );
+
+    let node = Command::new("node")
+        .env("TELORA_BIN", env!("CARGO_BIN_EXE_telora"))
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "node run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&node.stdout).expect("parse node JSON output");
+    assert_eq!(
+        parsed,
+        serde_json::json!([25, [true, false], "prod.orders"])
+    );
+}

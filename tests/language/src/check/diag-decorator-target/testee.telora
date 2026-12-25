@@ -1,2 +1,2 @@
-@f def value = 1;
+@f let value = 1;
 pub use self::{value};

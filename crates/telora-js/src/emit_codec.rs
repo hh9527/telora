@@ -266,7 +266,7 @@ impl Emitter<'_> {
                  \x20 return { ok: true, value: Uint8Array.from(j) };".into()
             }
             JsTypeKind::Unit => {
-                "  if (j !== null) return { ok: false, error: path + \": expected Unit (null)\" };\n\
+                "  if (j !== null && !(Array.isArray(j) && j.length === 0)) return { ok: false, error: path + \": expected Unit\" };\n\
                  \x20 return { ok: true, value: null };".into()
             }
             JsTypeKind::Option => {

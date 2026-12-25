@@ -148,7 +148,7 @@ impl<'a> SealedMir<'a> {
         };
         if symbols.is_empty() {
             return Err(failure(
-                "SDK build requires at least one exported @meta::staged_fn or in-SDK @meta::type_fn",
+                "SDK build requires at least one exported @meta::staged_fn, @meta::abi_export, in-SDK @meta::type_fn, or @meta::auto_inherent/@meta::auto_impl trait",
             ));
         }
         let mut roots = Vec::with_capacity(symbols.len());
@@ -926,7 +926,15 @@ impl SealedMir<'_> {
                         kind: BindingKind::Native | BindingKind::Decl,
                         ..
                     }
-            ) {
+            ) || (matches!(
+                node.kind,
+                HirKind::Binding {
+                    kind: BindingKind::Def,
+                    ..
+                }
+            ) && mir.hir_symbols[root.node.index()]
+                .is_some_and(|sym| mir.abi_imports.contains_key(&sym)))
+            {
                 continue;
             }
             if matches!(

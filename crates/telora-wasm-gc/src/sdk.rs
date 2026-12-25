@@ -14,11 +14,20 @@ pub struct SdkModuleIface {
     pub source: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SdkOpKind {
+    #[default]
+    StagedFn,
+    AbiExport,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SdkRuntimeOp {
     pub op_name: String,
     pub module: String,
     pub export_name: String,
+    #[serde(default)]
+    pub kind: SdkOpKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

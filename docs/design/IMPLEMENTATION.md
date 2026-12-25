@@ -205,7 +205,7 @@ JSON/YAML 节点天然子节点优先；TOML 在 parse-1 完成后序整理。�
 
 Host 的 workspace/package 配置经共享 JSON 解析及 `json_serde` 适配取得 Rust 结构。
 发布制品使用 `telora.gc.manifest`、`telora.gc.data` 与 `telora.gc.build` 自定义段；
-`telora build --sdk` 额外携带脱源码纯接口清单 `telora.sdk.meta` 与可选独立插件段 `telora.sdk.stage0`。
+`telora build --sdk` 额外携带脱源码纯接口清单 `telora.sdk.meta` 与可选独立插件段 `telora.sdk.stage0`（`SDK_VERSION = 1`）。`SdkRuntimeOp` 以 `#[serde(default)] kind: SdkOpKind` 区分 `StagedFn` 与 `AbiExport` 操作，下游通过既有 `sdk_staged_call`（WasmGC）与 `__sdkCall` / `ctx.wasmModel.callOp`（JS）统一调用。
 旧的 `telora.tooling`、`telora.manifest` 和 `telora.snapshot` 段已随旧线性内存后端移除。
 Guest 中的数据解析使用 telora-data。独立 runner 的制品 envelope、服务响应与 LSP
 协议使用 serde_json；这些 Host 协议与 Telora 的 JSON 数据解析不是同一入口。
@@ -262,6 +262,7 @@ RFC 0328 的 Stage 0 固有 `impl` 展开（`crates/telora-wasm-gc/src/auto_impl
 - **Phase B（Post-Seal）**：沿用既有 `mir.seal()` -> `select_auto_impls()` 流程展开入口可达的 `mir.auto_impls`。
 - 热构建共享同一 `ExpansionPlan`（以 `inherent:` 前缀区分固有展开记录），源码与插件指纹未变时单轮闭合且 `executions == 0`。
 - `expand_auto_inherents_from_initial` 提供仅 Pre-Seal 入口（当 `mir.auto_inherents.is_empty()` 时零开销直接返回）：`check --only-types` 与 `telora query` 经 `wasm_cli::expand_auto_inherents_only` 接入；LSP `mir_workspace::Workspace` 使用懒初始化 `auto_impl_cache`、`expanded_overlays`（避免覆写 `Source::File` 与丢失 `module_paths()`）并透传 `CancellationToken`。
+- `auto_impl/render.rs` 对单段根模块引用自动生成选择性别名导入（`use acme::{ f as __ai_... };`），对多段模块引用生成命名空间别名（`use std::fmt as __ai_...;`），确保插件生成代码可同时引用 SDK 根模块与子模块导出。
 
 旧的保守参数流增长拒绝及其符号匹配近似已经移除；不再仅因“无法证明有限展开”而
 拒绝实例。nominal 成员原有的确定性增长检测仍提供类型布局诊断。一般实例增长由
@@ -470,7 +471,11 @@ LSP 的 `mir_workspace` 把文档覆盖内容和磁盘清单送入同一静态�
 
 ### 构建期双路产出与 SDK 制品
 
-`std::build::stage(prepare, program)` 保留在标准库接口中，用于构建期计算与运行程序分离的实验性合同。在当前 WasmGC 后端中，普通 `telora build --staged` 与 `--snapshot` 暂缓支持；跨阶段预构建由 `telora build --sdk`（`crates/telora-wasm-gc/src/sdk_build.rs`）提供，输出携带 `telora.gc.*`、`telora.sdk.meta` 与 `telora.sdk.stage0` 的自包含制品，供 `telora compile-js` 与 `telora sdk-host` 复用。
+`std::build::stage(prepare, program)` 保留在标准库接口中，用于构建期计算与运行程序分离的实验性合同。在当前 WasmGC 后端中，普通 `telora build --staged` 与 `--snapshot` 暂缓支持；跨阶段预构建由 `telora build --sdk`（`crates/telora-wasm-gc/src/sdk_build.rs`）提供，输出携带 `telora.gc.*`、`telora.sdk.meta` 与 `telora.sdk.stage0` 的自包含制品，供 `telora compile-js` 与 `telora sdk-host` 复用：
+
+- SDK 侧：`sdk_build.rs` 收集公开 `@meta::abi_export` 顶层函数与固有方法，在 `telora.sdk.meta` 中生成 `@__sdk_meta::abi_import("sdk:<op_name>")` 零源码存根（同时校验无私有 SDK 类型泄漏），并将公开 `@meta::auto_inherent` / `@meta::auto_impl` trait 宿主及其外部 Stage 0 插件编译打包进 `telora.sdk.stage0`（纯 Stage 0 插件 SDK 无需定义运行期操作）。WasmGC `codegen.rs` 为每个 `SdkOpKind::AbiExport` 生成 `Special::SdkAbiWrapper` 解码参数、调用实现并编码返回值，统一由 `__telora_sdk_call` 分派。
+- 下游侧：`mir/executable.rs` 在执行闭包遍历时跳过 `mir.abi_imports` 存根体；WasmGC `emit_abi_import_call` 通过 `sdk_staged_call` 编码 JSON 参数并解码返回 `Value`；`telora-js` `emit_abi_import_fn` 通过 `__sdkCall`（`ctx.wasmModel.callOp`）完成同等调用与编解码（`Unit` 编码为 `[]` 并兼容解码 `null`/`[]`）。
+- 宿主展开：`SdkHost::resolve_transient_mir` 接入 `expand_auto_impls`、`PluginResolver::Prebuilt`（对 `std/` 内置插件提供回退）与内存 `AutoImplCache`，保持 SDK 接口模块只读，仅向瞬态根模块追加生成代码。
 
 ## 有序 Map / Dict 表示
 

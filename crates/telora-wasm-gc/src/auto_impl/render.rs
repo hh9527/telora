@@ -128,10 +128,15 @@ struct AliasEnv<'a> {
     target_module: &'a str,
     target_enum_prefix: Option<(&'a str, BTreeSet<&'a str>)>,
     aliases: BTreeMap<String, String>,
+    sym_aliases: BTreeMap<(String, String), String>,
 }
 
 impl<'a> AliasEnv<'a> {
-    fn collect_expr(expr: &MetaExpr, modules: &mut BTreeSet<String>) {
+    fn collect_expr(
+        expr: &MetaExpr,
+        modules: &mut BTreeSet<String>,
+        syms: &mut BTreeSet<(String, String)>,
+    ) {
         match expr {
             MetaExpr::Var(_) | MetaExpr::SelfField(_) | MetaExpr::RawExprRef(_) => {}
             MetaExpr::LitInt(_)
@@ -140,149 +145,158 @@ impl<'a> AliasEnv<'a> {
             | MetaExpr::LitBool(_)
             | MetaExpr::LitUnit => {}
             MetaExpr::Call((callee, args)) => {
-                Self::collect_expr(callee, modules);
+                Self::collect_expr(callee, modules, syms);
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
             MetaExpr::MethodCall((recv, _, args)) => {
-                Self::collect_expr(recv, modules);
+                Self::collect_expr(recv, modules, syms);
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
             MetaExpr::MethodCallGeneric((recv, _, tys, args)) => {
-                Self::collect_expr(recv, modules);
+                Self::collect_expr(recv, modules, syms);
                 for ty in tys {
-                    Self::collect_type_ref(ty, modules);
+                    Self::collect_type_ref(ty, modules, syms);
                 }
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
             MetaExpr::AssocCall((recv_ty, _, tys, args)) => {
-                Self::collect_type_ref(recv_ty, modules);
+                Self::collect_type_ref(recv_ty, modules, syms);
                 for ty in tys {
-                    Self::collect_type_ref(ty, modules);
+                    Self::collect_type_ref(ty, modules, syms);
                 }
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
             MetaExpr::RecordUpdate((base, fields)) => {
-                Self::collect_expr(base, modules);
+                Self::collect_expr(base, modules, syms);
                 for (_, val) in fields {
-                    Self::collect_expr(val, modules);
+                    Self::collect_expr(val, modules, syms);
                 }
             }
-            MetaExpr::FieldAccess((recv, _)) => Self::collect_expr(recv, modules),
+            MetaExpr::FieldAccess((recv, _)) => Self::collect_expr(recv, modules, syms),
             MetaExpr::Binary((_, l, r)) => {
-                Self::collect_expr(l, modules);
-                Self::collect_expr(r, modules);
+                Self::collect_expr(l, modules, syms);
+                Self::collect_expr(r, modules, syms);
             }
             MetaExpr::If((c, t, e)) => {
-                Self::collect_expr(c, modules);
-                Self::collect_expr(t, modules);
-                Self::collect_expr(e, modules);
+                Self::collect_expr(c, modules, syms);
+                Self::collect_expr(t, modules, syms);
+                Self::collect_expr(e, modules, syms);
             }
             MetaExpr::SymRef((sym, args)) => {
                 if !sym.module.is_empty() {
                     modules.insert(sym.module.clone());
+                    syms.insert((sym.module.clone(), sym.name.clone()));
                 }
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
             MetaExpr::TraitMethod((sym, _, tys, args)) => {
                 if !sym.module.is_empty() {
                     modules.insert(sym.module.clone());
+                    syms.insert((sym.module.clone(), sym.name.clone()));
                 }
                 for ty in tys {
-                    Self::collect_type_ref(ty, modules);
+                    Self::collect_type_ref(ty, modules, syms);
                 }
                 for arg in args {
-                    Self::collect_expr(arg, modules);
+                    Self::collect_expr(arg, modules, syms);
                 }
             }
-            MetaExpr::Lambda((_, body)) => Self::collect_expr(body, modules),
+            MetaExpr::Lambda((_, body)) => Self::collect_expr(body, modules, syms),
             MetaExpr::Let((_, val, body)) => {
-                Self::collect_expr(val, modules);
-                Self::collect_expr(body, modules);
+                Self::collect_expr(val, modules, syms);
+                Self::collect_expr(body, modules, syms);
             }
             MetaExpr::Block((lets, tail)) => {
                 for (_, val) in lets {
-                    Self::collect_expr(val, modules);
+                    Self::collect_expr(val, modules, syms);
                 }
-                Self::collect_expr(tail, modules);
+                Self::collect_expr(tail, modules, syms);
             }
             MetaExpr::Match((scrut, arms)) => {
-                Self::collect_expr(scrut, modules);
+                Self::collect_expr(scrut, modules, syms);
                 for (_, _, body) in arms {
-                    Self::collect_expr(body, modules);
+                    Self::collect_expr(body, modules, syms);
                 }
             }
             MetaExpr::ArrayLit(items) | MetaExpr::TupleLit(items) => {
                 for item in items {
-                    Self::collect_expr(item, modules);
+                    Self::collect_expr(item, modules, syms);
                 }
             }
             MetaExpr::DictLit(fields) => {
                 for (_, val) in fields {
-                    Self::collect_expr(val, modules);
+                    Self::collect_expr(val, modules, syms);
                 }
             }
             MetaExpr::RecordLit((sym, fields)) => {
                 if !sym.module.is_empty() {
                     modules.insert(sym.module.clone());
+                    syms.insert((sym.module.clone(), sym.name.clone()));
                 }
                 for (_, val) in fields {
-                    Self::collect_expr(val, modules);
+                    Self::collect_expr(val, modules, syms);
                 }
             }
         }
     }
 
-    fn collect_type_ref(ty: &DeserializeTypeRef, modules: &mut BTreeSet<String>) {
+    fn collect_type_ref(
+        ty: &DeserializeTypeRef,
+        modules: &mut BTreeSet<String>,
+        syms: &mut BTreeSet<(String, String)>,
+    ) {
         match ty {
             DeserializeTypeRef::Named((sym, args)) => {
                 if !sym.module.is_empty() {
                     modules.insert(sym.module.clone());
+                    syms.insert((sym.module.clone(), sym.name.clone()));
                 }
                 for arg in args {
-                    Self::collect_type_ref(arg, modules);
+                    Self::collect_type_ref(arg, modules, syms);
                 }
             }
             DeserializeTypeRef::Tuple(items) => {
                 for item in items {
-                    Self::collect_type_ref(item, modules);
+                    Self::collect_type_ref(item, modules, syms);
                 }
             }
             DeserializeTypeRef::Array(inner)
             | DeserializeTypeRef::Option(inner)
             | DeserializeTypeRef::Dict(inner) => {
-                Self::collect_type_ref(inner, modules);
+                Self::collect_type_ref(inner, modules, syms);
             }
             DeserializeTypeRef::Result((ok, err)) => {
-                Self::collect_type_ref(ok, modules);
-                Self::collect_type_ref(err, modules);
+                Self::collect_type_ref(ok, modules, syms);
+                Self::collect_type_ref(err, modules, syms);
             }
             DeserializeTypeRef::Map((k, v)) => {
-                Self::collect_type_ref(k, modules);
-                Self::collect_type_ref(v, modules);
+                Self::collect_type_ref(k, modules, syms);
+                Self::collect_type_ref(v, modules, syms);
             }
             DeserializeTypeRef::Record(fields) => {
                 for (_, fty) in fields {
-                    Self::collect_type_ref(fty, modules);
+                    Self::collect_type_ref(fty, modules, syms);
                 }
             }
             DeserializeTypeRef::Fn((params, ret)) => {
                 for p in params {
-                    Self::collect_type_ref(p, modules);
+                    Self::collect_type_ref(p, modules, syms);
                 }
-                Self::collect_type_ref(ret, modules);
+                Self::collect_type_ref(ret, modules, syms);
             }
             DeserializeTypeRef::Value => {
                 modules.insert("std/value".to_owned());
+                syms.insert(("std/value".to_owned(), "Value".to_owned()));
             }
             _ => {}
         }
@@ -292,13 +306,28 @@ impl<'a> AliasEnv<'a> {
         target_module: &'a str,
         target: &'a MetaTypeDecl,
         mut modules: BTreeSet<String>,
+        syms: BTreeSet<(String, String)>,
         unique_tag: &str,
     ) -> Self {
         modules.remove(target_module);
         modules.remove("");
         let mut aliases = BTreeMap::new();
+        let mut root_modules = BTreeSet::new();
         for (idx, module) in modules.into_iter().enumerate() {
-            aliases.insert(module, format!("__ai_{unique_tag}_m{idx}"));
+            let path = use_path_for_module(target_module, &module);
+            if path.contains("::") {
+                aliases.insert(module, format!("__ai_{unique_tag}_m{idx}"));
+            } else {
+                root_modules.insert(module);
+            }
+        }
+        let mut sym_aliases = BTreeMap::new();
+        let mut sym_idx = 0usize;
+        for (module, name) in syms {
+            if root_modules.contains(&module) {
+                sym_aliases.insert((module, name), format!("__ai_{unique_tag}_s{sym_idx}"));
+                sym_idx += 1;
+            }
         }
         let target_enum_prefix = if matches!(target.kind, super::input::MetaTypeKind::Enum) {
             Some((
@@ -312,6 +341,18 @@ impl<'a> AliasEnv<'a> {
             target_module,
             target_enum_prefix,
             aliases,
+            sym_aliases,
+        }
+    }
+
+    fn emit_use_lines(&self, out: &mut String) {
+        for (module, alias) in &self.aliases {
+            let path = use_path_for_module(self.target_module, module);
+            let _ = writeln!(out, "use {path} as {alias};");
+        }
+        for ((module, name), alias) in &self.sym_aliases {
+            let path = use_path_for_module(self.target_module, module);
+            let _ = writeln!(out, "use {path}::{{ {name} as {alias} }};");
         }
     }
 
@@ -323,23 +364,31 @@ impl<'a> AliasEnv<'a> {
         unique_tag: &str,
     ) -> Self {
         let mut modules = BTreeSet::new();
+        let mut syms = BTreeSet::new();
         if !trait_sym.module.is_empty() {
             modules.insert(trait_sym.module.clone());
+            syms.insert((trait_sym.module.clone(), trait_sym.name.clone()));
         }
         for bound in &output.bounds {
             if !bound.trait_sym.module.is_empty() {
                 modules.insert(bound.trait_sym.module.clone());
+                syms.insert((
+                    bound.trait_sym.module.clone(),
+                    bound.trait_sym.name.clone(),
+                ));
             }
         }
         for method in &output.methods {
-            Self::collect_expr(&method.body, &mut modules);
+            Self::collect_expr(&method.body, &mut modules, &mut syms);
         }
-        Self::build_from_modules(target_module, target, modules, unique_tag)
+        Self::build_from_modules(target_module, target, modules, syms, unique_tag)
     }
 
     fn sym_ref(&self, sym: &MetaSym) -> String {
         if sym.module.is_empty() || sym.module == self.target_module {
             sym.name.clone()
+        } else if let Some(alias) = self.sym_aliases.get(&(sym.module.clone(), sym.name.clone())) {
+            alias.clone()
         } else if let Some(alias) = self.aliases.get(&sym.module) {
             format!("{alias}::{}", sym.name)
         } else {
@@ -634,10 +683,7 @@ pub fn render_auto_impl_snippet(
     let env = AliasEnv::build(target_module, target, trait_sym, output, unique_tag);
     let mut out = String::new();
     out.push('\n');
-    for (module, alias) in &env.aliases {
-        let path = use_path_for_module(target_module, module);
-        let _ = writeln!(out, "use {path} as {alias};");
-    }
+    env.emit_use_lines(&mut out);
 
     let mut bounds_by_param: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for bound in &output.bounds {
@@ -686,9 +732,14 @@ pub fn render_auto_inherent_snippet(
     unique_tag: &str,
 ) -> Result<String, String> {
     let mut modules = BTreeSet::new();
+    let mut syms = BTreeSet::new();
     for bound in &output.bounds {
         if !bound.trait_sym.module.is_empty() {
             modules.insert(bound.trait_sym.module.clone());
+            syms.insert((
+                bound.trait_sym.module.clone(),
+                bound.trait_sym.name.clone(),
+            ));
         }
     }
     for method in &output.methods {
@@ -701,19 +752,20 @@ pub fn render_auto_inherent_snippet(
         for bound in &method.type_param_bounds {
             if !bound.trait_sym.module.is_empty() {
                 modules.insert(bound.trait_sym.module.clone());
+                syms.insert((
+                    bound.trait_sym.module.clone(),
+                    bound.trait_sym.name.clone(),
+                ));
             }
         }
-        AliasEnv::collect_type_ref(&method.signature, &mut modules);
-        AliasEnv::collect_expr(&method.body, &mut modules);
+        AliasEnv::collect_type_ref(&method.signature, &mut modules, &mut syms);
+        AliasEnv::collect_expr(&method.body, &mut modules, &mut syms);
     }
 
-    let env = AliasEnv::build_from_modules(target_module, target, modules, unique_tag);
+    let env = AliasEnv::build_from_modules(target_module, target, modules, syms, unique_tag);
     let mut out = String::new();
     out.push('\n');
-    for (module, alias) in &env.aliases {
-        let path = use_path_for_module(target_module, module);
-        let _ = writeln!(out, "use {path} as {alias};");
-    }
+    env.emit_use_lines(&mut out);
 
     let mut bounds_by_param: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for bound in &output.bounds {

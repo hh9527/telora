@@ -8,7 +8,7 @@ use crate::{
     types::{TY_BYTES, TY_JSON_BUF, TY_STR, ref_abstract, ref_concrete},
 };
 use serde_json::Value as JsonValue;
-use telora_core::mir::{HirId, Role, StagedRuntimeTarget, TypeId};
+use telora_core::mir::{HirId, Role, StagedRuntimeTarget, SymbolId, TypeId};
 use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
 
 impl Emitter<'_> {
@@ -202,6 +202,273 @@ impl Emitter<'_> {
         self.push_local(dec);
         self.emit(I::LocalSet(out));
         Ok(out)
+    }
+
+    pub fn emit_abi_import_call(&mut self) -> Result<u32, String> {
+        let node = self.key.node;
+        let op_name = crate::plan::abi_import_spec(self.mir, node)
+            .ok_or("WasmGC: missing abi_import spec")?
+            .op_name
+            .clone();
+        let value_ty = self
+            .types
+            .value_type_id
+            .ok_or("WasmGC: abi_import requires std::value::Value")?;
+        let fn_ty = self.key.ty(self.mir, node)?;
+        let (ret_ty, param_tys) = {
+            let (&r, ps) = self.mir.types[fn_ty.index()]
+                .arguments
+                .split_last()
+                .ok_or("WasmGC: abi_import binding lacks Function type")?;
+            (r, ps.to_vec())
+        };
+
+        let buf_l = self.local(ref_concrete(true, TY_JSON_BUF));
+        self.extend([
+            I::I32Const(INITIAL_JSON_BUF_CAP),
+            I::ArrayNewDefault(TY_BYTES),
+            I::I32Const(0),
+            I::StructNew(TY_JSON_BUF),
+            I::LocalSet(buf_l),
+        ]);
+        self.emit_json_write_static_bytes(buf_l, b"[");
+        for (i, &arg_ty) in param_tys.iter().enumerate() {
+            if i > 0 {
+                self.emit_json_write_static_bytes(buf_l, b",");
+            }
+            let arg_val = (i as u32) + 1;
+            let is_scalar = matches!(
+                self.mir.types[arg_ty.index()].constructor,
+                telora_core::mir::TypeConstructor::Int
+                    | telora_core::mir::TypeConstructor::Float
+                    | telora_core::mir::TypeConstructor::Bool
+                    | telora_core::mir::TypeConstructor::String
+            );
+            if arg_ty == value_ty
+                || is_scalar
+                || self.plan.json_direct_encoders.contains_key(&arg_ty)
+            {
+                self.emit_json_encode_child(buf_l, arg_ty, arg_val)?;
+            } else {
+                let key = Key {
+                    special: Special::Encode(arg_ty, value_ty),
+                    callable: true,
+                    ..self.plan.root
+                };
+                let fn_idx = *self
+                    .plan
+                    .functions
+                    .get(&key)
+                    .ok_or("WasmGC: abi_import fallback encoder not planned")?;
+                self.push_local(arg_val);
+                self.push_call_loc();
+                self.emit(I::Call(fn_idx));
+                let encoded = self.unwrap_or_return_null(
+                    self.types.valtype(value_ty, true),
+                    self.current_return_valtype()?,
+                );
+                self.emit_json_encode_child(buf_l, value_ty, encoded)?;
+            }
+        }
+        self.emit_json_write_static_bytes(buf_l, b"]");
+
+        let value_wasm_ty = self
+            .types
+            .wasm_type(value_ty)
+            .ok_or("WasmGC: Value has no wasm type")?;
+        let plan_bytes = b"null";
+        self.emit_bytes_array(op_name.as_bytes());
+        self.extend([I::I32Const(0), I::I32Const(op_name.len() as i32)]);
+        self.emit_bytes_array(plan_bytes);
+        self.extend([I::I32Const(0), I::I32Const(plan_bytes.len() as i32)]);
+        self.extend([
+            I::LocalGet(buf_l),
+            I::StructGet { struct_type_index: TY_JSON_BUF, field_index: 0 },
+            I::I32Const(0),
+            I::LocalGet(buf_l),
+            I::StructGet { struct_type_index: TY_JSON_BUF, field_index: 1 },
+        ]);
+        self.push_call_loc();
+        self.emit(I::Call(IMP_SDK_STAGED_CALL));
+        let raw_struct = self.unwrap_or_return_null(
+            ref_abstract(true, AbstractHeapType::Struct),
+            self.current_return_valtype()?,
+        );
+        let raw_ret = self.local_val(value_ty);
+        self.push_local(raw_struct);
+        self.extend([
+            I::RefCastNonNull(HeapType::Concrete(value_wasm_ty)),
+            I::LocalSet(raw_ret),
+        ]);
+
+        if ret_ty == value_ty {
+            return Ok(raw_ret);
+        }
+
+        let key = Key {
+            special: Special::Decode(value_ty, ret_ty),
+            callable: true,
+            ..self.plan.root
+        };
+        let fn_idx = *self
+            .plan
+            .functions
+            .get(&key)
+            .ok_or("WasmGC: abi_import result decoder not planned")?;
+        let path = self.emit_string_lit(node, b"$")?;
+        self.clear_decode_error();
+
+        let dec = self.local_val(ret_ty);
+        self.push_local(path);
+        self.push_local(raw_ret);
+        self.push_call_loc();
+        self.extend([I::Call(fn_idx), I::LocalSet(dec)]);
+
+        self.push_local_raw(dec);
+        self.extend([I::RefIsNull, I::If(BlockType::Empty)]);
+        self.raise_staged_decode_blame(node)?;
+        self.emit(I::End);
+
+        let out = self.local_val(ret_ty);
+        self.push_local(dec);
+        self.emit(I::LocalSet(out));
+        Ok(out)
+    }
+
+    pub fn emit_sdk_abi_wrapper(&mut self, rt_sym: SymbolId) -> Result<u32, String> {
+        let rt_key = *self
+            .plan
+            .globals
+            .get(&rt_sym)
+            .ok_or("WasmGC SDK abi_export missing from sealed plan")?;
+        let rt_fn_ty = rt_key.ty(self.mir, rt_key.node)?;
+        let (ret_ty, param_tys) = {
+            let (&r, ps) = self.mir.types[rt_fn_ty.index()]
+                .arguments
+                .split_last()
+                .ok_or("WasmGC SDK abi_export lacks Function type")?;
+            (r, ps.to_vec())
+        };
+        let value_ty = self
+            .types
+            .value_type_id
+            .ok_or("WasmGC SDK abi_export requires std::value::Value")?;
+        let arr_idx = self.types.layouts[value_ty.index()]
+            .variant_names
+            .iter()
+            .position(|v| v == "Array")
+            .ok_or("WasmGC SDK Value lacks Array variant")?;
+        let arr_var_w = self.types.layouts[value_ty.index()].variant_types[arr_idx];
+        let args_arr_ty = self.types.layouts[value_ty.index()].variant_payloads[arr_idx]
+            .ok_or("WasmGC SDK Value.Array lacks payload")?;
+        let arr_view_w = self
+            .types
+            .wasm_type(args_arr_ty)
+            .ok_or("WasmGC SDK Array(Value) lacks wasm type")?;
+        let arr_back_w = self.types.layouts[args_arr_ty.index()]
+            .backing_arr
+            .ok_or("WasmGC SDK Array(Value) lacks backing array")?;
+
+        let arr_view_l = self.local(ref_concrete(true, arr_view_w));
+        let back_l = self.local(ref_concrete(true, arr_back_w));
+        let start_l = self.local(ValType::I32);
+        let len_l = self.local(ValType::I32);
+
+        self.push_local(0);
+        self.extend([
+            I::RefCastNonNull(HeapType::Concrete(arr_var_w)),
+            I::StructGet { struct_type_index: arr_var_w, field_index: 2 },
+            I::LocalTee(arr_view_l),
+            I::StructGet { struct_type_index: arr_view_w, field_index: 1 },
+            I::LocalSet(back_l),
+        ]);
+        self.push_local(arr_view_l);
+        self.extend([
+            I::StructGet { struct_type_index: arr_view_w, field_index: 2 },
+            I::LocalSet(start_l),
+        ]);
+        self.push_local(arr_view_l);
+        self.extend([
+            I::StructGet { struct_type_index: arr_view_w, field_index: 3 },
+            I::LocalGet(start_l),
+            I::I32Sub,
+            I::LocalSet(len_l),
+        ]);
+
+        self.extend([
+            I::LocalGet(len_l),
+            I::I32Const(param_tys.len() as i32),
+            I::I32Ne,
+            I::If(BlockType::Empty),
+        ]);
+        self.codec_error(0, value_ty, "SDK ABI argument count mismatch")?;
+        self.emit(I::End);
+
+        let mut decoded_args = Vec::with_capacity(param_tys.len());
+        for (i, &param_ty) in param_tys.iter().enumerate() {
+            let elem_l = self.local_val(value_ty);
+            self.push_local(back_l);
+            self.extend([
+                I::LocalGet(start_l),
+                I::I32Const(i as i32),
+                I::I32Add,
+                I::ArrayGet(arr_back_w),
+                I::RefAsNonNull,
+                I::LocalSet(elem_l),
+            ]);
+            if param_ty == value_ty {
+                decoded_args.push(elem_l);
+            } else {
+                let dec_key = Key {
+                    special: Special::Decode(value_ty, param_ty),
+                    callable: true,
+                    ..self.plan.root
+                };
+                let dec_fn = *self
+                    .plan
+                    .functions
+                    .get(&dec_key)
+                    .ok_or("WasmGC SDK abi_export param decoder not planned")?;
+                let path = self.emit_string_lit(rt_key.node, b"$")?;
+                self.clear_decode_error();
+                let dec_l = self.local_val(param_ty);
+                self.push_local(path);
+                self.push_local(elem_l);
+                self.push_call_loc();
+                self.extend([I::Call(dec_fn), I::LocalSet(dec_l)]);
+                self.push_local_raw(dec_l);
+                self.extend([I::RefIsNull, I::If(BlockType::Empty)]);
+                self.raise_staged_decode_blame(rt_key.node)?;
+                self.emit(I::End);
+                decoded_args.push(dec_l);
+            }
+        }
+
+        let rt_cb = self.call_demand(rt_key)?;
+        let res = self.invoke_closure(rt_key.node, rt_cb, &decoded_args, rt_fn_ty)?;
+
+        if ret_ty == value_ty {
+            return Ok(res);
+        }
+
+        let enc_key = Key {
+            special: Special::Encode(ret_ty, value_ty),
+            callable: true,
+            ..self.plan.root
+        };
+        let enc_fn = *self
+            .plan
+            .functions
+            .get(&enc_key)
+            .ok_or("WasmGC SDK abi_export return encoder not planned")?;
+        self.push_local(res);
+        self.push_call_loc();
+        self.emit(I::Call(enc_fn));
+        let encoded = self.unwrap_or_return_null(
+            self.types.valtype(value_ty, true),
+            self.current_return_valtype()?,
+        );
+        Ok(encoded)
     }
 
     fn raise_staged_decode_blame(&mut self, node: HirId) -> Result<(), String> {

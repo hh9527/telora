@@ -146,6 +146,7 @@ pub struct TypeRegistry {
     pub rec_types: Vec<SubType>,
     pub fn_types: Vec<(Vec<ValType>, Vec<ValType>)>,
     pub value_type: Option<u32>,
+    pub value_type_id: Option<TypeId>,
     pub string_type: Option<TypeId>,
 }
 
@@ -217,20 +218,52 @@ pub fn builtin_variant(c: &T, index: u32) -> Option<(&'static str, Option<usize>
     })
 }
 
-fn find_value_type(mir: &Mir) -> Option<u32> {
-    mir.types.iter().enumerate().find_map(|(i, ty)| {
-        let T::Nominal(sym) = ty.constructor else {
-            return None;
-        };
-        let s = &mir.symbols[sym.index()];
-        let is_std_value = s.name == "Value"
-            && s.module.is_some_and(|m| mir.modules[m.index()].name.as_str() == "std/value");
-        if is_std_value {
-            Some(i as u32)
-        } else {
-            None
+fn is_std_value_type(mir: &Mir, ty: TypeId) -> bool {
+    let T::Nominal(sym) = mir.types[ty.index()].constructor else {
+        return false;
+    };
+    let s = &mir.symbols[sym.index()];
+    s.name == "Value"
+        && s.module
+            .is_some_and(|m| mir.modules[m.index()].name.as_str() == "std/value")
+}
+
+fn find_value_type_id(mir: &Mir) -> Option<TypeId> {
+    for slot in &mir.ty_slots {
+        if let telora_core::mir::TypeState::Known(ty) = slot
+            && is_std_value_type(mir, *ty)
+        {
+            return Some(*ty);
         }
-    })
+    }
+    for ty in &mir.types {
+        for &arg in &ty.arguments {
+            if is_std_value_type(mir, arg) {
+                return Some(arg);
+            }
+        }
+    }
+    for inst in &mir.generic_instances {
+        if is_std_value_type(mir, inst.signature) {
+            return Some(inst.signature);
+        }
+        for &(_, ty) in &inst.types {
+            if is_std_value_type(mir, ty) {
+                return Some(ty);
+            }
+        }
+    }
+    for layout in mir.type_layouts.iter().flatten() {
+        if is_std_value_type(mir, layout.body) {
+            return Some(layout.body);
+        }
+        for &mt in layout.members.iter().flatten() {
+            if is_std_value_type(mir, mt) {
+                return Some(mt);
+            }
+        }
+    }
+    None
 }
 
 fn find_string_type_id(mir: &Mir) -> Option<TypeId> {
@@ -316,6 +349,11 @@ fn collect_reachable_types(executable: &SealedExecutable<'_>) -> Vec<bool> {
 
     if let Some(str_ty) = find_string_type_id(mir) {
         mark_ty(&mut reachable, &mut work, str_ty);
+    }
+    if (!mir.abi_imports.is_empty() || !mir.abi_exports.is_empty())
+        && let Some(vty) = find_value_type_id(mir)
+    {
+        mark_ty(&mut reachable, &mut work, vty);
     }
 
     seed_node_type(mir, executable.root(), None, &mut reachable, &mut work);
@@ -406,7 +444,8 @@ impl TypeRegistry {
     fn build_with_reachable(mir: &Mir, reachable: Option<&[bool]>) -> Result<Self, String> {
         let n = mir.types.len();
         let is_reachable = |idx: usize| reachable.is_none_or(|mask| mask.get(idx).copied().unwrap_or(false));
-        let value_type = find_value_type(mir).filter(|&v| is_reachable(v as usize));
+        let value_type_id = find_value_type_id(mir).filter(|v| is_reachable(v.index()));
+        let value_type = value_type_id.map(|v| v.index() as u32);
         let mut reg = Self {
             infos: Vec::with_capacity(n),
             layouts: vec![
@@ -426,6 +465,7 @@ impl TypeRegistry {
             rec_types: Vec::new(),
             fn_types: Vec::new(),
             value_type,
+            value_type_id,
             string_type: find_string_type_id(mir),
         };
 
