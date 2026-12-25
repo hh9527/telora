@@ -7,6 +7,7 @@
 )]
 
 pub mod candidate_layout;
+pub mod cst;
 pub mod entry_plan;
 pub mod test_plan;
 mod test_protocol;

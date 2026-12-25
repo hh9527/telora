@@ -98,8 +98,114 @@ impl Emitter<'_> {
         match name {
             "pack_parser_table" => self.parser_pack_table(),
             "parse_source" => self.parser_parse_source(),
+            "bytes_to_hex" => self.parser_bytes_to_hex(),
             other => Err(format!("WasmGC: unknown std/parser native `{other}`")),
         }
+    }
+
+    fn parser_bytes_to_hex(&mut self) -> Result<u32, String> {
+        let p0 = self.param(0);
+        let src_arr = self.local(ref_concrete(true, TY_BYTES));
+        let start = self.local(ValType::I32);
+        let len = self.local(ValType::I32);
+        let out_len = self.local(ValType::I32);
+        let out_arr = self.local(ref_concrete(true, TY_BYTES));
+        let i = self.local(ValType::I32);
+        let b = self.local(ValType::I32);
+        let nib = self.local(ValType::I32);
+        let out = self.local(ref_concrete(true, TY_STR));
+
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 1 },
+            I::LocalSet(src_arr),
+        ]);
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 2 },
+            I::LocalSet(start),
+        ]);
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 3 },
+            I::LocalGet(start),
+            I::I32Sub,
+            I::LocalTee(len),
+            I::I32Const(1),
+            I::I32Shl,
+            I::LocalTee(out_len),
+            I::ArrayNewDefault(TY_BYTES),
+            I::LocalSet(out_arr),
+            I::I32Const(0),
+            I::LocalSet(i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(i),
+            I::LocalGet(len),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(src_arr),
+            I::LocalGet(start),
+            I::LocalGet(i),
+            I::I32Add,
+            I::ArrayGetU(TY_BYTES),
+            I::LocalSet(b),
+            // high nibble
+            I::LocalGet(out_arr),
+            I::LocalGet(i),
+            I::I32Const(1),
+            I::I32Shl,
+            I::LocalGet(b),
+            I::I32Const(4),
+            I::I32ShrU,
+            I::LocalTee(nib),
+            I::LocalGet(nib),
+            I::I32Const(10),
+            I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(48),
+            I::Else,
+            I::I32Const(87),
+            I::End,
+            I::I32Add,
+            I::ArraySet(TY_BYTES),
+            // low nibble
+            I::LocalGet(out_arr),
+            I::LocalGet(i),
+            I::I32Const(1),
+            I::I32Shl,
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalGet(b),
+            I::I32Const(15),
+            I::I32And,
+            I::LocalTee(nib),
+            I::LocalGet(nib),
+            I::I32Const(10),
+            I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(48),
+            I::Else,
+            I::I32Const(87),
+            I::End,
+            I::I32Add,
+            I::ArraySet(TY_BYTES),
+            I::LocalGet(i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(i),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::I64Const(0),
+            I::LocalGet(out_arr),
+            I::RefAsNonNull,
+            I::I32Const(0),
+            I::LocalGet(out_len),
+            I::StructNew(TY_STR),
+            I::LocalSet(out),
+        ]);
+        Ok(out)
     }
 
     fn parser_pack_table(&mut self) -> Result<u32, String> {

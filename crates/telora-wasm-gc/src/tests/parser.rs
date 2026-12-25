@@ -417,3 +417,225 @@ pub def answer: String = {
         .unwrap();
     assert!(mir.seal_export(export).is_ok());
 }
+
+#[test]
+fn named_grammar_aot_and_rust_typed_cst_parity() {
+    let sample = "  let x: 'a Foo = 'a' + 1;  ";
+    let src = format!(
+        r#"
+use std::lexer as lex;
+use std::parser as par;
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_ident: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+def bs_char_inner: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_single(39));
+
+def g: par::CompiledGrammar = par::compile_grammar({{
+    name: "mini_rust",
+    modes: ["Normal", "TypePos"],
+    tokens: ["KwLet", "Ident", "Colon", "Eq", "Semi", "Plus", "CharLit", "Lifetime", "Int", "Spaces", "Error"],
+    error_token: "Error",
+    trivia: ["Spaces"],
+    nodes: ["LetStmt", "TypeAnn", "Expr", "BinaryExpr", "ErrorNode"],
+    root_node: "LetStmt",
+    error_node: "ErrorNode",
+    lex_rules: [
+        par::lex_rule("KwLet", lex::lit("let")),
+        par::lex_rule("Colon", lex::lit(":")),
+        par::lex_rule("Eq", lex::lit("=")),
+        par::lex_rule("Semi", lex::lit(";")),
+        par::lex_rule("Plus", lex::lit("+")),
+        par::lex_rule("Spaces", lex::plus(lex::lit(" "))),
+        par::lex_rule("CharLit", lex::seq([lex::byte(39), lex::class_of(bs_char_inner), lex::byte(39)])),
+        par::lex_rule_in("TypePos", "Lifetime", lex::seq([lex::byte(39), lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
+        par::lex_rule_in("TypePos", "Spaces", lex::plus(lex::lit(" "))),
+        par::lex_rule_in("TypePos", "Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
+        par::lex_rule("Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
+        par::lex_rule("Int", lex::plus(lex::class_of(bs_digit))),
+    ],
+    parser_rules: [
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Colon"),
+            par::n_with_mode("TypePos", par::n_node("TypeAnn", par::n_seq([
+                par::n_opt(par::n_tok("Lifetime")),
+                par::n_expect("Ident"),
+            ]))),
+            par::n_expect("Eq"),
+            par::n_ref("Expr"),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({{
+            atom: par::n_choice([par::n_tok("CharLit"), par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [par::n_infix_left(10, "Plus", "BinaryExpr")],
+            postfix: [],
+        }})),
+    ],
+}});
+
+pub def answer: (Bytes, Bytes, String, String, String, Option(String), Option(String)) = {{
+    let s = {sample:?};
+    let out = par::parse_grammar_output(g, s);
+    let tree = par::build_tree(g.lexer, g.parser, out);
+    let rendered = par::render_grammar_events(g, out);
+    let rec = par::node_text(tree, tree.root);
+    let name = par::first_token_text_named(g, tree, tree.root, "Ident");
+    let lt = match par::first_child_named(g, tree.root, "TypeAnn") {{
+        Some(ta) => par::first_token_text_named(g, tree, ta, "Lifetime"),
+        None => None,
+    }};
+    let rs = par::emit_rust_bindings(g, "MiniRustSchema", "mini_rust.tlx2", "mini_rust.tpx1");
+    (par::grammar_tlx2(g), par::grammar_tpx1(g), rendered, rec, rs, name, lt)
+}};
+"#
+    );
+
+    let w = eval_val(&src);
+    let GcValue::Tuple(f) = w else { panic!("expected tuple"); };
+    let GcValue::Bytes(tlx2) = &f[0] else { panic!("expected TLX2 bytes"); };
+    let GcValue::Bytes(tpx1) = &f[1] else { panic!("expected TPX1 bytes"); };
+    let GcValue::String(w_rendered) = &f[2] else { panic!("expected rendered"); };
+    let GcValue::String(w_rec) = &f[3] else { panic!("expected rec"); };
+    let GcValue::String(w_rs) = &f[4] else { panic!("expected rs bindings"); };
+    assert_eq!(w_rec, sample);
+    assert_eq!(f[5], GcValue::Enum("Some".into(), Some(Box::new(GcValue::String("x".into())))));
+    assert_eq!(f[6], GcValue::Enum("Some".into(), Some(Box::new(GcValue::String("'a".into())))));
+
+    // Verify generated Rust bindings structure
+    assert!(w_rs.contains("pub enum TokenKind"));
+    assert!(w_rs.contains("pub enum NodeKind"));
+    assert!(w_rs.contains("pub enum LexMode"));
+    assert!(w_rs.contains("impl telora_core::cst::SyntaxSchema for MiniRustSchema"));
+    assert!(w_rs.contains("StaticTokenRepr::Fixed(\"let\")"));
+    assert!(w_rs.contains("StaticTokenRepr::Repeat(\" \")"));
+    assert!(w_rs.contains("include_bytes!(\"mini_rust.tlx2\")"));
+    assert!(w_rs.contains("include_bytes!(\"mini_rust.tpx1\")"));
+
+    // JS parity check
+    let j = run_js_answer(&src);
+    assert_eq!(j[2].as_str().unwrap(), w_rendered);
+    assert_eq!(j[3].as_str().unwrap(), sample);
+    assert_eq!(j[4].as_str().unwrap(), w_rs);
+    assert_eq!(j[5], serde_json::json!({ "tag": "Some", "value": "x" }));
+    assert_eq!(j[6], serde_json::json!({ "tag": "Some", "value": "'a" }));
+
+    // Rust typed `CompiledFrontend<MiniRustSchema>` + `AstNode` consumer check!
+    use telora_core::cst::{AstNode, CompiledFrontend, CstNodeRef, StaticTokenRepr, SyntaxSchema};
+
+    #[repr(u16)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum TokenKind {
+        KwLet = 0, Ident = 1, Colon = 2, Eq = 3, Semi = 4, Plus = 5,
+        CharLit = 6, Lifetime = 7, Int = 8, Spaces = 9, Error = 10,
+    }
+    #[repr(u16)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum NodeKind {
+        LetStmt = 0, TypeAnn = 1, Expr = 2, BinaryExpr = 3, ErrorNode = 4,
+    }
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[allow(dead_code)]
+    enum LexMode { Normal = 0, TypePos = 1 }
+    #[derive(Clone, Copy, Debug)]
+    struct MiniRustSchema;
+    impl SyntaxSchema for MiniRustSchema {
+        type Token = TokenKind;
+        type Node = NodeKind;
+        type Mode = LexMode;
+        fn token_from_u16(id: u16) -> Option<Self::Token> {
+            match id {
+                0 => Some(TokenKind::KwLet), 1 => Some(TokenKind::Ident), 2 => Some(TokenKind::Colon),
+                3 => Some(TokenKind::Eq), 4 => Some(TokenKind::Semi), 5 => Some(TokenKind::Plus),
+                6 => Some(TokenKind::CharLit), 7 => Some(TokenKind::Lifetime), 8 => Some(TokenKind::Int),
+                9 => Some(TokenKind::Spaces), 10 => Some(TokenKind::Error), _ => None,
+            }
+        }
+        fn token_to_u16(tok: Self::Token) -> u16 { tok as u16 }
+        fn token_name(tok: Self::Token) -> &'static str {
+            match tok {
+                TokenKind::KwLet => "KwLet", TokenKind::Ident => "Ident", TokenKind::Colon => "Colon",
+                TokenKind::Eq => "Eq", TokenKind::Semi => "Semi", TokenKind::Plus => "Plus",
+                TokenKind::CharLit => "CharLit", TokenKind::Lifetime => "Lifetime", TokenKind::Int => "Int",
+                TokenKind::Spaces => "Spaces", TokenKind::Error => "Error",
+            }
+        }
+        fn token_repr(tok: Self::Token) -> StaticTokenRepr {
+            match tok {
+                TokenKind::KwLet => StaticTokenRepr::Fixed("let"),
+                TokenKind::Colon => StaticTokenRepr::Fixed(":"),
+                TokenKind::Eq => StaticTokenRepr::Fixed("="),
+                TokenKind::Semi => StaticTokenRepr::Fixed(";"),
+                TokenKind::Plus => StaticTokenRepr::Fixed("+"),
+                TokenKind::Spaces => StaticTokenRepr::Repeat(" "),
+                _ => StaticTokenRepr::Dynamic,
+            }
+        }
+        fn error_token() -> Self::Token { TokenKind::Error }
+        fn node_from_u16(id: u16) -> Option<Self::Node> {
+            match id {
+                0 => Some(NodeKind::LetStmt), 1 => Some(NodeKind::TypeAnn), 2 => Some(NodeKind::Expr),
+                3 => Some(NodeKind::BinaryExpr), 4 => Some(NodeKind::ErrorNode), _ => None,
+            }
+        }
+        fn node_to_u16(node: Self::Node) -> u16 { node as u16 }
+        fn node_name(node: Self::Node) -> &'static str {
+            match node {
+                NodeKind::LetStmt => "LetStmt", NodeKind::TypeAnn => "TypeAnn", NodeKind::Expr => "Expr",
+                NodeKind::BinaryExpr => "BinaryExpr", NodeKind::ErrorNode => "ErrorNode",
+            }
+        }
+        fn mode_to_u8(mode: Self::Mode) -> u8 { mode as u8 }
+    }
+
+    struct LetStmt<'a>(CstNodeRef<'a, MiniRustSchema>);
+    impl<'a> AstNode<'a, MiniRustSchema> for LetStmt<'a> {
+        fn can_cast(kind: NodeKind) -> bool { kind == NodeKind::LetStmt }
+        fn cast(node: CstNodeRef<'a, MiniRustSchema>) -> Option<Self> { Self::can_cast(node.kind()).then_some(Self(node)) }
+        fn syntax(&self) -> CstNodeRef<'a, MiniRustSchema> { self.0 }
+    }
+    impl<'a> LetStmt<'a> {
+        fn name(&self) -> Option<String> { self.0.first_token(TokenKind::Ident).map(|t| t.text()) }
+        fn type_ann(&self) -> Option<TypeAnn<'a>> { self.0.first_child_as::<TypeAnn>() }
+        fn expr(&self) -> Option<CstNodeRef<'a, MiniRustSchema>> { self.0.first_child(NodeKind::Expr) }
+    }
+    struct TypeAnn<'a>(CstNodeRef<'a, MiniRustSchema>);
+    impl<'a> AstNode<'a, MiniRustSchema> for TypeAnn<'a> {
+        fn can_cast(kind: NodeKind) -> bool { kind == NodeKind::TypeAnn }
+        fn cast(node: CstNodeRef<'a, MiniRustSchema>) -> Option<Self> { Self::can_cast(node.kind()).then_some(Self(node)) }
+        fn syntax(&self) -> CstNodeRef<'a, MiniRustSchema> { self.0 }
+    }
+    impl<'a> TypeAnn<'a> {
+        fn lifetime(&self) -> Option<String> { self.0.first_token(TokenKind::Lifetime).map(|t| t.text()) }
+        fn ty_name(&self) -> Option<String> { self.0.first_token(TokenKind::Ident).map(|t| t.text()) }
+    }
+    struct BinaryExpr<'a>(CstNodeRef<'a, MiniRustSchema>);
+    impl<'a> AstNode<'a, MiniRustSchema> for BinaryExpr<'a> {
+        fn can_cast(kind: NodeKind) -> bool { kind == NodeKind::BinaryExpr }
+        fn cast(node: CstNodeRef<'a, MiniRustSchema>) -> Option<Self> { Self::can_cast(node.kind()).then_some(Self(node)) }
+        fn syntax(&self) -> CstNodeRef<'a, MiniRustSchema> { self.0 }
+    }
+    impl<'a> BinaryExpr<'a> {
+        fn op(&self) -> Option<String> { self.0.first_token(TokenKind::Plus).map(|t| t.text()) }
+    }
+
+    let frontend = CompiledFrontend::<MiniRustSchema>::from_bytes(tlx2, tpx1).expect("load AOT frontend");
+    let tree = frontend.parse(sample, LexMode::Normal).expect("parse typed CST");
+    assert!(tree.errors().is_empty(), "errors: {:?}", tree.errors());
+    assert_eq!(tree.reconstruct(), sample);
+    assert_eq!(tree.root().trimmed_range(), (2, (sample.len() - 2) as u32));
+    assert_eq!(tree.render(), *w_rendered);
+    let stmt = tree.root().cast::<LetStmt>().expect("cast LetStmt");
+    assert_eq!(stmt.name().as_deref(), Some("x"));
+    let ta = stmt.type_ann().expect("TypeAnn");
+    assert_eq!(ta.lifetime().as_deref(), Some("'a"));
+    assert_eq!(ta.ty_name().as_deref(), Some("Foo"));
+    let bin = stmt.expr().expect("Expr").first_child_as::<BinaryExpr>().expect("BinaryExpr");
+    assert_eq!(bin.op().as_deref(), Some("+"));
+}

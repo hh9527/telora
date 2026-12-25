@@ -13,6 +13,8 @@ native pack_parser_table: Fn(Int, Int, Array(Int), Array(Int), Array(Int), Array
 # parse_source(lexer_table, parser_table, src, init_mode, error_kind)
 #   -> (events[(kind, payload)], tokens[(kind_id, len)], dynamic_texts, errors[(tok_pos, expected, actual)])
 native parse_source: Fn(Bytes, Bytes, String, Int, Int) -> (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)));
+# bytes_to_hex(bytes) -> lowercase hex String (zero host imports, JSON-safe AOT export)
+native bytes_to_hex: Fn(Bytes) -> String;
 
 # ============================================================================
 # Declarative Combinator AST (integer rule/tok/mode IDs for zero-generic tables)
@@ -686,10 +688,471 @@ def first_token_text: Fn(CstTree, CstNode, Int) -> Option(String) = fn(tree, nd,
     }
 };
 
+# ============================================================================
+# Named Grammar Builder (Zero Magic Numbers) & AOT Rust Bindings Generator
+# ============================================================================
+
+type NamedAction = enum {
+    Stay,
+    Switch(String),
+    Push(String),
+    Pop,
+    IncParam,
+    DecOrPop(String),
+    PushWithLen((String, Int)),
+    PopIfLenGe((Int, String)),
+};
+
+type NamedLexRule = struct {
+    mode: String,
+    token: String,
+    pattern: lex::Re,
+    skip: Bool,
+    keep_span: Bool,
+    action: NamedAction,
+};
+
+type NamedPrefixRule = struct { bp: Int, op_tok: String, node_name: String };
+type NamedInfixRule = struct { bp: Int, right_assoc: Bool, op_tok: String, node_name: String };
+type NamedPostfixRule = struct { bp: Int, pat: NamedPat, node_name: String };
+
+type NamedPrattSpec = struct {
+    atom: NamedPat,
+    prefix: Array(NamedPrefixRule),
+    infix: Array(NamedInfixRule),
+    postfix: Array(NamedPostfixRule),
+};
+
+type NamedPat = enum {
+    Tok(String),
+    Expect(String),
+    Ref(String),
+    Node((String, NamedPat)),
+    Seq(Array(NamedPat)),
+    Choice(Array(NamedPat)),
+    Opt(NamedPat),
+    Many(NamedPat),
+    SepBy((NamedPat, String, Bool)),
+    Delimited((String, NamedPat, String)),
+    Pratt(NamedPrattSpec),
+    RecoverUntil((NamedPat, Array(String))),
+    WithMode((String, NamedPat)),
+};
+
+type NamedRuleDef = struct { name: String, pat: NamedPat };
+
+type GrammarSpec = struct {
+    name: String,
+    modes: Array(String),
+    tokens: Array(String),
+    error_token: String,
+    trivia: Array(String),
+    nodes: Array(String),
+    root_node: String,
+    error_node: String,
+    lex_rules: Array(NamedLexRule),
+    parser_rules: Array(NamedRuleDef),
+};
+
+type CompiledGrammar = struct {
+    name: String,
+    modes: Array(String),
+    tokens: Array(String),
+    nodes: Array(String),
+    trivia_tokens: Array(String),
+    root_node: String,
+    error_node: String,
+    error_token: String,
+    lexer: lex::Lexer(Int),
+    parser: CompiledParser,
+};
+
+# Named action constructors
+def act_stay: NamedAction = NamedAction::Stay;
+def act_switch: Fn(String) -> NamedAction = fn(m) { NamedAction::Switch(m) };
+def act_push: Fn(String) -> NamedAction = fn(m) { NamedAction::Push(m) };
+def act_pop: NamedAction = NamedAction::Pop;
+def act_inc_param: NamedAction = NamedAction::IncParam;
+def act_dec_or_pop: Fn(String) -> NamedAction = fn(alt_tok) { NamedAction::DecOrPop(alt_tok) };
+def act_push_with_len: Fn(String, Int) -> NamedAction = fn(m, delta) { NamedAction::PushWithLen((m, delta)) };
+def act_pop_if_len_ge: Fn(Int, String) -> NamedAction = fn(delta, alt_tok) { NamedAction::PopIfLenGe((delta, alt_tok)) };
+
+# Named lexer rule constructors
+def lex_rule: Fn(String, lex::Re) -> NamedLexRule = fn(token, pattern) {
+    { mode: "", token: token, pattern: pattern, skip: False, keep_span: False, action: NamedAction::Stay }
+};
+def lex_rule_in: Fn(String, String, lex::Re) -> NamedLexRule = fn(mode, token, pattern) {
+    { mode: mode, token: token, pattern: pattern, skip: False, keep_span: False, action: NamedAction::Stay }
+};
+def lex_rule_action: Fn(String, String, lex::Re, NamedAction) -> NamedLexRule = fn(mode, token, pattern, action) {
+    { mode: mode, token: token, pattern: pattern, skip: False, keep_span: False, action: action }
+};
+def lex_rule_keep: Fn(String, String, lex::Re, NamedAction) -> NamedLexRule = fn(mode, token, pattern, action) {
+    { mode: mode, token: token, pattern: pattern, skip: False, keep_span: True, action: action }
+};
+def lex_skip: Fn(String, lex::Re) -> NamedLexRule = fn(mode, pattern) {
+    { mode: mode, token: "", pattern: pattern, skip: True, keep_span: False, action: NamedAction::Stay }
+};
+def lex_skip_action: Fn(String, lex::Re, NamedAction) -> NamedLexRule = fn(mode, pattern, action) {
+    { mode: mode, token: "", pattern: pattern, skip: True, keep_span: False, action: action }
+};
+
+# Named parser combinator constructors
+def n_tok: Fn(String) -> NamedPat = fn(t) { NamedPat::Tok(t) };
+def n_expect: Fn(String) -> NamedPat = fn(t) { NamedPat::Expect(t) };
+def n_ref: Fn(String) -> NamedPat = fn(r) { NamedPat::Ref(r) };
+def n_node: Fn(String, NamedPat) -> NamedPat = fn(r, p) { NamedPat::Node((r, p)) };
+def n_seq: Fn(Array(NamedPat)) -> NamedPat = fn(ps) { NamedPat::Seq(ps) };
+def n_choice: Fn(Array(NamedPat)) -> NamedPat = fn(ps) { NamedPat::Choice(ps) };
+def n_opt: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Opt(p) };
+def n_many: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Many(p) };
+def n_sep_by: Fn(NamedPat, String, Bool) -> NamedPat = fn(elem, sep, allow_trailing) {
+    NamedPat::SepBy((elem, sep, allow_trailing))
+};
+def n_delimited: Fn(String, NamedPat, String) -> NamedPat = fn(open, inner, close) {
+    NamedPat::Delimited((open, inner, close))
+};
+def n_pratt: Fn(NamedPrattSpec) -> NamedPat = fn(spec) { NamedPat::Pratt(spec) };
+def n_recover_until: Fn(NamedPat, Array(String)) -> NamedPat = fn(p, sync) { NamedPat::RecoverUntil((p, sync)) };
+def n_with_mode: Fn(String, NamedPat) -> NamedPat = fn(mode, p) { NamedPat::WithMode((mode, p)) };
+def n_prefix: Fn(Int, String, String) -> NamedPrefixRule = fn(bp, op_tok, node_name) {
+    { bp: bp, op_tok: op_tok, node_name: node_name }
+};
+def n_infix_left: Fn(Int, String, String) -> NamedInfixRule = fn(bp, op_tok, node_name) {
+    { bp: bp, right_assoc: False, op_tok: op_tok, node_name: node_name }
+};
+def n_infix_right: Fn(Int, String, String) -> NamedInfixRule = fn(bp, op_tok, node_name) {
+    { bp: bp, right_assoc: True, op_tok: op_tok, node_name: node_name }
+};
+def n_postfix: Fn(Int, NamedPat, String) -> NamedPostfixRule = fn(bp, pat, node_name) {
+    { bp: bp, pat: pat, node_name: node_name }
+};
+def n_rule: Fn(String, NamedPat) -> NamedRuleDef = fn(name, pat) {
+    { name: name, pat: pat }
+};
+
+def find_name_idx: Fn(Array(String), String) -> Option(Int) = fn(names, target) {
+    match array::find(array::enumerate(names), fn(p) { p.1 == target }) {
+        Some(p) => Some(p.0),
+        None => None,
+    }
+};
+
+def require_name_idx: Fn(String, Array(String), String) -> Int = fn(label, names, target) {
+    match find_name_idx(names, target) {
+        Some(id) => id,
+        None => fail!(fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), "unknown "), label), fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), " name: "), target))))),
+    }
+};
+
+def check_unique_names: Fn(String, Array(String)) -> Unit = fn(label, names) {
+    let _ = array::fold(names, [].ty!(Array(String)), fn(seen, nm) {
+        if array::any(seen, fn(s) { s == nm }) {
+            fail!(fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), "duplicate "), label), fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), " name: "), nm)))))
+        } else {
+            array::push(seen, nm)
+        }
+    });
+    ()
+};
+
+def lower_named_action: Fn(Array(String), Array(String), NamedAction) -> lex::Action =
+    fn(modes, tokens, act) {
+        match act {
+            NamedAction::Stay => lex::Action::Stay,
+            NamedAction::Switch(m) => lex::Action::Switch(require_name_idx("mode", modes, m)),
+            NamedAction::Push(m) => lex::Action::Push(require_name_idx("mode", modes, m)),
+            NamedAction::Pop => lex::Action::Pop,
+            NamedAction::IncParam => lex::Action::IncParam,
+            NamedAction::DecOrPop(alt_t) => lex::Action::DecOrPop(require_name_idx("token", tokens, alt_t)),
+            NamedAction::PushWithLen((m, delta)) => lex::Action::PushWithLen((require_name_idx("mode", modes, m), delta)),
+            NamedAction::PopIfLenGe((delta, alt_t)) => lex::Action::PopIfLenGe((delta, require_name_idx("token", tokens, alt_t))),
+        }
+    };
+
+def lower_named_pat: Fn(Array(String), Array(String), Array(String), NamedPat) -> Pat =
+    fn(modes, tokens, nodes, np) {
+        match np {
+            NamedPat::Tok(t) => tok(require_name_idx("token", tokens, t)),
+            NamedPat::Expect(t) => expect(require_name_idx("token", tokens, t)),
+            NamedPat::Ref(r) => ref(require_name_idx("node", nodes, r)),
+            NamedPat::Node((r, inner)) => node(require_name_idx("node", nodes, r), lower_named_pat(modes, tokens, nodes, inner)),
+            NamedPat::Seq(ps) => seq(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, p) })),
+            NamedPat::Choice(ps) => choice(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, p) })),
+            NamedPat::Opt(inner) => opt(lower_named_pat(modes, tokens, nodes, inner)),
+            NamedPat::Many(inner) => many(lower_named_pat(modes, tokens, nodes, inner)),
+            NamedPat::SepBy((elem, sep, allow_trailing)) => sep_by(
+                lower_named_pat(modes, tokens, nodes, elem),
+                require_name_idx("token", tokens, sep),
+                allow_trailing,
+            ),
+            NamedPat::Delimited((open, inner, close)) => delimited(
+                require_name_idx("token", tokens, open),
+                lower_named_pat(modes, tokens, nodes, inner),
+                require_name_idx("token", tokens, close),
+            ),
+            NamedPat::Pratt(spec) => pratt({
+                atom: lower_named_pat(modes, tokens, nodes, spec.atom),
+                prefix: array::map(spec.prefix, fn(pr) {
+                    prefix(pr.bp, require_name_idx("token", tokens, pr.op_tok), require_name_idx("node", nodes, pr.node_name))
+                }),
+                infix: array::map(spec.infix, fn(inf) {
+                    {
+                        bp: inf.bp,
+                        right_assoc: inf.right_assoc,
+                        op_tok: require_name_idx("token", tokens, inf.op_tok),
+                        node_rule: require_name_idx("node", nodes, inf.node_name),
+                    }
+                }),
+                postfix: array::map(spec.postfix, fn(pf) {
+                    postfix(pf.bp, lower_named_pat(modes, tokens, nodes, pf.pat), require_name_idx("node", nodes, pf.node_name))
+                }),
+            }),
+            NamedPat::RecoverUntil((inner, sync)) => recover_until(
+                lower_named_pat(modes, tokens, nodes, inner),
+                array::map(sync, fn(t) { require_name_idx("token", tokens, t) }),
+            ),
+            NamedPat::WithMode((m, inner)) => with_mode(
+                require_name_idx("mode", modes, m),
+                lower_named_pat(modes, tokens, nodes, inner),
+            ),
+        }
+    };
+
+def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
+    let modes = if array::length(spec.modes) == 0 { ["Normal"] } else { spec.modes };
+    if array::length(spec.tokens) == 0 {
+        fail!("grammar spec requires at least one token")
+    } else if array::length(spec.nodes) == 0 {
+        fail!("grammar spec requires at least one node")
+    } else {
+        check_unique_names("mode", modes);
+        check_unique_names("token", spec.tokens);
+        check_unique_names("node", spec.nodes);
+        let err_tok_id = require_name_idx("token", spec.tokens, spec.error_token);
+        let root_id = require_name_idx("node", spec.nodes, spec.root_node);
+        let err_node_id = require_name_idx("node", spec.nodes, spec.error_node);
+        let trivia_ids = array::map(spec.trivia, fn(t) { require_name_idx("token", spec.tokens, t) });
+        let lowered_lex = array::map(spec.lex_rules, fn(lr) {
+            let mid = if lr.mode == "" { 0 } else { require_name_idx("mode", modes, lr.mode) };
+            let kid = if lr.skip { 0 } else { require_name_idx("token", spec.tokens, lr.token) };
+            let act = lower_named_action(modes, spec.tokens, lr.action);
+            {
+                mode: mid,
+                kind_id: kid,
+                pattern: lr.pattern,
+                skip: lr.skip,
+                keep_span: lr.keep_span,
+                action: act,
+            }
+        });
+        let lowered_par = array::map(spec.parser_rules, fn(rd) {
+            define_rule(
+                require_name_idx("node", spec.nodes, rd.name),
+                lower_named_pat(modes, spec.tokens, spec.nodes, rd.pat),
+            )
+        });
+        let lx = lex::compile(array::length(spec.tokens), lowered_lex, fn(id) { id }, err_tok_id);
+        let cp = compile(array::length(spec.tokens), array::length(spec.nodes), root_id, err_node_id, trivia_ids, lowered_par);
+        {
+            name: spec.name,
+            modes: modes,
+            tokens: spec.tokens,
+            nodes: spec.nodes,
+            trivia_tokens: spec.trivia,
+            root_node: spec.root_node,
+            error_node: spec.error_node,
+            error_token: spec.error_token,
+            lexer: lx,
+            parser: cp,
+        }
+    }
+};
+
+# Named ID lookups & CST query helpers on CompiledGrammar
+def try_tok_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.tokens, name) };
+def tok_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("token", g.tokens, name) };
+def try_node_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.nodes, name) };
+def node_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("node", g.nodes, name) };
+def try_mode_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.modes, name) };
+def mode_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("mode", g.modes, name) };
+
+def token_name: Fn(CompiledGrammar, Int) -> String = fn(g, id) {
+    match array::get(g.tokens, id) {
+        Some(n) => n,
+        None => g.error_token,
+    }
+};
+
+def node_name: Fn(CompiledGrammar, Int) -> String = fn(g, id) {
+    match array::get(g.nodes, id) {
+        Some(n) => n,
+        None => g.error_node,
+    }
+};
+
+def node_kind_name: Fn(CompiledGrammar, CstNode) -> String = fn(g, nd) { node_name(g, nd.kind) };
+def tok_kind_name: Fn(CompiledGrammar, CstToken) -> String = fn(g, tk) { token_name(g, tk.kind) };
+
+def parse_grammar_output: Fn(CompiledGrammar, String) -> ParseOutput = fn(g, src) {
+    parse_with_lexer(g.lexer, g.parser, src)
+};
+
+def parse_grammar: Fn(CompiledGrammar, String) -> CstTree = fn(g, src) {
+    let out = parse_grammar_output(g, src);
+    build_tree(g.lexer, g.parser, out)
+};
+
+def child_nodes_named: Fn(CompiledGrammar, CstNode, String) -> Array(CstNode) = fn(g, nd, name) {
+    child_nodes_of(nd, node_id(g, name))
+};
+
+def first_child_named: Fn(CompiledGrammar, CstNode, String) -> Option(CstNode) = fn(g, nd, name) {
+    first_child_node(nd, node_id(g, name))
+};
+
+def first_token_of_named: Fn(CompiledGrammar, CstTree, CstNode, String) -> Option(Int) = fn(g, tree, nd, name) {
+    first_token_of(tree, nd, tok_id(g, name))
+};
+
+def first_token_text_named: Fn(CompiledGrammar, CstTree, CstNode, String) -> Option(String) = fn(g, tree, nd, name) {
+    first_token_text(tree, nd, tok_id(g, name))
+};
+
+def render_grammar_events: Fn(CompiledGrammar, ParseOutput) -> String = fn(g, out) {
+    render_events(
+        out.events,
+        out.tokens,
+        out.dynamic_texts,
+        g.lexer.reprs,
+        fn(id) { node_name(g, id) },
+        fn(id) { token_name(g, id) },
+    )
+};
+
+def grammar_tlx2: Fn(CompiledGrammar) -> Bytes = fn(g) { lex::table_bytes(g.lexer) };
+def grammar_tpx1: Fn(CompiledGrammar) -> Bytes = fn(g) { table_bytes(g.parser) };
+def grammar_tlx2_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tlx2(g)) };
+def grammar_tpx1_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tpx1(g)) };
+
+def write_rs_repr: Fn(fmt::Fmt, lex::TokenRepr) -> fmt::Fmt = fn(f, rp) {
+    match rp {
+        lex::TokenRepr::Fixed(s) =>
+            fmt::write_str(fmt::encode_json_string(fmt::write_str(f, "telora_core::cst::StaticTokenRepr::Fixed("), s), ")"),
+        lex::TokenRepr::Repeat(u) =>
+            fmt::write_str(fmt::encode_json_string(fmt::write_str(f, "telora_core::cst::StaticTokenRepr::Repeat("), u), ")"),
+        lex::TokenRepr::AffixRepeat((pre, fill, suf)) => {
+            let f1 = fmt::write_str(fmt::encode_json_string(fmt::write_str(f, "telora_core::cst::StaticTokenRepr::AffixRepeat("), pre), ", ");
+            let f2 = fmt::write_str(fmt::encode_json_string(f1, fill), ", ");
+            fmt::write_str(fmt::encode_json_string(f2, suf), ")")
+        },
+        lex::TokenRepr::Dynamic => fmt::write_str(f, "telora_core::cst::StaticTokenRepr::Dynamic"),
+    }
+};
+
+def emit_rust_bindings: Fn(CompiledGrammar, String, String, String) -> String =
+    fn(g, schema_name, tlx2_path, tpx1_path) {
+        let f0 = fmt::write_str(fmt::empty(), "// Generated by Telora std::parser::emit_rust_bindings — do not edit by hand.\n");
+        let f1 = fmt::write_str(fmt::write_str(fmt::write_str(f0, "// Grammar: "), g.name), "\n\n");
+
+        # TokenKind
+        let ft0 = fmt::write_str(f1, "#[repr(u16)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum TokenKind {\n");
+        let ft = fmt::write_str(
+            array::fold(array::enumerate(g.tokens), ft0, fn(acc, p) {
+                fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), p.1), " = "), p.0), ",\n")
+            }),
+            "}\n\n",
+        );
+
+        # NodeKind
+        let fn0 = fmt::write_str(ft, "#[repr(u16)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum NodeKind {\n");
+        let fn_end = fmt::write_str(
+            array::fold(array::enumerate(g.nodes), fn0, fn(acc, p) {
+                fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), p.1), " = "), p.0), ",\n")
+            }),
+            "}\n\n",
+        );
+
+        # LexMode
+        let fm0 = fmt::write_str(fn_end, "#[repr(u8)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum LexMode {\n");
+        let fm_end = fmt::write_str(
+            array::fold(array::enumerate(g.modes), fm0, fn(acc, p) {
+                fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), p.1), " = "), p.0), ",\n")
+            }),
+            "}\n\n",
+        );
+
+        # Schema struct & impl
+        let fs0 = fmt::write_str(fmt::write_str(fm_end, "#[derive(Clone, Copy, Debug, Default)]\npub struct "), schema_name);
+        let fs1 = fmt::write_str(fmt::write_str(fmt::write_str(fs0, ";\n\nimpl telora_core::cst::SyntaxSchema for "), schema_name), " {\n");
+        let fs2 = fmt::write_str(fs1, "    type Token = TokenKind;\n    type Node = NodeKind;\n    type Mode = LexMode;\n\n");
+
+        let fs3 = fmt::write_str(fs2, "    fn token_from_u16(id: u16) -> Option<Self::Token> {\n        match id {\n");
+        let fs4 = fmt::write_str(
+            array::fold(array::enumerate(g.tokens), fs3, fn(acc, p) {
+                fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_int(fmt::write_str(acc, "            "), p.0), " => Some(TokenKind::"), p.1), "),\n")
+            }),
+            "            _ => None,\n        }\n    }\n\n",
+        );
+        let fs5 = fmt::write_str(fs4, "    fn token_to_u16(tok: Self::Token) -> u16 { tok as u16 }\n\n");
+
+        let fs6 = fmt::write_str(fs5, "    fn token_name(tok: Self::Token) -> &'static str {\n        match tok {\n");
+        let fs7 = fmt::write_str(
+            array::fold(g.tokens, fs6, fn(acc, nm) {
+                fmt::write_str(fmt::encode_json_string(fmt::write_str(fmt::write_str(fmt::write_str(acc, "            TokenKind::"), nm), " => "), nm), ",\n")
+            }),
+            "        }\n    }\n\n",
+        );
+
+        let fs8 = fmt::write_str(fs7, "    fn token_repr(tok: Self::Token) -> telora_core::cst::StaticTokenRepr {\n        match tok {\n");
+        let fs9 = fmt::write_str(
+            array::fold(array::enumerate(g.tokens), fs8, fn(acc, p) {
+                let rp = match array::get(g.lexer.reprs, p.0) {
+                    Some(r) => r,
+                    None => lex::TokenRepr::Dynamic,
+                };
+                fmt::write_str(write_rs_repr(fmt::write_str(fmt::write_str(fmt::write_str(acc, "            TokenKind::"), p.1), " => "), rp), ",\n")
+            }),
+            "        }\n    }\n\n",
+        );
+
+        let fs10 = fmt::write_str(fmt::write_str(fmt::write_str(fs9, "    fn error_token() -> Self::Token { TokenKind::"), g.error_token), " }\n\n");
+
+        let fs11 = fmt::write_str(fs10, "    fn node_from_u16(id: u16) -> Option<Self::Node> {\n        match id {\n");
+        let fs12 = fmt::write_str(
+            array::fold(array::enumerate(g.nodes), fs11, fn(acc, p) {
+                fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_int(fmt::write_str(acc, "            "), p.0), " => Some(NodeKind::"), p.1), "),\n")
+            }),
+            "            _ => None,\n        }\n    }\n\n",
+        );
+        let fs13 = fmt::write_str(fs12, "    fn node_to_u16(node: Self::Node) -> u16 { node as u16 }\n\n");
+
+        let fs14 = fmt::write_str(fs13, "    fn node_name(node: Self::Node) -> &'static str {\n        match node {\n");
+        let fs15 = fmt::write_str(
+            array::fold(g.nodes, fs14, fn(acc, nm) {
+                fmt::write_str(fmt::encode_json_string(fmt::write_str(fmt::write_str(fmt::write_str(acc, "            NodeKind::"), nm), " => "), nm), ",\n")
+            }),
+            "        }\n    }\n\n",
+        );
+        let fs16 = fmt::write_str(fs15, "    fn mode_to_u8(mode: Self::Mode) -> u8 { mode as u8 }\n}\n");
+
+        let out_fmt = if tlx2_path != "" && tpx1_path != "" {
+            let fi1 = fmt::write_str(fmt::encode_json_string(fmt::write_str(fs16, "\npub const TLX2_BYTES: &[u8] = include_bytes!("), tlx2_path), ");\n");
+            let fi2 = fmt::write_str(fmt::encode_json_string(fmt::write_str(fi1, "pub const TPX1_BYTES: &[u8] = include_bytes!("), tpx1_path), ");\n\n");
+            let fi3 = fmt::write_str(fmt::write_str(fi2, "pub fn compiled_frontend() -> Result<telora_core::cst::CompiledFrontend<"), schema_name);
+            fmt::write_str(fmt::write_str(fi3, ">, String> {\n    telora_core::cst::CompiledFrontend::<"), fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), schema_name), ">::from_bytes(TLX2_BYTES, TPX1_BYTES)\n}\n")))
+        } else {
+            fs16
+        };
+        fmt::render(out_fmt)
+    };
+
 pub use self::{
     PrefixRule, InfixRule, PostfixRule, PrattSpec, Pat, RuleDef,
     CompiledParser, ParseOutput,
     CstToken, CstNode, CstChild, CstTree,
+    NamedAction, NamedLexRule, NamedPrefixRule, NamedInfixRule, NamedPostfixRule,
+    NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, CompiledGrammar,
     tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
     pratt, recover_until, with_mode, prefix, infix_left, infix_right, postfix,
     define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
@@ -697,6 +1160,17 @@ pub use self::{
     all_token_indices_raw, all_token_indices, node_text, node_trimmed_span,
     node_elements, child_nodes, child_nodes_of, first_child_node,
     child_token_indices, first_token_of, first_token_text,
+    act_stay, act_switch, act_push, act_pop, act_inc_param, act_dec_or_pop,
+    act_push_with_len, act_pop_if_len_ge,
+    lex_rule, lex_rule_in, lex_rule_action, lex_rule_keep, lex_skip, lex_skip_action,
+    n_tok, n_expect, n_ref, n_node, n_seq, n_choice, n_opt, n_many, n_sep_by,
+    n_delimited, n_pratt, n_recover_until, n_with_mode, n_prefix, n_infix_left,
+    n_infix_right, n_postfix, n_rule, compile_grammar,
+    try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id,
+    token_name, node_name, node_kind_name, tok_kind_name,
+    parse_grammar_output, parse_grammar, child_nodes_named, first_child_named,
+    first_token_of_named, first_token_text_named, render_grammar_events,
+    grammar_tlx2, grammar_tpx1, grammar_tlx2_hex, grammar_tpx1_hex, emit_rust_bindings,
     reconstruct_from_events, render_events,
-    pack_parser_table, parse_source,
+    pack_parser_table, parse_source, bytes_to_hex,
 };
