@@ -355,7 +355,6 @@ let s = b.map_to@[String](fn(n) { `v=\{n}` }).get(); # "v=20"
 `Unchecked(T)` 为具名字段 struct T 提供独立的候选值类型，保留 T 的字段类型
 和泛型参数。候选值可读取字段；需要 T 的上下文将候选值完成构造为 T。
 重复应用保持同一类型：`Unchecked(Unchecked(T))` 等于 `Unchecked(T)`。
-Dyn 保留候选值身份，不能把它直接投影成 T 或另一具名 struct 的候选值。
 
 ```telora
 type Point = struct {x: Int, y: Int};
@@ -500,7 +499,7 @@ let value = some(7);
 身份。已经产生的 Dict 或另一个声明类型的值，不能只因结构相同而在后续标注、
 参数或返回值边界被重新标记；应在字面量的产生点给出声明契约。
 
-静态标注与 codec 解码是不同边界（早期运行期 `std::dyn` 已移除）：
+静态标注与 codec 解码是不同边界：
 
 ```telora
 let empty = [].ty!(Array(Int));
@@ -617,7 +616,7 @@ Sink 的具体类型为 `sink::Sink(A, R, P)`，描述输入、结果与处理�
 应核对诊断和失败行为。需要多处复用结果时，可在分叉处物化并共享 Array，
 也可显式组合消费者；分别终结同一 Seq 会重复计算。
 
-Seq/Sink 是普通 struct，支持对应的反射和 Dyn 机制；codec 按实际字段处理。
+Seq/Sink 是普通 struct；codec 按实际字段处理。
 只有数据字段的 Array 源可编码往返，含函数回调的 plan 沿用 Function 无 JSON
 codec 的失败规则。服务状态可保存 plan，源和捕获按普通对象图保活及快照恢复。
 流水线的局部状态、输出缓冲、回调执行均受 Guest 内存和 fuel 限制。
@@ -798,8 +797,7 @@ canonical member index 和 property TypeId 安全存取。当前 JSON API 在类
 
 ### 编译期元编程（`std::meta`）
 
-早期运行期反射接口 `std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`
-以及 `interpreter!` 已从语言中移除。当前的扩展与类型派生统一在编译期 Stage 0 通过 `std::meta` 完成：
+编译期扩展与类型派生统一通过 Stage 0 `std::meta` 完成：
 
 - `@meta::auto_impl("crate/mod:fn")`：为具名类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
 - `@meta::auto_inherent("crate/mod:fn")`：复用 `trait` 作为 `@meta::attr` 词表宿主（可单独使用或与 `@meta::auto_impl` 共存），在 Pre-Seal 阶段按类型字段/注解动态生成目标类型自身的固有 `impl`（支持 `Self`、约束头 `impl(A: Bound)` 与方法级泛型 `for(...)`，严格遵守 RFC 0327 一致性与零劫持规则）：
@@ -988,8 +986,7 @@ type Val = enum {
 ```
 
 若应用要求本身必须携带二进制数据，把它记录为当前模型无法覆盖的边界，不自行
-选择 Base64、tagged object 或其他协议。不要用 String 假装 Bytes，也不要通过手写
-JSON 或 `Dyn` 绕过该限制。Array 元素、enum payload 和根 Bytes 同样没有
+选择 Base64、tagged object 或其他协议。不要用 String 假装 Bytes，也不要通过手写 JSON 绕过该限制。Array 元素、enum payload 和根 Bytes 同样没有
 隐式表示。
 
 ### 泛型函数和外围类型参数
@@ -1035,12 +1032,12 @@ Unicode scalar `\u{...}`；反斜杠后的连续 Unicode 空白被忽略，包�
 SQL 模板等包含大量反斜杠的文本优先使用 raw String，并按需增加 `#` delimiter。
 
 每个插值表达式都必须实现 `std/fmt::Display`；String、Int、Float 的实现
-由标准能力提供。编译器静态选择 implementation，并把插值降低为对应方法调用。`Dyn` 必须先显式投影，插值处需要已确定的类型及其 Display 实现。Bool 和其他
+由标准能力提供。编译器静态选择 implementation，并把插值降低为对应方法调用。插值处需要已确定的类型及其 Display 实现。Bool 和其他
 具名 enum 不会因运行时使用 Atom 表示而自动获得 `Display`。Float 使用有限
 binary64 的稳定文本表示：最短、可往返、不受
 locale 影响；`3.0` 显示为 `3`，`-0.0` 显示为 `-0`，原始小数或指数拼写不会保留。
 
-没有 `Display` implementation 的 Enum、Struct、Array、Dict、Tuple、Dyn 或用户值
+没有 `Display` implementation 的 Enum、Struct、Array、Dict、Tuple 或用户值
 不能插值。enum 值可以先通过 `match` 得到明确文本；Array/Dict
 也可以显式 `array::map` 后使用 `string::join`。不要为了展示而把 Query binding 插入
 SQL；仍应保持 `{ sql, bindings }` 的参数绑定边界。

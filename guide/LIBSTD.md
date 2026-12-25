@@ -83,8 +83,6 @@ type Endpoint = struct {host: String, port: Int};
 - `std/yaml`：把 YAML 文本解析为 Value。
 - `std/toml`：把 TOML 文本解析为 Value。
 
-早期实验的 `std::json::schema` 已删除；JSON 文本处理与 codec 不受影响。
-
 `Value` 是 source、服务和 JSON 共享的数据边界。`ScalarValue` 的 untagged codec
 把 `ScalarValue::None`、`ScalarValue::Bool(...)`、`ScalarValue::Int(...)`、
 `ScalarValue::Float(...)`、`ScalarValue::String(...)` 分别编码为普通
@@ -102,7 +100,7 @@ JSON 文本（跳过中间 `Value` 构造；`json::stringify(codec::encode(value
 - `std/build`：封闭构建期计算接口（当前 WasmGC 运行时 `--staged` 暂缓）。
 - `std/eq`：提供相等比较能力；普通代码使用 `==`，两侧须具有同一静态类型。
 
-早期运行期反射模块 `std/type_desc`、`std/type_property`、`std/dyn` 与 `std/type_memorizer` 已移除；类型观察与派生统一在编译期 Stage 0 通过 `std/meta` 完成。
+编译期类型观察与代码派生统一通过 Stage 0 `std/meta` 协议完成。
 
 ## 服务与传输协议
 
