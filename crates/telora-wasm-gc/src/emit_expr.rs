@@ -1108,7 +1108,11 @@ impl Emitter<'_> {
             }
         }
         if ftypes.is_empty() && vals.is_empty() {
-            return self.scalar_unit(node);
+            if self.mir.types[ty.index()].constructor == T::Tuple {
+                return self.scalar_unit(node);
+            }
+            self.emit(I::Unreachable);
+            return Ok(self.local_val(ty));
         }
         if vals.len() != ftypes.len() {
             return Err("WasmGC: tuple arity mismatch".into());

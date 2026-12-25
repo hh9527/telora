@@ -927,11 +927,21 @@ pub(crate) fn is_unboxed_def_eligible(
         }
     }
     // Check body safety: no Return/Debug/Quote, no local generics, no nested closure
-    // or Raise subject referencing unboxed param symbols.
+    // or Raise subject referencing unboxed param symbols. Also skip pure forwarding
+    // wrappers so boxed return values preserve the callee's production origin.
     let mut stack = vec![body];
+    let mut has_unboxed_work = false;
     while let Some(cur) = stack.pop() {
         let h = &mir.hir[cur.index()];
         match h.kind {
+            HirKind::Binary(_)
+            | HirKind::Unary(_)
+            | HirKind::If
+            | HirKind::IfLet
+            | HirKind::Match
+            | HirKind::Int(_) => {
+                has_unboxed_work = true;
+            }
             HirKind::Return | HirKind::Debug { .. } | HirKind::Quote => return None,
             HirKind::Closure => {
                 let mut inner = vec![cur];
@@ -980,6 +990,9 @@ pub(crate) fn is_unboxed_def_eligible(
         for e in &h.children {
             stack.push(e.node);
         }
+    }
+    if !has_unboxed_work {
+        return None;
     }
     // Ensure native_identity isn't misclassified
     let _ = native_identity(mir, clo_node);
