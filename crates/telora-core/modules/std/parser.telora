@@ -55,6 +55,7 @@ type CompiledParser = struct {
     tok_count: Int,
     node_count: Int,
     pool_len: Int,
+    trivia_flags: Array(Int),
 };
 
 type ParseOutput = struct {
@@ -335,6 +336,7 @@ def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParse
                 tok_count: tok_count,
                 node_count: node_count,
                 pool_len: pool_len,
+                trivia_flags: trivia_flags,
             }
         }
     };
@@ -414,12 +416,287 @@ def render_events: Fn(Array((Int, Int)), Array((Int, Int)), Array(String), Array
         fmt::render(res.0)
     };
 
+# ============================================================================
+# Pure-Data Lossless CstTree View & Query Helpers
+# ============================================================================
+
+type CstToken = struct {
+    kind: Int,
+    start: Int,
+    end: Int,
+    dyn_idx: Int,
+};
+
+type CstNode = struct {
+    kind: Int,
+    start: Int,
+    end: Int,
+    children: Array(CstChild),
+};
+
+type CstChild = enum {
+    Node(CstNode),
+    Token(Int),
+};
+
+type CstTree = struct {
+    root: CstNode,
+    tokens: Array(CstToken),
+    dynamic_texts: Array(String),
+    reprs: Array(lex::TokenRepr),
+    trivia_flags: Array(Int),
+    errors: Array((Int, Int, Int)),
+};
+
+type BuildStack = enum {
+    Empty,
+    Frame((Int, Int, Array(CstChild), BuildStack)),
+};
+
+def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree =
+    fn(lx, cp, out) {
+        let built_toks = array::fold(out.tokens, ([].ty!(Array(CstToken)), 0, 0), fn(acc, pair) {
+            let kid = pair.0;
+            let tlen = pair.1;
+            let off = acc.1;
+            let di = acc.2;
+            let is_dyn = match array::get(lx.reprs, kid) {
+                Some(lex::TokenRepr::Fixed(_)) => False,
+                Some(lex::TokenRepr::Repeat(_)) => False,
+                Some(lex::TokenRepr::AffixRepeat(_)) => False,
+                _ => True,
+            };
+            let tok_dyn = if is_dyn { di } else { -1 };
+            let next_di = if is_dyn { di + 1 } else { di };
+            let next_off = off + tlen;
+            let tok: CstToken = { kind: kid, start: off, end: next_off, dyn_idx: tok_dyn };
+            (array::push(acc.0, tok), next_off, next_di)
+        });
+        let cst_tokens = built_toks.0;
+        let ev_state = array::fold(
+            out.events,
+            (BuildStack::Empty, [].ty!(Array(CstNode)), 0),
+            fn(acc, ev) {
+                let stack = acc.0;
+                let roots = acc.1;
+                let cur_off = acc.2;
+                if ev.0 == 0 {
+                    let ns = BuildStack::Frame((ev.1, cur_off, [].ty!(Array(CstChild)), stack));
+                    (ns, roots, cur_off)
+                } else if ev.0 == 1 {
+                    match stack {
+                        BuildStack::Empty => (stack, roots, cur_off),
+                        BuildStack::Frame((nk, start_off, children, parent)) => {
+                            let s = match array::get(children, 0) {
+                                Some(ch0) => match ch0 {
+                                    CstChild::Node(n0) => n0.start,
+                                    CstChild::Token(t0) => match array::get(cst_tokens, t0) {
+                                        Some(tk) => tk.start,
+                                        None => start_off,
+                                    },
+                                },
+                                None => start_off,
+                            };
+                            let clen = array::length(children);
+                            let e = if clen > 0 {
+                                match array::get(children, clen - 1) {
+                                    Some(chl) => match chl {
+                                        CstChild::Node(nl) => nl.end,
+                                        CstChild::Token(tl) => match array::get(cst_tokens, tl) {
+                                            Some(tk) => tk.end,
+                                            None => cur_off,
+                                        },
+                                    },
+                                    None => cur_off,
+                                }
+                            } else {
+                                cur_off
+                            };
+                            let nd: CstNode = { kind: nk, start: s, end: e, children: children };
+                            match parent {
+                                BuildStack::Empty => (BuildStack::Empty, array::push(roots, nd), cur_off),
+                                BuildStack::Frame((pk, ps, pchildren, pparent)) => {
+                                    let ns = BuildStack::Frame((pk, ps, array::push(pchildren, CstChild::Node(nd)), pparent));
+                                    (ns, roots, cur_off)
+                                },
+                            }
+                        },
+                    }
+                } else {
+                    let tidx = ev.1;
+                    let next_off = match array::get(cst_tokens, tidx) {
+                        Some(tk) => tk.end,
+                        None => cur_off,
+                    };
+                    match stack {
+                        BuildStack::Empty => (stack, roots, next_off),
+                        BuildStack::Frame((pk, ps, pchildren, pparent)) => {
+                            let ns = BuildStack::Frame((pk, ps, array::push(pchildren, CstChild::Token(tidx)), pparent));
+                            (ns, roots, next_off)
+                        },
+                    }
+                }
+            },
+        );
+        let root = match array::get(ev_state.1, 0) {
+            Some(r) => r,
+            None => { kind: cp.root_rule, start: 0, end: 0, children: [].ty!(Array(CstChild)) },
+        };
+        {
+            root: root,
+            tokens: cst_tokens,
+            dynamic_texts: out.dynamic_texts,
+            reprs: lx.reprs,
+            trivia_flags: cp.trivia_flags,
+            errors: out.errors,
+        }
+    };
+
+def parse_tree: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> CstTree =
+    fn(lx, cp, src) {
+        let out = parse_with_lexer(lx, cp, src);
+        build_tree(lx, cp, out)
+    };
+
+def is_trivia_kind: Fn(CstTree, Int) -> Bool = fn(tree, kid) {
+    match array::get(tree.trivia_flags, kid) {
+        Some(v) => v != 0,
+        None => False,
+    }
+};
+
+def token_at: Fn(CstTree, Int) -> Option(CstToken) = fn(tree, tidx) {
+    array::get(tree.tokens, tidx)
+};
+
+def token_text: Fn(CstTree, Int) -> String = fn(tree, tidx) {
+    match array::get(tree.tokens, tidx) {
+        Some(tk) => lex::reconstruct_token(tree.reprs, tree.dynamic_texts, tk.kind, tk.end - tk.start, tk.dyn_idx),
+        None => "",
+    }
+};
+
+def collect_token_indices_raw: Fn(CstNode, Array(Int)) -> Array(Int) = fn(nd, acc) {
+    array::fold(nd.children, acc, fn(a, ch) {
+        match ch {
+            CstChild::Token(tidx) => array::push(a, tidx),
+            CstChild::Node(sub) => collect_token_indices_raw(sub, a),
+        }
+    })
+};
+
+def all_token_indices_raw: Fn(CstNode) -> Array(Int) = fn(nd) {
+    collect_token_indices_raw(nd, [].ty!(Array(Int)))
+};
+
+def all_token_indices: Fn(CstTree, CstNode) -> Array(Int) = fn(tree, nd) {
+    array::filter(all_token_indices_raw(nd), fn(tidx) {
+        match array::get(tree.tokens, tidx) {
+            Some(tk) => !is_trivia_kind(tree, tk.kind),
+            None => False,
+        }
+    })
+};
+
+def node_text: Fn(CstTree, CstNode) -> String = fn(tree, nd) {
+    let f = array::fold(all_token_indices_raw(nd), fmt::empty(), fn(acc, tidx) {
+        fmt::write_str(acc, token_text(tree, tidx))
+    });
+    fmt::render(f)
+};
+
+def node_trimmed_span: Fn(CstTree, CstNode) -> (Int, Int) = fn(tree, nd) {
+    let idxs = all_token_indices(tree, nd);
+    let n = array::length(idxs);
+    if n == 0 {
+        (nd.start, nd.end)
+    } else {
+        let s = match array::get(idxs, 0) {
+            Some(t0) => match array::get(tree.tokens, t0) {
+                Some(tk) => tk.start,
+                None => nd.start,
+            },
+            None => nd.start,
+        };
+        let e = match array::get(idxs, n - 1) {
+            Some(tl) => match array::get(tree.tokens, tl) {
+                Some(tk) => tk.end,
+                None => nd.end,
+            },
+            None => nd.end,
+        };
+        (s, e)
+    }
+};
+
+def node_elements: Fn(CstTree, CstNode) -> Array(CstChild) = fn(tree, nd) {
+    array::filter(nd.children, fn(ch) {
+        match ch {
+            CstChild::Node(_) => True,
+            CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                Some(tk) => !is_trivia_kind(tree, tk.kind),
+                None => False,
+            },
+        }
+    })
+};
+
+def child_nodes: Fn(CstNode) -> Array(CstNode) = fn(nd) {
+    array::fold(nd.children, [].ty!(Array(CstNode)), fn(acc, ch) {
+        match ch {
+            CstChild::Node(sub) => array::push(acc, sub),
+            CstChild::Token(_) => acc,
+        }
+    })
+};
+
+def child_nodes_of: Fn(CstNode, Int) -> Array(CstNode) = fn(nd, kind) {
+    array::filter(child_nodes(nd), fn(sub) { sub.kind == kind })
+};
+
+def first_child_node: Fn(CstNode, Int) -> Option(CstNode) = fn(nd, kind) {
+    array::find(child_nodes(nd), fn(sub) { sub.kind == kind })
+};
+
+def child_token_indices: Fn(CstTree, CstNode) -> Array(Int) = fn(tree, nd) {
+    array::fold(nd.children, [].ty!(Array(Int)), fn(acc, ch) {
+        match ch {
+            CstChild::Node(_) => acc,
+            CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                Some(tk) => if is_trivia_kind(tree, tk.kind) { acc } else { array::push(acc, tidx) },
+                None => acc,
+            },
+        }
+    })
+};
+
+def first_token_of: Fn(CstTree, CstNode, Int) -> Option(Int) = fn(tree, nd, kind) {
+    array::find(child_token_indices(tree, nd), fn(tidx) {
+        match array::get(tree.tokens, tidx) {
+            Some(tk) => tk.kind == kind,
+            None => False,
+        }
+    })
+};
+
+def first_token_text: Fn(CstTree, CstNode, Int) -> Option(String) = fn(tree, nd, kind) {
+    match first_token_of(tree, nd, kind) {
+        Some(tidx) => Some(token_text(tree, tidx)),
+        None => None,
+    }
+};
+
 pub use self::{
     PrefixRule, InfixRule, PostfixRule, PrattSpec, Pat, RuleDef,
     CompiledParser, ParseOutput,
+    CstToken, CstNode, CstChild, CstTree,
     tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
     pratt, recover_until, with_mode, prefix, infix_left, infix_right, postfix,
     define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
+    build_tree, parse_tree, is_trivia_kind, token_at, token_text,
+    all_token_indices_raw, all_token_indices, node_text, node_trimmed_span,
+    node_elements, child_nodes, child_nodes_of, first_child_node,
+    child_token_indices, first_token_of, first_token_text,
     reconstruct_from_events, render_events,
     pack_parser_table, parse_source,
 };

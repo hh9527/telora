@@ -217,3 +217,105 @@ pub def answer: (
     assert_eq!(j[3].as_str().unwrap(), sample);
     assert_eq!(j_out, w_out);
 }
+
+#[test]
+fn cst_tree_builder_and_queries_parity() {
+    let sample = "  let foo = 12 + 34;  ";
+    let src = format!(
+        r#"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+type K = enum {{ KwLet, Ident, Eq, Plus, Semi, Int, Spaces, Error }};
+def k_from_id: Fn(Int) -> K = fn(i) {{
+    match i {{
+        0 => K::KwLet, 1 => K::Ident, 2 => K::Eq, 3 => K::Plus,
+        4 => K::Semi, 5 => K::Int, 6 => K::Spaces, _ => K::Error,
+    }}
+}};
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_ident: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+
+def l_rules: Array(lex::RuleSpec) = [
+    lex::rule(0, lex::lit("let")),
+    lex::rule(2, lex::lit("=")),
+    lex::rule(3, lex::lit("+")),
+    lex::rule(4, lex::lit(";")),
+    lex::rule(6, lex::plus(lex::lit(" "))),
+    lex::rule(1, lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
+    lex::rule(5, lex::plus(lex::class_of(bs_digit))),
+];
+
+def lx: lex::Lexer(K) = lex::compile(8, l_rules, k_from_id, 7);
+
+# Rules: 0: Stmt, 1: Expr, 2: BinExpr, 3: ErrNode
+def p_rules: Array(par::RuleDef) = [
+    par::define_rule(0, par::seq([
+        par::tok(0),
+        par::expect(1),
+        par::expect(2),
+        par::ref(1),
+        par::expect(4),
+    ])),
+    par::define_rule(1, par::pratt({{
+        atom: par::choice([par::tok(5), par::tok(1)]),
+        prefix: [],
+        infix: [par::infix_left(10, 3, 2)],
+        postfix: [],
+    }})),
+];
+
+def cp: par::CompiledParser = par::compile(8, 4, 0, 3, [6], p_rules);
+
+pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = {{
+    let s = {sample:?};
+    let tree = par::parse_tree(lx, cp, s);
+    let full = par::node_text(tree, tree.root);
+    let span = par::node_trimmed_span(tree, tree.root);
+    let name = par::first_token_text(tree, tree.root, 1);
+    let bins = match par::first_child_node(tree.root, 1) {{
+        Some(en) => par::child_nodes_of(en, 2),
+        None => [].ty!(Array(par::CstNode)),
+    }};
+    let bin_tok_texts = match array::get(bins, 0) {{
+        Some(bn) => array::map(par::all_token_indices(tree, bn), fn(ti) {{ par::token_text(tree, ti) }}),
+        None => [].ty!(Array(String)),
+    }};
+    let non_trivia_cnt = array::length(par::all_token_indices(tree, tree.root));
+    (full, span, name, array::length(bins), non_trivia_cnt, bin_tok_texts)
+}};
+"#
+    );
+
+    let w = eval_val(&src);
+    let GcValue::Tuple(f) = &w else { panic!("expected tuple, got {w:?}"); };
+    assert_eq!(f[0], GcValue::String(sample.into()));
+    // "  let foo = 12 + 34;  ": trimmed span starts at byte 2 ('l') and ends at byte 20 (after ';')
+    assert_eq!(f[1], GcValue::Tuple(vec![GcValue::Int(2), GcValue::Int(20)]));
+    assert_eq!(f[2], GcValue::Enum("Some".into(), Some(Box::new(GcValue::String("foo".into())))));
+    assert_eq!(f[3], GcValue::Int(1));
+    assert_eq!(f[4], GcValue::Int(7)); // let, foo, =, 12, +, 34, ;
+    assert_eq!(
+        f[5],
+        GcValue::Array(vec![
+            GcValue::String("12".into()),
+            GcValue::String("+".into()),
+            GcValue::String("34".into()),
+        ])
+    );
+
+    // JS parity
+    let j = run_js_answer(&src);
+    assert_eq!(j[0].as_str().unwrap(), sample);
+    assert_eq!(j[1], serde_json::json!([2, 20]));
+    assert_eq!(j[2], serde_json::json!({ "tag": "Some", "value": "foo" }));
+    assert_eq!(j[3], serde_json::json!(1));
+    assert_eq!(j[4], serde_json::json!(7));
+    assert_eq!(j[5], serde_json::json!(["12", "+", "34"]));
+}

@@ -685,6 +685,26 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     return { ok: true, value: JSON.parse(dec.decode(jsonBytes)), diagnostics };
   }
 
+  function instantiateWasmInvoke1Json(wasmBytes, manifest) {
+    const { gc, host } = instantiateGc(wasmBytes, manifest, callOpJsonBytes);
+    if (typeof gc.__telora_js_invoke1_json !== "function") {
+      throw new Error("compiled WasmGC module missing __telora_js_invoke1_json trampoline");
+    }
+    return function invoke1(arg) {
+      const inBytes = enc.encode(JSON.stringify(arg));
+      gc.__telora_gc_mem_ensure(inBytes.length + 1);
+      new Uint8Array(gc.__telora_gc_mem.buffer).set(inBytes, 0);
+      const outLen = gc.__telora_js_invoke1_json(0, inBytes.length);
+      host.exports.get_diagnostics_json();
+      const diagnostics = JSON.parse(host.readOutStr());
+      if (outLen < 0) {
+        return { ok: false, value: null, diagnostics };
+      }
+      const jsonBytes = new Uint8Array(gc.__telora_gc_mem.buffer).slice(0, outLen);
+      return { ok: true, value: JSON.parse(dec.decode(jsonBytes)), diagnostics };
+    };
+  }
+
   async function runJs(jsCode, exportName) {
     const b64 = Buffer.from(jsCode, "utf8").toString("base64");
     const mod = await import(`data:text/javascript;base64,${b64}`);
@@ -705,6 +725,7 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     compileMetaModuleToJs: (req) => invokeCompilerJson("compile_meta_module_to_js", req, false),
     compileMetaModuleToWasm: (req) => invokeCompilerJson("compile_meta_module_to_wasm", req, true),
     runWasmEvalJson,
+    instantiateWasmInvoke1Json,
     runJs,
   };
 }

@@ -402,7 +402,22 @@ fn collect_expr_refs(
         }
         MetaExpr::Match((scrut, arms)) => {
             collect_expr_refs(scrut, current_module, modules, syms);
-            for (_, _, body) in arms {
+            for (ctor, _, body) in arms {
+                if let Some((mod_part, rest)) = ctor.split_once("::")
+                    && mod_part.contains('/')
+                    && let Some(first_sym) = rest.split("::").next()
+                    && !first_sym.is_empty()
+                {
+                    record_sym(
+                        &MetaSym {
+                            module: mod_part.to_owned(),
+                            name: first_sym.to_owned(),
+                        },
+                        current_module,
+                        modules,
+                        syms,
+                    );
+                }
                 collect_expr_refs(body, current_module, modules, syms);
             }
         }
@@ -1789,11 +1804,20 @@ impl<'a> MetaLower<'a> {
             return self.node(loc, HirKind::Wildcard, vec![]);
         }
         let parts: Vec<&str> = ctor.split("::").collect();
-        let callee = if parts.len() == 1 {
-            self.node(loc, HirKind::Variable(parts[0].to_owned()), vec![])
+        let (mut acc, rest_parts) = if parts.len() >= 2 && parts[0].contains('/') {
+            let sym = MetaSym {
+                module: parts[0].to_owned(),
+                name: parts[1].to_owned(),
+            };
+            (self.sym_path_node(loc, &sym), &parts[2..])
         } else {
-            let mut acc = self.node(loc, HirKind::Variable(parts[0].to_owned()), vec![]);
-            for part in &parts[1..] {
+            (
+                self.node(loc, HirKind::Variable(parts[0].to_owned()), vec![]),
+                &parts[1..],
+            )
+        };
+        let callee = {
+            for part in rest_parts {
                 let name = self.node(loc, HirKind::Name((*part).to_owned()), vec![]);
                 acc = self.node(
                     loc,
@@ -2120,5 +2144,50 @@ mod tests {
             rendered.contains("pricing.dsl:2:11") || rendered.contains("pricing.dsl:2:12"),
             "expected DSL line/col in diagnostic, got: {rendered}"
         );
+    }
+
+    #[test]
+    fn meta_module_match_qualified_enum_ctor() {
+        let meta_json = r#"{
+            "defs": [
+                {
+                    "name": "answer",
+                    "is_pub": true,
+                    "ty": "Int",
+                    "body": {
+                        "Match": [
+                            { "AssocCall": ["Value", "Int", [], [{ "LitInt": 42 }]] },
+                            [
+                                ["std/value::Value::Int", ["n"], { "Var": "n" }],
+                                ["std/value::Value::None", [], { "LitInt": 0 }],
+                                ["_", [], { "LitInt": -1 }]
+                            ]
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let meta: MetaModule = serde_json::from_str(meta_json).unwrap();
+        let mut mir = module_resolve::resolve_with_meta_root(
+            std_inventory("dsl_root"),
+            "dsl_root",
+            "match.dsl",
+            String::new(),
+            &meta,
+            read_builtin,
+        );
+        assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+        symbol_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "symbol diags: {:?}", mir.diagnostics);
+        type_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "type diags: {:?}", mir.diagnostics);
+        let export = mir
+            .exports
+            .iter()
+            .flatten()
+            .copied()
+            .find(|s| mir.symbols[s.index()].name == "answer")
+            .unwrap();
+        assert!(mir.seal_export(export).is_ok());
     }
 }

@@ -1019,6 +1019,24 @@ def write_repeat: Fn(fmt::Fmt, String, Int) -> fmt::Fmt = fn(f, unit, count) {
     }
 };
 
+def reconstruct_token: Fn(Array(TokenRepr), Array(String), Int, Int, Int) -> String =
+    fn(reprs, dynamic_texts, kid, tlen, dyn_idx) {
+        match array::get(reprs, kid) {
+            Some(TokenRepr::Fixed(s)) => s,
+            Some(TokenRepr::Repeat(unit)) => fmt::render(write_repeat(fmt::empty(), unit, tlen)),
+            Some(TokenRepr::AffixRepeat((pre, fill, suf))) => {
+                let fill_n = tlen - string::byte_len(pre) - string::byte_len(suf);
+                let f1 = fmt::write_str(fmt::empty(), pre);
+                let f2 = write_repeat(f1, fill, fill_n);
+                fmt::render(fmt::write_str(f2, suf))
+            },
+            _ => match array::get(dynamic_texts, dyn_idx) {
+                Some(s) => s,
+                None => "",
+            },
+        }
+    };
+
 def reconstruct_raw: for(K) Fn(Lexer(K), Array((Int, Int)), Array(String)) -> String =
     fn(lx, tokens, dynamic_texts) {
         let res = array::fold(tokens, (fmt::empty(), 0), fn(acc, pair) {
@@ -1062,6 +1080,6 @@ pub use self::{
     infer_re_repr, repr_eq, is_repr_dynamic,
     rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile,
     lex_raw, lex_all, start, next_in, next,
-    reconstruct_raw, reconstruct, table_bytes,
+    reconstruct_token, reconstruct_raw, reconstruct, table_bytes,
     dfa_step, dfa_lex_all, pack_dfa_table, byte_to_ascii_str,
 };
