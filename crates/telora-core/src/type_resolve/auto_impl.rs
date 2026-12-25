@@ -216,6 +216,7 @@ impl Solver<'_> {
         let mut param_modes: BTreeMap<SymbolId, (AutoImplParamMode, Vec<HirId>, Location)> =
             BTreeMap::new();
         let mut trait_indices: BTreeMap<SymbolId, usize> = BTreeMap::new();
+        let mut inherent_indices: BTreeMap<SymbolId, usize> = BTreeMap::new();
         let mut registered_decl_attrs: BTreeSet<SymbolId> = BTreeSet::new();
         let mut registered_trait_attrs: BTreeSet<(SymbolId, String)> = BTreeSet::new();
 
@@ -238,6 +239,8 @@ impl Solver<'_> {
                         };
                         let marker = if self.is_meta_symbol(callee_sym, "auto_impl") {
                             "auto_impl"
+                        } else if self.is_meta_symbol(callee_sym, "auto_inherent") {
+                            "auto_inherent"
                         } else if self.is_meta_symbol(callee_sym, "auto_impl_params") {
                             "auto_impl_params"
                         } else {
@@ -284,6 +287,50 @@ impl Solver<'_> {
                                 let spec_idx = self.mir.auto_impl_traits.len();
                                 trait_indices.insert(trait_sym, spec_idx);
                                 self.mir.auto_impl_traits.push(AutoImplTraitSpec {
+                                    trait_symbol: trait_sym,
+                                    plugin_entry: plugin_entry.clone(),
+                                    param_mode: AutoImplParamMode::Inherit,
+                                    spec_node: node,
+                                    marker_nodes: vec![decor],
+                                    location: loc,
+                                });
+                            }
+                            "auto_inherent" => {
+                                let [entry_arg] = args.as_slice() else {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        "@meta::auto_inherent on a trait requires `(\"plugin/module:export\")`",
+                                        loc,
+                                    ));
+                                    continue;
+                                };
+                                let HirKind::String(plugin_entry) =
+                                    &self.mir.hir[entry_arg.index()].kind
+                                else {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        "@meta::auto_inherent expects a string literal plugin entry (`\"crate/module:export\"`)",
+                                        self.mir.hir[entry_arg.index()].location,
+                                    ));
+                                    continue;
+                                };
+                                if let Some(&prev) = inherent_indices.get(&trait_sym) {
+                                    self.mir.diagnostics.push(
+                                        Diagnostic::error(
+                                            format!(
+                                                "duplicate @meta::auto_inherent registration for trait `{}`",
+                                                self.mir.symbols[trait_sym.index()].name
+                                            ),
+                                            loc,
+                                        )
+                                        .with_secondary(
+                                            "previous registration",
+                                            self.mir.auto_inherent_traits[prev].location,
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let spec_idx = self.mir.auto_inherent_traits.len();
+                                inherent_indices.insert(trait_sym, spec_idx);
+                                self.mir.auto_inherent_traits.push(AutoInherentTraitSpec {
                                     trait_symbol: trait_sym,
                                     plugin_entry: plugin_entry.clone(),
                                     param_mode: AutoImplParamMode::Inherit,
@@ -498,6 +545,67 @@ impl Solver<'_> {
                                     location: loc,
                                 });
                             }
+                            "auto_inherent" => {
+                                let [trait_arg, entry_arg] = args.as_slice() else {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        "@meta::auto_inherent requires `(Trait, \"plugin/module:export\")`",
+                                        loc,
+                                    ));
+                                    continue;
+                                };
+                                let Some(trait_sym) = self.resolve_bound_symbol(*trait_arg) else {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        "@meta::auto_inherent first argument must name a trait",
+                                        self.mir.hir[trait_arg.index()].location,
+                                    ));
+                                    continue;
+                                };
+                                if !self.is_trait(trait_sym) {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        format!(
+                                            "@meta::auto_inherent target `{}` must be a trait",
+                                            self.mir.symbols[trait_sym.index()].name
+                                        ),
+                                        self.mir.hir[trait_arg.index()].location,
+                                    ));
+                                    continue;
+                                }
+                                let HirKind::String(plugin_entry) =
+                                    &self.mir.hir[entry_arg.index()].kind
+                                else {
+                                    self.mir.diagnostics.push(Diagnostic::error(
+                                        "@meta::auto_inherent second argument must be a string literal plugin entry (`\"crate/module:export\"`)",
+                                        self.mir.hir[entry_arg.index()].location,
+                                    ));
+                                    continue;
+                                };
+                                if let Some(&prev) = inherent_indices.get(&trait_sym) {
+                                    self.mir.diagnostics.push(
+                                        Diagnostic::error(
+                                            format!(
+                                                "duplicate @meta::auto_inherent registration for trait `{}`",
+                                                self.mir.symbols[trait_sym.index()].name
+                                            ),
+                                            loc,
+                                        )
+                                        .with_secondary(
+                                            "previous registration",
+                                            self.mir.auto_inherent_traits[prev].location,
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let spec_idx = self.mir.auto_inherent_traits.len();
+                                inherent_indices.insert(trait_sym, spec_idx);
+                                self.mir.auto_inherent_traits.push(AutoInherentTraitSpec {
+                                    trait_symbol: trait_sym,
+                                    plugin_entry: plugin_entry.clone(),
+                                    param_mode: AutoImplParamMode::Inherit,
+                                    spec_node: node,
+                                    marker_nodes: vec![decor],
+                                    location: loc,
+                                });
+                            }
                             "auto_impl_params" => {
                                 let [trait_arg, mode_arg] = args.as_slice() else {
                                     self.mir.diagnostics.push(Diagnostic::error(
@@ -610,18 +718,29 @@ impl Solver<'_> {
         }
 
         for (trait_sym, (mode, nodes, loc)) in param_modes {
+            let mut attached = false;
             if let Some(&idx) = trait_indices.get(&trait_sym) {
-                self.mir.auto_impl_traits[idx].param_mode = mode;
-                self.mir.auto_impl_traits[idx].marker_nodes.extend(nodes);
-            } else {
+                self.mir.auto_impl_traits[idx].param_mode = mode.clone();
+                self.mir.auto_impl_traits[idx].marker_nodes.extend(nodes.iter().copied());
+                attached = true;
+            }
+            if let Some(&idx) = inherent_indices.get(&trait_sym) {
+                self.mir.auto_inherent_traits[idx].param_mode = mode;
+                self.mir.auto_inherent_traits[idx].marker_nodes.extend(nodes);
+                attached = true;
+            }
+            if !attached {
                 self.mir.diagnostics.push(Diagnostic::error(
-                    "@meta::auto_impl_params requires a matching @meta::auto_impl registration for the same trait",
+                    "@meta::auto_impl_params requires a matching @meta::auto_impl or @meta::auto_inherent registration for the same trait",
                     loc,
                 ));
             }
         }
 
-        if self.mir.auto_impl_attrs.is_empty() && self.mir.auto_impl_traits.is_empty() {
+        if self.mir.auto_impl_attrs.is_empty()
+            && self.mir.auto_impl_traits.is_empty()
+            && self.mir.auto_inherent_traits.is_empty()
+        {
             return;
         }
 
@@ -643,6 +762,10 @@ impl Solver<'_> {
 
         let mut grouped: BTreeMap<(SymbolId, SymbolId), (usize, Vec<AutoImplAttrUse>, Location)> =
             BTreeMap::new();
+        let mut grouped_inherent: BTreeMap<
+            (SymbolId, SymbolId),
+            (usize, Vec<AutoImplAttrUse>, Location),
+        > = BTreeMap::new();
 
         for def_idx in 0..self.mir.type_definitions.len() {
             let symbol = self.mir.type_definitions[def_idx].symbol;
@@ -680,7 +803,8 @@ impl Solver<'_> {
                         )
                             && let Some(recv) = self.child(callee, Role::Receiver)
                             && let Some(recv_sym) = self.resolve_bound_symbol(recv)
-                            && trait_indices.contains_key(&recv_sym)
+                            && (trait_indices.contains_key(&recv_sym)
+                                || inherent_indices.contains_key(&recv_sym))
                             && let Some(name_node) = self.child(callee, Role::Name)
                             && let HirKind::Name(attr_name) = &self.mir.hir[name_node.index()].kind
                         {
@@ -691,6 +815,15 @@ impl Solver<'_> {
                             let Some(&spec_idx) =
                                 trait_attr_lookup.get(&(recv_sym, attr_name.clone()))
                             else {
+                                let trait_decl_loc = trait_indices
+                                    .get(&recv_sym)
+                                    .map(|&i| self.mir.auto_impl_traits[i].location)
+                                    .or_else(|| {
+                                        inherent_indices
+                                            .get(&recv_sym)
+                                            .map(|&i| self.mir.auto_inherent_traits[i].location)
+                                    })
+                                    .unwrap_or(loc);
                                 self.mir.diagnostics.push(
                                     Diagnostic::error(
                                         format!(
@@ -699,11 +832,7 @@ impl Solver<'_> {
                                         ),
                                         loc,
                                     )
-                                    .with_secondary(
-                                        "trait defined here",
-                                        self.mir.auto_impl_traits[trait_indices[&recv_sym]]
-                                            .location,
-                                    ),
+                                    .with_secondary("trait defined here", trait_decl_loc),
                                 );
                                 continue;
                             };
@@ -733,7 +862,6 @@ impl Solver<'_> {
                                 );
                                 continue;
                             }
-                            let trait_idx = trait_indices[&spec.trait_symbol];
                             let args = self.children(decor, Role::Argument);
                             let expected_arity = self.auto_impl_attr_params[spec_idx].len();
                             if args.len() != expected_arity {
@@ -752,31 +880,37 @@ impl Solver<'_> {
                             }
                             let trait_symbol = spec.trait_symbol;
                             let attr_name = spec.attr_name.clone();
-                            grouped
-                                .entry((symbol, trait_symbol))
-                                .or_insert_with(|| {
-                                    (
-                                        trait_idx,
-                                        Vec::new(),
-                                        self.mir.hir[declaration.index()].location,
-                                    )
-                                })
-                                .1
-                                .push(AutoImplAttrUse {
-                                    attr_symbol: None,
-                                    attr_name,
-                                    site,
-                                    member_name: member_name.clone(),
-                                    decorator_node: decor,
-                                    args,
-                                    location: loc,
-                                });
+                            let attr_use = AutoImplAttrUse {
+                                attr_symbol: None,
+                                attr_name,
+                                site,
+                                member_name: member_name.clone(),
+                                decorator_node: decor,
+                                args,
+                                location: loc,
+                            };
+                            let decl_loc = self.mir.hir[declaration.index()].location;
+                            if let Some(&trait_idx) = trait_indices.get(&trait_symbol) {
+                                grouped
+                                    .entry((symbol, trait_symbol))
+                                    .or_insert_with(|| (trait_idx, Vec::new(), decl_loc))
+                                    .1
+                                    .push(attr_use.clone());
+                            }
+                            if let Some(&inherent_idx) = inherent_indices.get(&trait_symbol) {
+                                grouped_inherent
+                                    .entry((symbol, trait_symbol))
+                                    .or_insert_with(|| (inherent_idx, Vec::new(), decl_loc))
+                                    .1
+                                    .push(attr_use);
+                            }
                             continue;
                         }
 
                         // Case 2: `@Trait` directly on a type declaration (`@Show`)
                         if let Some(callee_sym) = self.resolve_bound_symbol(callee)
-                            && let Some(&trait_idx) = trait_indices.get(&callee_sym)
+                            && (trait_indices.contains_key(&callee_sym)
+                                || inherent_indices.contains_key(&callee_sym))
                         {
                             self.auto_impl_decorators[decor.index()] = true;
                             self.mark_subtree_administrative(callee);
@@ -802,25 +936,30 @@ impl Solver<'_> {
                                 ));
                             }
                             let attr_name = self.mir.symbols[callee_sym.index()].name.clone();
-                            grouped
-                                .entry((symbol, callee_sym))
-                                .or_insert_with(|| {
-                                    (
-                                        trait_idx,
-                                        Vec::new(),
-                                        self.mir.hir[declaration.index()].location,
-                                    )
-                                })
-                                .1
-                                .push(AutoImplAttrUse {
-                                    attr_symbol: None,
-                                    attr_name,
-                                    site,
-                                    member_name: None,
-                                    decorator_node: decor,
-                                    args: Vec::new(),
-                                    location: loc,
-                                });
+                            let attr_use = AutoImplAttrUse {
+                                attr_symbol: None,
+                                attr_name,
+                                site,
+                                member_name: None,
+                                decorator_node: decor,
+                                args: Vec::new(),
+                                location: loc,
+                            };
+                            let decl_loc = self.mir.hir[declaration.index()].location;
+                            if let Some(&trait_idx) = trait_indices.get(&callee_sym) {
+                                grouped
+                                    .entry((symbol, callee_sym))
+                                    .or_insert_with(|| (trait_idx, Vec::new(), decl_loc))
+                                    .1
+                                    .push(attr_use.clone());
+                            }
+                            if let Some(&inherent_idx) = inherent_indices.get(&callee_sym) {
+                                grouped_inherent
+                                    .entry((symbol, callee_sym))
+                                    .or_insert_with(|| (inherent_idx, Vec::new(), decl_loc))
+                                    .1
+                                    .push(attr_use);
+                            }
                             continue;
                         }
 
@@ -859,17 +998,19 @@ impl Solver<'_> {
                             );
                             continue;
                         }
-                        let Some(&trait_idx) = trait_indices.get(&spec.trait_symbol) else {
+                        let trait_idx_opt = trait_indices.get(&spec.trait_symbol).copied();
+                        let inherent_idx_opt = inherent_indices.get(&spec.trait_symbol).copied();
+                        if trait_idx_opt.is_none() && inherent_idx_opt.is_none() {
                             self.mir.diagnostics.push(Diagnostic::error(
                                 format!(
-                                    "trait `{}` referenced by attribute `@{}` has no @meta::auto_impl registration",
+                                    "trait `{}` referenced by attribute `@{}` has no @meta::auto_impl or @meta::auto_inherent registration",
                                     self.mir.symbols[spec.trait_symbol.index()].name,
                                     self.mir.symbols[attr_sym.index()].name
                                 ),
                                 loc,
                             ));
                             continue;
-                        };
+                        }
                         let args = self.children(decor, Role::Argument);
                         let expected_arity = self.auto_impl_attr_params[spec_idx].len();
                         if args.len() != expected_arity {
@@ -887,25 +1028,30 @@ impl Solver<'_> {
                         }
                         let trait_symbol = spec.trait_symbol;
                         let attr_name = spec.attr_name.clone();
-                        grouped
-                            .entry((symbol, trait_symbol))
-                            .or_insert_with(|| {
-                                (
-                                    trait_idx,
-                                    Vec::new(),
-                                    self.mir.hir[declaration.index()].location,
-                                )
-                            })
-                            .1
-                            .push(AutoImplAttrUse {
-                                attr_symbol: Some(attr_sym),
-                                attr_name,
-                                site,
-                                member_name: member_name.clone(),
-                                decorator_node: decor,
-                                args,
-                                location: loc,
-                            });
+                        let attr_use = AutoImplAttrUse {
+                            attr_symbol: Some(attr_sym),
+                            attr_name,
+                            site,
+                            member_name: member_name.clone(),
+                            decorator_node: decor,
+                            args,
+                            location: loc,
+                        };
+                        let decl_loc = self.mir.hir[declaration.index()].location;
+                        if let Some(trait_idx) = trait_idx_opt {
+                            grouped
+                                .entry((symbol, trait_symbol))
+                                .or_insert_with(|| (trait_idx, Vec::new(), decl_loc))
+                                .1
+                                .push(attr_use.clone());
+                        }
+                        if let Some(inherent_idx) = inherent_idx_opt {
+                            grouped_inherent
+                                .entry((symbol, trait_symbol))
+                                .or_insert_with(|| (inherent_idx, Vec::new(), decl_loc))
+                                .1
+                                .push(attr_use);
+                        }
                     }
                 }
             }
@@ -915,6 +1061,21 @@ impl Solver<'_> {
             let trait_spec = &self.mir.auto_impl_traits[trait_idx];
             let id = AutoImplId(self.mir.auto_impls.len() as u32);
             self.mir.auto_impls.push(AutoImplRecord {
+                id,
+                target_symbol,
+                trait_symbol,
+                plugin_entry: trait_spec.plugin_entry.clone(),
+                param_mode: trait_spec.param_mode.clone(),
+                attr_uses,
+                location,
+            });
+        }
+        for ((target_symbol, trait_symbol), (inherent_idx, attr_uses, location)) in
+            grouped_inherent
+        {
+            let trait_spec = &self.mir.auto_inherent_traits[inherent_idx];
+            let id = AutoInherentId(self.mir.auto_inherents.len() as u32);
+            self.mir.auto_inherents.push(AutoInherentRecord {
                 id,
                 target_symbol,
                 trait_symbol,

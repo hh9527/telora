@@ -99,7 +99,7 @@ let greeting = `hello \{name}`;
 
 插值中的每个表达式都要求 `T: std/fmt::Display`，并在编译期降低为已选中
 实现的 `display` 成员调用。String、Int、Float 由标准能力提供
-显式实现；插值处需要已确定的类型及其 Display 实现，`Dyn` 必须先显式投影。具名 enum
+显式实现；插值处需要已确定的类型及其 Display 实现。具名 enum
 不会因运行时使用 Atom 表示而自动获得 `Display`。String 保持原文本，Int 使用
 十进制表示。Float
 使用有限 binary64 的文本表示：与 Rust `f64` 的 `{}` 一致，选择能往返到同一
@@ -120,16 +120,11 @@ def endpoint_text: Fn(Endpoint) -> String = fn(endpoint) {
 };
 ```
 
-`display_by` 是受控模板 eDSL。它发布 `DisplayBy` typed property；`std/fmt` 中的
-property-constrained blanket impl 由此为 `Endpoint` 提供 `Display` evidence。
-`DisplayBy` 保存普通 `DisplayTemplate` 数据和普通 `Fn(Dyn, Fmt) -> Fmt` closure；模板数据
-由常量 String 与字段名 Array 组成。property interpreter
-在发布阶段解析模板、验证字段、把字段名解析为 canonical index，并捕获字段的 Display
-closure。运行期路径只按固定 index 投影并调用已捕获 closure。codec 的 text bridge 通过
-已生成的调用胶水执行同一个 closure，共用当前 session 的执行边界；报告宏使用实际
-执行处的 rule，输入值保留自己的数据来源。它直接支持
-String、Int、Float 以及嵌套的 `DisplayBy` struct；它不动态调用字段类型上的任意
-显式 `Display` impl。
+`@fmt::Display::by` 通过 Stage 0 `@meta::auto_impl` 在编译期解析模板、校验字段名并生成
+静态 `impl fmt::Display for Target`。生成代码按字段直接调用静态选中的 `Display::fmt`
+实现（支持 String、Int、Float 以及嵌套实现了 `Display` 的类型）；运行期路径仅执行
+已生成的静态调用。codec 的 text bridge 复用同一个 `Display::fmt` 实现，共用当前
+session 的执行边界；报告宏使用实际执行处的 rule，输入值保留自己的数据来源。
 `Display::fmt(value, accumulator)` 返回新的 opaque `Fmt`，保留旧累加器；
 `fmt::to_string(endpoint)` 等价于 `fmt::render(Display::fmt(endpoint, fmt::empty()))`。`fmt::concat(strings, items)`
 按 `strings.len == items.len + 1` 组合常量文本和 `Fmt` fragment。插值使用同一
@@ -149,7 +144,7 @@ Float 是有限的 IEEE 754 binary64 值。字面量可以写成 `digits.digits`
 ## 3. 运行时值
 
 每个进入执行图的值都有 MIR 确定的静态类型：标量、Tuple、Array(T)、Dict(T)、
-具名 Struct/Enum、函数、元数据、不透明 native 类型或显式 Dyn。
+具名 Struct/Enum、函数、元数据或不透明 native 类型。
 
 Bool、Option(T)、Result(T, E) 和 Value 是具有确定身份的 enum。运行时选择哪个
 variant，不改变表达式的静态类型。Atom/Tagged 是反射接口的值分类，不是独立的
@@ -214,7 +209,7 @@ let alias: Unit = value;
 Tuple 字面量的 spread 按位置拼接静态已知的 Tuple：
 `(...pair, True, 3)` 展开 pair 后追加 Bool 和 Int 元素。每个位置
 保持独立类型，多个 spread 按书写顺序展开一层；空 Tuple 不贡献元素，普通
-tuple-valued 元素保持嵌套。Array、Dict、Dyn 和未知形状的类型变量不提供
+tuple-valued 元素保持嵌套。Array、Dict 和未知形状的类型变量不提供
 Tuple spread 所需的固定长度证据。
 
 `(...pair)` 和 `(...pair,)` 都是 Tuple 构造；普通 `(value)` 是分组，
@@ -236,7 +231,7 @@ Struct 的字段集合属于静态结构；`Dict(T)` 的 key 集合可以动态�
 同一静态类型。Dict 的无领域顺序观察和序列化采用规范顺序。
 
 字段投影保留静态证据：已知 Struct 必须声明该字段，`Dict(T)` 的字段结果是
-T。非记录值和 `Dyn` 会产生静态诊断。
+T。非记录值会产生静态诊断。
 暂未确定的 receiver 可以在同一个单态推断边界内积累字段 obligation，后续
 具体证据必须满足全部字段；这种 obligation 不会泛化或发布为开放 row constraint。
 若推断边界结束时仍无具体证据，程序必须提供参数或函数契约。Dict key 是否实际存在
@@ -285,7 +280,7 @@ def update: Fn(State, Label) -> State = fn(base, label) {
 来源位置；新容器的位置来自更新表达式。
 
 Struct spread 的使用位置是更新字面量；普通 Dict spread 按 `Dict(T)` 契约处理。
-更新要求已知的具名 Struct 字段集合，Dict、Dyn 和无字段证据的泛型参数不构成
+更新要求已知的具名 Struct 字段集合，Dict 和无字段证据的泛型参数不构成
 更新操作数。外部结果类型注解不替代左操作数自身的具名类型证据。
 
 #### 字段投影
@@ -325,7 +320,7 @@ find/any/all 完成后不再执行该分支的适配器或回调，其他分支�
 不授权将已有 Array 的整批回调顺序自动重排为逐元素顺序。
 
 源、捕获和初值保持值语义，求值不会改变调用者保留的值。Seq/Sink 按普通
-struct 参与反射、Dyn、GC 和 service snapshot；codec 是否成功由其字段决定，
+struct 参与 GC 和类型检查；codec 是否成功由其字段决定，
 函数字段沿用无 JSON codec 的失败规则。当前来源限于 Array，不提供 flat_map。
 
 ### 3.1.2 惰性共享 pipeline
@@ -363,7 +358,7 @@ Option、Result、Bool 以及用户 enum 的成员与 payload 类型在 MIR 中�
 prelude 提供 Bool、Option 和 Result 的成员。payload 构造器可作为函数传递，
 显式泛型特化使用 `Result::Ok@[Int, String]`，包含类型族的全部参数。
 同一类型族的分支、返回值和集合元素合并参数证据；仍未确定的参数需要显式契约。
-模块接口和 Dyn witness 使用完整类型。
+模块接口使用完整类型。
 
 ### 3.3 相等性和顺序
 
@@ -382,8 +377,7 @@ dict 字段和值、同 variant 的 payload 递归传播，例如 `[item] == [{v
 复合值按结构比较，但两个具名值还必须
 具有相同的 canonical TypeId；函数按不透明函数身份比较，而不是比较代码或闭包捕获
 内容。enum 契约允许同一静态类型在运行时携带不同 variant，
-同一 enum 的不同 variant 返回 False。不同名义类型不能进入普通相等比较；
-若两侧是 Dyn，则先比较包内类型身份，不同身份返回 False。`!=` 是 `==` 的精确布尔补集。
+同一 enum 的不同 variant 返回 False。不同名义类型不能进入普通相等比较。`!=` 是 `==` 的精确布尔补集。
 
 `<`、`>`、`<=` 和 `>=` 只接受类型相同的 `Int`、`Float` 或 `String` 操作数；数值
 之间没有隐式转换。Int 使用有符号数值顺序。Float 只包含有限 binary64 值，使用
@@ -584,7 +578,7 @@ Array(A), Dict(A), Tuple([...])
 () (Unit)
 Struct, Enum
 Fn(...) -> ...
-Type, TypeOf(A), Dyn, opaque native type
+Type, TypeOf(A), opaque native type
 Never
 ```
 
@@ -595,8 +589,8 @@ Never
 相同结构的两个声明互不兼容。type alias 不创建新的身份，只保留被引用类型的身份。
 Native opaque type 具有由注册模块和 slot 决定的名义身份，普通用户代码不能伪造其值。
 
-类型关系通过泛型参数、具体类型和显式 enum 契约表达。需要开放值容器时，使用
-带类型见证的 `Dyn`；归一化数据使用 `Value`。恢复分析的 Unknown 是 fact state。
+类型关系通过泛型参数、具体类型和显式 enum 契约表达；开放或跨边界的归一化数据使用
+`Value`。恢复分析的 Unknown 是 fact state。
 `Never` 表示不产生值的路径，例如 `return`、`fail!` 和 `panic!`；它作为 bottom
 参与方向性检查，避免根失败制造级联类型错误。
 
@@ -703,10 +697,12 @@ def render: for(T: Display) Fn(T) -> String = fn(value) {
 
 - **Trait 与 `impl Trait for Target`**：Trait 由 provider module 与稳定 local slot 标识，
   声明成员使用 `decl name: TypeScheme;`；仅受 `@meta::attr(...)` 装饰的标记型成员允许省略
-  类型注解（如 `@meta::attr(Type) decl order_by_itag;`）。`impl Trait for Target` 禁止写 `pub`，
-  可选的类型注解须与 `Self` 代入后的契约一致；`impl(T: Bound) Trait for Target` 的参数与约束
-  属于该 impl 声明，`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
-- **固有 `impl[(P...)] Target`**：`Self` 绑定为 `Target`，成员支持 `pub` 或模块私有，
+  类型注解（如 `@meta::attr(Type) decl order_by_itag;`）。纯 `@meta::auto_inherent` 宿主
+  `trait` 允许仅声明 `@meta::attr(...)` 标记而不包含运行时 `decl` 方法。`impl Trait for Target`
+  禁止写 `pub`，可选的类型注解须与 `Self` 代入后的契约一致；`impl(T: Bound) Trait for Target`
+  的参数与约束属于该 impl 声明，`for(T) Fn(T) -> T` 中的 `for` 则属于值的多态类型。
+- **固有 `impl[(P: Bound, ...)] Target`**：`Self` 绑定为 `Target`，支持可选的泛型约束（如
+  `impl(A: fmt::Display) Box(A)`，在调用点按静态 `trait` 证据检查）。成员支持 `pub` 或模块私有，
   以及在允许 `native` 的标准库模块中使用 `native`；所有固有成员必须显式写出 `: TypeScheme`。
   `P...` 中每个类型参数都必须出现在 `Target` 中（禁止未约束类型参数，类似 E0207），且 `enum`
   的固有成员名不得与该 `enum` 任何 variant 同名。
@@ -754,9 +750,8 @@ Type       任意有效 TypeMetadata 值的静态类型
 TypeOf(A)  精确证明某个元数据描述 A
 ```
 
-早期设计中的运行期反射模块 `std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`
-以及 `interpreter!` 均已移除。当前的编译期类型观察与代码生成由 Stage 0 `std/meta` 协议承担：
-`@meta::auto_impl`、`@meta::type_fn`、`@meta::staged_fn` 和 `@meta::indexed`。
+编译期类型观察与代码生成由 Stage 0 `std/meta` 协议承担：
+`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn` 和 `@meta::indexed`。
 
 类型构造及其显式元数据投影：
 
@@ -782,7 +777,7 @@ Option(String).type
 
 `Unchecked(T)` 是具名字段 struct T 的候选值类型，保留字段类型、泛型参数和
 原值来源。它满足 `Unchecked(Unchecked(T)) = Unchecked(T)`。需要 T 的上下文
-完成候选值的构造；Dyn 投影保持两者的类型身份区别。
+完成候选值的构造。
 
 `@check(func)` 为 struct、newtype 或带载荷 enum variant 定义构造校验。
 具名字段 struct 的校验参数为 `Unchecked(T)`，newtype 与 variant 的校验参数
@@ -819,7 +814,7 @@ def next: Window = first <~ { offset: 10 };
 需要外部授权、关系图或最终排序信息的规则仍由掌握这些信息的函数检查，不能仅凭
 局部对象的字段完成。校验器返回 `Err(blame!(...))` 可保留具体字段的输入来源。
 
-装饰器名称遵循普通 resolve 规则。早期 `std::type_property` 模块已移除；需要自定义编译期展开时使用 `std::meta`（`@meta::auto_impl` / `@meta::attr`）。
+装饰器名称遵循普通 resolve 规则；自定义编译期展开通过 `std::meta`（`@meta::auto_impl` / `@meta::auto_inherent` / `@meta::attr`）完成。
 
 `type A = struct(B);` 声明单元素具名 tuple（newtype），具有独立的 nominal
 identity。`a.0` 返回 B，并保留载荷的类型身份和来源；其他位置索引不成立。
@@ -874,11 +869,10 @@ variant 完全相同，也不是同一个类型；alias、`use` 和 `pub use` �
 
 当前元编程装饰器通过 `std::meta` 在 Stage 0 执行：
 - `@meta::auto_impl("crate/mod:fn")`：为目标类型展开静态 `trait impl`（例如 `@fmt::Display::by`、`@service::ServiceCollection`、`@service::ServiceSources::source`、`@http::Routes::get/post`）。
+- `@meta::auto_inherent("crate/mod:fn")`：复用 `trait` 作为 `@meta::attr` 词表宿主（可单独使用或与 `@meta::auto_impl` 共存），根据目标类型结构与元数据在 Pre-Seal 阶段动态生成目标类型自身的固有 `impl[(P: Bound, ...)] Target[(P...)]`；生成结果严格服从 RFC 0327 静态边界（显式 `: TypeScheme`、E0207、package 孤儿原则、重叠一致性、`enum` variant 互斥、无静默劫持歧义、禁止 `native` 成员）。`std::meta` 对应扩展了 `auto_inherent`、`InherentMethod`、`AutoInherentOutput`、`TypeRef`（新增 `SelfType`/`Result`/`Map`/`Dict`/`Record`/`Fn`/`Never`/`Value`）与 `Expr`（新增 `MethodCallGeneric`/`AssocCall`/`RecordUpdate`）。
 - `@meta::type_fn("crate/mod:fn"[, vocab])`：把静态类型与常量数据交给 Stage 0，返回结果类型（支持内核匿名 `Record`）。
 - `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（本地函数或预构建 `sdk.wasm` 外部 `sdk_staged_call`）。
 - `@meta::indexed`：允许名义类型携带零运行期开销的规范化数据索引。
-
-早期 `std/type_property`、`std/type_desc`、`std/dyn` 运行期属性/反射接口已移除。
 
 ### 7.2 参数化类型族
 
@@ -927,7 +921,7 @@ type Right(B) = struct {next: Left(Int)};
 纯 alias 环缺少可建立的类型骨架，不能 seal。符号、类型和执行闭包的封闭条件
 见 IMPLEMENTATION.md；不完整图可以供 query/LSP 观察，但不能成为执行输入。
 
-### 7.4 静态约束与已移除的 Dyn / `interpreter!`
+### 7.4 静态类型标注（`ty!`）与数据边界
 
 ```telora
 let empty = [].ty!(Array(Int));
@@ -937,7 +931,6 @@ let truth = ty!(True, Bool);
 `ty!(expr, T)` 与 `expr.ty!(T)` 是零运行时的静态 ascription。`T` 作为 expected type
 向 `expr` 内部传递；无法证明时前端报错。它不改变 payload、名义 witness 或来源。
 
-早期的 `std::dyn`、`Dyn` 存在封装以及 `interpreter!` 高阶适配器已从语言中移除。
 外部 `Value` 到强类型业务值的转换统一使用 `codec::decode@[Target](value)` 或
 `json::decode@[Target](text)`；反向编码使用 `codec::encode(value)` 或直接输出 JSON 文本的
 `json::encode(value)`（跳过中间 `Value` 构造）。
@@ -1154,8 +1147,7 @@ let value = codec.encode(model);
 （包括 `rename_all` 后的名称），subject 保留原输入来源。codec 不在诊断中内联
 允许键集合；应用可将错误关联到提供完整字段说明的知识点。
 
-`Dyn` 是带 canonical witness 的存在类型，公共数据交换
-使用 `Value`。JSON stringify 只接受 Value，但 JSON
+公共数据交换与开放结构化数据统一使用 `Value`。JSON stringify 只接受 Value，但 JSON
 没有 Bytes 或 temporal scalar，因此含这些 variant 的 Value 必须先由显式领域 codec
 转换为 JSON 可表达的模型。
 
@@ -1247,10 +1239,7 @@ match codec.decode@[User](raw) {
 `BlameError`，不改变其 subjects 或来源。领域解码器可借此补充知识 topic，同时
 保留 codec 给出的字段路径和错误叶子位置。
 
-`string::parse` 返回 `Result(A, string::ParseError)`，错误的 value 为原始 String。
-`dyn::field/fields/array_items/tuple_items/tag/payload` 返回带 `dyn::AccessError` 的
-Result，错误的 value 为原始 Dyn。`type-desc.resolve` 使用 `ResolveError`，value
-为输入 Type。这些错误都具有 message 字段，并直接保留原输入的来源。
+`string::parse` 返回 `Result(A, string::ParseError)`，错误保留 message 字段并携带原输入 String 的来源。
 
 普通模块可以通过 `std::diagnostics` 将一次函数调用放入独立诊断
 作用域：
@@ -1363,7 +1352,7 @@ property provider 和顶层初始化；Program stage 使用显式 Host 输入执
 `codec.decode@[Target](value)` 由静态类型参数选择 `Decode` 实现，解码返回
 `Result(Target, codec::BlameError)`。`codec::encode(model)` 从 model 在 MIR 中确定的
 具体类型选择 `Encode` 实现并直接返回 `Value`；失败产生诊断，并保留失败值和编码规则的
-来源位置。Dyn 中的模型需先投影到具体类型。
+来源位置。
 复杂 concrete family 的定义模块应拥有一次完整实例化，并导出 concrete
 alias 或 typed boundary function：
 
@@ -1464,7 +1453,7 @@ Value；`dbg!` 和命令错误在 stderr 输出 JSONL record。`check`、`test`�
 绝对路径、parent traversal 或 export selector。当前只支持显式选择一个 Telora 根，
 private 文件不能作为根。它先使用既有诊断恢复流程检查和初始化完整可达图；有错误时
 不执行用例。随后按 UTF-8 公开名称执行入口直接公开的精确 `std::test::Test`，
-普通 `use` 不执行依赖模块的 Test，显式 `pub use` 按公开别名执行，容器和 Dyn 不参与发现。
+普通 `use` 不执行依赖模块的 Test，显式 `pub use` 按公开别名执行，容器中的 Test 不参与发现。
 `Test` 是标准库拥有的不透明名义类型。`should_ok`、`should_fail`、`should_fail_with`
 保存零参数 thunk；正常返回（包括 False/Err）满足 should_ok，可恢复执行失败满足
 should_fail，should_fail_with 还检查非空、区分大小写的主消息子串。预期失败在
@@ -1627,7 +1616,7 @@ query/LSP 不创建 VM，不求值 property 或顶层导出；可以保留并展
 
 符号结果区分 Bound、Unresolved、Conflicted，以及交由类型阶段处理的成员约束。
 类型槽区分 Unknown、ProxyTo、Structure、Known、Conflicted；完成求解后执行
-要求所需槽具有归一化 TypeId。诊断保留冲突证据，Unknown 不等于 Dyn。
+要求所需槽具有归一化 TypeId。诊断保留冲突证据。
 内部槽状态与 CLI/LSP 呈现格式是不同层次，工具不从运行时失败补猜静态类型。
 
 Workspace 使用 copy-on-write document snapshot 和单调 revision。每次 rebuild 绑定到
@@ -1648,7 +1637,7 @@ declarations。普通 definitions 实现 Option、Result、argv 等组合政策�
 declarations 提供需要高效 heap 观察或受控 runtime identity 的确定操作。
 
 当前通用能力包括 Array/Dict 组合、String、lexical path、SHA-256、regex、JSON codec
-、typed property、Dyn observer、文本 parse/display 等。
+、Stage 0 `std/meta`、文本 parse/display 等。
 这些 API 不授予环境或文件系统访问权限。例如 path 操作是词法操作，hash 操作只
 处理显式输入。
 
@@ -1690,7 +1679,7 @@ Ontology、analytics、build、deployment 或 Agent workflow 目前都不是语�
 
 此外，下列能力具有明确的当前限制：
 
-- 运行时反射（`std/type_desc`、`std/type_property`、`std/dyn`、`interpreter!`）已移除；编译期 Stage 0 `std/meta` 只能消费 ground 类型与平凡数据，不能在运行时产生新的泛型实例；
+- 编译期 Stage 0 `std/meta` 只消费 ground 类型与平凡数据，静态展开全部目标代码，运行时不产生新的泛型实例；
 - `--snapshot`、`--staged`、`--serve`、`--located-input` 在当前 WasmGC 运行时暂缓支持；
 - 普通 CLI 严格失败输出不保证一次展示 recovery 已收集的全部独立诊断；
 - Host-observed diagnostic 具有 severity/message/locs，但还没有稳定的领域
@@ -1776,7 +1765,7 @@ let expr: Expr = Expr::Column({alias: "orders", column: "id"});
 1. 静态解析的 source/module graph；
 2. 对不可变小型值模型的普通函数计算；
 3. MIR 静态求解的类型骨架，以及普通代码可读取的类型元数据与 property；
-4. 明确受限的 `Dyn`、诊断和 Host bridge；
+4. 显式静态边界、结构化诊断和受控 Host bridge；
 5. 具有执行终止边界、成功后原子发布的一次执行；
 6. 最终仍需 Host 赋予意义的普通输出值。
 

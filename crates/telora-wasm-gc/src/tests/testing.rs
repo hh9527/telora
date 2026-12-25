@@ -77,3 +77,43 @@ pub def t_fix: test::Test = test::with_fixtures(["a.json"], fn(v) {
         }
     }
 }
+
+#[test]
+fn test_description_with_diverging_trailing_semicolon_compiles_and_compares() {
+    let source = r#"use std::test as test;
+use std::value::{Value};
+
+def must_not_run: Fn() -> Int = fn() -> Int { fail!("must not run"); };
+def first: test::Test = test::should_ok(must_not_run);
+def second: test::Test = test::should_ok(must_not_run);
+
+pub def answer: Value = Value::Array([
+    if first == first { Value::True } else { Value::False },
+    if first != second { Value::True } else { Value::False },
+]);
+"#;
+    let mir = super::solve_mir(source).expect("solve test module");
+    let ModuleTarget::Bound(root_mod) = mir.roots[0] else {
+        panic!("root unbound");
+    };
+    let sym = *mir.exports[root_mod.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("answer export");
+    let exe = mir.seal_export(sym).expect("seal_export");
+    let engine = GcEngine::new(GcRuntimeConfig::default()).unwrap();
+    let compiled = GcCompiled::compile(&engine, &exe).unwrap();
+    let out = crate::GcSession::eval(&engine, &compiled).unwrap();
+    assert!(out.trap.is_none(), "trap: {:?}", out.trap);
+    assert!(out.diagnostics.is_empty(), "diags: {:?}", out.diagnostics);
+    assert_eq!(
+        out.value,
+        Some(crate::GcValue::Enum(
+            "Array".into(),
+            Some(Box::new(crate::GcValue::Array(vec![
+                crate::GcValue::Enum("True".into(), None),
+                crate::GcValue::Enum("True".into(), None),
+            ])))
+        ))
+    );
+}

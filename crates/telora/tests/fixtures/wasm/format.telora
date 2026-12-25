@@ -3,12 +3,12 @@ use std::value::{ Value };
 
 type State = enum { Ready };
 impl fmt::Display for State {
-    fmt: fn(value, f) { match value { State::Ready => fmt::write_str(f, "ready") } },
+    def fmt = fn(value, f) { match value { State::Ready => fmt::write_str(f, "ready") } };
 };
 type Wrapper(T) = struct { value: T };
-trait Render { render: Fn(Self) -> String };
+trait Render { decl render: Fn(Self) -> String; };
 impl(T: fmt::Display) Render for Wrapper(T) {
-    render: fn(value) { `wrapped=\{value.value}` },
+    def render = fn(value) { `wrapped=\{value.value}` };
 };
 
 def shared: fmt::Fmt = fmt::concat(["[", ":", "]"], [fmt::from_string("é🦀"), fmt::from_int(42)]);

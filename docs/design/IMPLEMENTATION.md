@@ -15,7 +15,7 @@ Rust 类型名、文件名和内存布局是实现事实，不构成公开 ABI �
 workspace/package 清单 + 所选根模块
   -> module-resolve：模块图、可达 CST（纯 Rust telora-cst）、扁平 HIR
   -> symbol-resolve：符号与引用槽闭合
-  -> type-resolve：全图类型槽、泛型实例、静态证据与 Stage 0（@meta::auto_impl / type_fn / staged_fn）闭合
+  -> type-resolve：全图类型槽、泛型实例、静态证据与 Stage 0（@meta::auto_impl / auto_inherent / type_fn / staged_fn）闭合
   -> SealedMir / SealedExecutable：类型镜像与所选执行闭包
   -> WasmGC codegen（telora-wasm-gc）或 JS codegen（telora-js）
   -> Wasmtime Session（Cranelift JIT + Collector::Copying）：加载模块、注入数据
@@ -253,6 +253,15 @@ RFC 0327 的固有 `impl` 与静态方法分派复用同一封闭求解管线：
 两层泛型作用域 `@[...]` 绑定，求解结果为 `MemberSelection::{InherentMethod, InherentAssoc, TraitMethod}`。
 `mir/executable.rs` 在 `InherentMethod` / `TraitMethod` 上遍历 `Role::Receiver` 以保持链式调用闭包完整；
 `telora-wasm-gc` 与 `telora-js` 均直接按静态实例或 evidence 发射调用（无运行期查表与 vtable）。
+
+`mir/seal.rs` 同时校验 `auto_impl_traits`、`auto_inherent_traits`、`auto_impls` 与 `auto_inherents` 的全部装饰器节点。
+
+RFC 0328 的 Stage 0 固有 `impl` 展开（`crates/telora-wasm-gc/src/auto_impl/`）与既有 `@meta::auto_impl` 共用展开循环与 `ExpansionPlan`，拆分为两个有序阶段：
+
+- **Phase A（Pre-Seal）**：在 `mir.seal()` 之前展开 `mir.auto_inherents`（缓存键 `telora.auto_inherent.output.gc.v1`），将插件输出的 `AutoInherentOutput` 渲染为卫生 `impl[(P: Bound, ...)] Target[(P...)] { ... };`（拒绝非 `TypeRef::Fn` 签名）并追加到目标模块，直至全部动态固有方法进入 `inherent_implementations`；插件 `Err(Diagnostic)` 经 `map_plugin_location` 映射回 Stage 1 源码。
+- **Phase B（Post-Seal）**：沿用既有 `mir.seal()` -> `select_auto_impls()` 流程展开入口可达的 `mir.auto_impls`。
+- 热构建共享同一 `ExpansionPlan`（以 `inherent:` 前缀区分固有展开记录），源码与插件指纹未变时单轮闭合且 `executions == 0`。
+- `expand_auto_inherents_from_initial` 提供仅 Pre-Seal 入口（当 `mir.auto_inherents.is_empty()` 时零开销直接返回）：`check --only-types` 与 `telora query` 经 `wasm_cli::expand_auto_inherents_only` 接入；LSP `mir_workspace::Workspace` 使用懒初始化 `auto_impl_cache`、`expanded_overlays`（避免覆写 `Source::File` 与丢失 `module_paths()`）并透传 `CancellationToken`。
 
 旧的保守参数流增长拒绝及其符号匹配近似已经移除；不再仅因“无法证明有限展开”而
 拒绝实例。nominal 成员原有的确定性增长检测仍提供类型布局诊断。一般实例增长由

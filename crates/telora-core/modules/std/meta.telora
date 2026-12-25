@@ -42,17 +42,25 @@ type Sym = struct {
 };
 
 type TypeRef = enum {
+    SelfType,
     Named((Sym, Array(TypeRef))),
     Param(String),
     Tuple(Array(TypeRef)),
     Array(TypeRef),
     Option(TypeRef),
+    Result((TypeRef, TypeRef)),
+    Map((TypeRef, TypeRef)),
+    Dict(TypeRef),
+    Record(Array((String, TypeRef))),
+    Fn((Array(TypeRef), TypeRef)),
     Int,
     Float,
     String,
     Bool,
     Bytes,
     Unit,
+    Never,
+    Value,
 };
 
 type AttrArg = enum {
@@ -107,6 +115,9 @@ type Expr = enum {
     SelfField(String),
     Call((Expr, Array(Expr))),
     MethodCall((Expr, String, Array(Expr))),
+    MethodCallGeneric((Expr, String, Array(TypeRef), Array(Expr))),
+    AssocCall((TypeRef, String, Array(TypeRef), Array(Expr))),
+    RecordUpdate((Expr, Array((String, Expr)))),
     FieldAccess((Expr, String)),
     Binary((String, Expr, Expr)),
     If((Expr, Expr, Expr)),
@@ -141,6 +152,20 @@ type ImplBound = struct {
 type AutoImplOutput = struct {
     bounds: Array(ImplBound),
     methods: Array(ImplMethod),
+};
+
+type InherentMethod = struct {
+    name: String,
+    is_pub: Bool,
+    type_params: Array(String),
+    type_param_bounds: Array(ImplBound),
+    signature: TypeRef,
+    body: Expr,
+};
+
+type AutoInherentOutput = struct {
+    bounds: Array(ImplBound),
+    methods: Array(InherentMethod),
 };
 
 type Diagnostic = struct {
@@ -245,6 +270,7 @@ type StagedCallOutput = struct {
 };
 
 def auto_impl: Fn(String) -> Unit = fn(_entry) { () };
+def auto_inherent: Fn(String) -> Unit = fn(_entry) { () };
 def auto_impl_params: Fn(ParamMode) -> Unit = fn(_mode) { () };
 def attr: Fn(TargetSite) -> Unit = fn(_site) { () };
 def attr_for: Fn(Type, TargetSite, Attr) -> Unit = fn(_trait_ty, _site, _attr) { () };
@@ -272,6 +298,8 @@ pub use self::{
     ImplMethod,
     ImplBound,
     AutoImplOutput,
+    InherentMethod,
+    AutoInherentOutput,
     Diagnostic,
     TypeFn,
     TypeIndex,
@@ -288,6 +316,7 @@ pub use self::{
     StagedCallInput,
     StagedCallOutput,
     auto_impl,
+    auto_inherent,
     auto_impl_params,
     attr,
     attr_for,

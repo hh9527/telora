@@ -424,6 +424,17 @@ impl Mir {
                 recorded[node.index()] = true;
             }
         }
+        for spec in &self.auto_inherent_traits {
+            for &node in &spec.marker_nodes {
+                let Some(hir) = self.hir.get(node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[node.index()] = true;
+            }
+        }
         for spec in &self.auto_impl_attrs {
             for &node in &spec.marker_nodes {
                 let Some(hir) = self.hir.get(node.index()) else {
@@ -436,6 +447,17 @@ impl Mir {
             }
         }
         for record in &self.auto_impls {
+            for attr_use in &record.attr_uses {
+                let Some(hir) = self.hir.get(attr_use.decorator_node.index()) else {
+                    return false;
+                };
+                if !matches!(hir.kind, HirKind::Decorator { .. }) {
+                    return false;
+                }
+                recorded[attr_use.decorator_node.index()] = true;
+            }
+        }
+        for record in &self.auto_inherents {
             for attr_use in &record.attr_uses {
                 let Some(hir) = self.hir.get(attr_use.decorator_node.index()) else {
                     return false;

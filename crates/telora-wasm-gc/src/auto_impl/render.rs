@@ -9,6 +9,9 @@ pub enum MetaExpr {
     SelfField(String),
     Call((Box<MetaExpr>, Vec<MetaExpr>)),
     MethodCall((Box<MetaExpr>, String, Vec<MetaExpr>)),
+    MethodCallGeneric((Box<MetaExpr>, String, Vec<DeserializeTypeRef>, Vec<MetaExpr>)),
+    AssocCall((DeserializeTypeRef, String, Vec<DeserializeTypeRef>, Vec<MetaExpr>)),
+    RecordUpdate((Box<MetaExpr>, Vec<(String, MetaExpr)>)),
     FieldAccess((Box<MetaExpr>, String)),
     Binary((String, Box<MetaExpr>, Box<MetaExpr>)),
     If((Box<MetaExpr>, Box<MetaExpr>, Box<MetaExpr>)),
@@ -32,17 +35,25 @@ pub enum MetaExpr {
 
 #[derive(Clone, Debug, Deserialize)]
 pub enum DeserializeTypeRef {
+    SelfType,
     Named((MetaSym, Vec<DeserializeTypeRef>)),
     Param(String),
     Tuple(Vec<DeserializeTypeRef>),
     Array(Box<DeserializeTypeRef>),
     Option(Box<DeserializeTypeRef>),
+    Result((Box<DeserializeTypeRef>, Box<DeserializeTypeRef>)),
+    Map((Box<DeserializeTypeRef>, Box<DeserializeTypeRef>)),
+    Dict(Box<DeserializeTypeRef>),
+    Record(Vec<(String, DeserializeTypeRef)>),
+    Fn((Vec<DeserializeTypeRef>, Box<DeserializeTypeRef>)),
     Int,
     Float,
     String,
     Bool,
     Bytes,
     Unit,
+    Never,
+    Value,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -64,6 +75,22 @@ pub struct MetaAutoImplOutput {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct MetaInherentMethod {
+    pub name: String,
+    pub is_pub: bool,
+    pub type_params: Vec<String>,
+    pub type_param_bounds: Vec<MetaImplBound>,
+    pub signature: DeserializeTypeRef,
+    pub body: MetaExpr,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MetaAutoInherentOutput {
+    pub bounds: Vec<MetaImplBound>,
+    pub methods: Vec<MetaInherentMethod>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct MetaDiagnostic {
     pub message: String,
     pub loc: Option<MetaLoc>,
@@ -72,6 +99,12 @@ pub struct MetaDiagnostic {
 #[derive(Clone, Debug, Deserialize)]
 pub enum PluginResult {
     Ok(MetaAutoImplOutput),
+    Err(MetaDiagnostic),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub enum InherentPluginResult {
+    Ok(MetaAutoInherentOutput),
     Err(MetaDiagnostic),
 }
 
@@ -116,6 +149,30 @@ impl<'a> AliasEnv<'a> {
                 Self::collect_expr(recv, modules);
                 for arg in args {
                     Self::collect_expr(arg, modules);
+                }
+            }
+            MetaExpr::MethodCallGeneric((recv, _, tys, args)) => {
+                Self::collect_expr(recv, modules);
+                for ty in tys {
+                    Self::collect_type_ref(ty, modules);
+                }
+                for arg in args {
+                    Self::collect_expr(arg, modules);
+                }
+            }
+            MetaExpr::AssocCall((recv_ty, _, tys, args)) => {
+                Self::collect_type_ref(recv_ty, modules);
+                for ty in tys {
+                    Self::collect_type_ref(ty, modules);
+                }
+                for arg in args {
+                    Self::collect_expr(arg, modules);
+                }
+            }
+            MetaExpr::RecordUpdate((base, fields)) => {
+                Self::collect_expr(base, modules);
+                for (_, val) in fields {
+                    Self::collect_expr(val, modules);
                 }
             }
             MetaExpr::FieldAccess((recv, _)) => Self::collect_expr(recv, modules),
@@ -200,10 +257,61 @@ impl<'a> AliasEnv<'a> {
                     Self::collect_type_ref(item, modules);
                 }
             }
-            DeserializeTypeRef::Array(inner) | DeserializeTypeRef::Option(inner) => {
+            DeserializeTypeRef::Array(inner)
+            | DeserializeTypeRef::Option(inner)
+            | DeserializeTypeRef::Dict(inner) => {
                 Self::collect_type_ref(inner, modules);
             }
+            DeserializeTypeRef::Result((ok, err)) => {
+                Self::collect_type_ref(ok, modules);
+                Self::collect_type_ref(err, modules);
+            }
+            DeserializeTypeRef::Map((k, v)) => {
+                Self::collect_type_ref(k, modules);
+                Self::collect_type_ref(v, modules);
+            }
+            DeserializeTypeRef::Record(fields) => {
+                for (_, fty) in fields {
+                    Self::collect_type_ref(fty, modules);
+                }
+            }
+            DeserializeTypeRef::Fn((params, ret)) => {
+                for p in params {
+                    Self::collect_type_ref(p, modules);
+                }
+                Self::collect_type_ref(ret, modules);
+            }
+            DeserializeTypeRef::Value => {
+                modules.insert("std/value".to_owned());
+            }
             _ => {}
+        }
+    }
+
+    fn build_from_modules(
+        target_module: &'a str,
+        target: &'a MetaTypeDecl,
+        mut modules: BTreeSet<String>,
+        unique_tag: &str,
+    ) -> Self {
+        modules.remove(target_module);
+        modules.remove("");
+        let mut aliases = BTreeMap::new();
+        for (idx, module) in modules.into_iter().enumerate() {
+            aliases.insert(module, format!("__ai_{unique_tag}_m{idx}"));
+        }
+        let target_enum_prefix = if matches!(target.kind, super::input::MetaTypeKind::Enum) {
+            Some((
+                target.sym.name.as_str(),
+                target.variants.iter().map(|v| v.name.as_str()).collect(),
+            ))
+        } else {
+            None
+        };
+        Self {
+            target_module,
+            target_enum_prefix,
+            aliases,
         }
     }
 
@@ -226,25 +334,7 @@ impl<'a> AliasEnv<'a> {
         for method in &output.methods {
             Self::collect_expr(&method.body, &mut modules);
         }
-        modules.remove(target_module);
-        modules.remove("");
-        let mut aliases = BTreeMap::new();
-        for (idx, module) in modules.into_iter().enumerate() {
-            aliases.insert(module, format!("__ai_{unique_tag}_m{idx}"));
-        }
-        let target_enum_prefix = if matches!(target.kind, super::input::MetaTypeKind::Enum) {
-            Some((
-                target.sym.name.as_str(),
-                target.variants.iter().map(|v| v.name.as_str()).collect(),
-            ))
-        } else {
-            None
-        };
-        Self {
-            target_module,
-            target_enum_prefix,
-            aliases,
-        }
+        Self::build_from_modules(target_module, target, modules, unique_tag)
     }
 
     fn sym_ref(&self, sym: &MetaSym) -> String {
@@ -259,16 +349,47 @@ impl<'a> AliasEnv<'a> {
 
     fn render_type_ref(&self, ty: &DeserializeTypeRef) -> String {
         match ty {
+            DeserializeTypeRef::SelfType => "Self".into(),
             DeserializeTypeRef::Int => "Int".into(),
             DeserializeTypeRef::Float => "Float".into(),
             DeserializeTypeRef::String => "String".into(),
             DeserializeTypeRef::Bool => "Bool".into(),
             DeserializeTypeRef::Bytes => "Bytes".into(),
             DeserializeTypeRef::Unit => "Unit".into(),
+            DeserializeTypeRef::Never => "Never".into(),
+            DeserializeTypeRef::Value => {
+                if let Some(alias) = self.aliases.get("std/value") {
+                    format!("{alias}::Value")
+                } else {
+                    "Value".into()
+                }
+            }
             DeserializeTypeRef::Param(name) => name.clone(),
             DeserializeTypeRef::Array(inner) => format!("Array({})", self.render_type_ref(inner)),
             DeserializeTypeRef::Option(inner) => {
                 format!("Option({})", self.render_type_ref(inner))
+            }
+            DeserializeTypeRef::Result((ok, err)) => format!(
+                "Result({}, {})",
+                self.render_type_ref(ok),
+                self.render_type_ref(err)
+            ),
+            DeserializeTypeRef::Map((k, v)) => format!(
+                "Map({}, {})",
+                self.render_type_ref(k),
+                self.render_type_ref(v)
+            ),
+            DeserializeTypeRef::Dict(v) => format!("Dict({})", self.render_type_ref(v)),
+            DeserializeTypeRef::Record(fields) => {
+                let parts: Vec<_> = fields
+                    .iter()
+                    .map(|(k, t)| format!("{k}: {}", self.render_type_ref(t)))
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+            DeserializeTypeRef::Fn((params, ret)) => {
+                let parts: Vec<_> = params.iter().map(|p| self.render_type_ref(p)).collect();
+                format!("Fn({}) -> {}", parts.join(", "), self.render_type_ref(ret))
             }
             DeserializeTypeRef::Tuple(items) => {
                 let parts: Vec<_> = items.iter().map(|t| self.render_type_ref(t)).collect();
@@ -323,6 +444,40 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
                 .map(|a| render_expr(env, a))
                 .collect::<Result<_, _>>()?;
             format!("{recv}.{method}({})", args.join(", "))
+        }
+        MetaExpr::MethodCallGeneric((recv, method, tys, args)) => {
+            let recv = render_expr(env, recv)?;
+            let args: Vec<_> = args
+                .iter()
+                .map(|a| render_expr(env, a))
+                .collect::<Result<_, _>>()?;
+            if tys.is_empty() {
+                format!("{recv}.{method}({})", args.join(", "))
+            } else {
+                let tys: Vec<_> = tys.iter().map(|t| env.render_type_ref(t)).collect();
+                format!("{recv}.{method}@[{}]({})", tys.join(", "), args.join(", "))
+            }
+        }
+        MetaExpr::AssocCall((recv_ty, method, tys, args)) => {
+            let head = env.render_type_ref(recv_ty);
+            let args: Vec<_> = args
+                .iter()
+                .map(|a| render_expr(env, a))
+                .collect::<Result<_, _>>()?;
+            if tys.is_empty() {
+                format!("{head}::{method}({})", args.join(", "))
+            } else {
+                let tys: Vec<_> = tys.iter().map(|t| env.render_type_ref(t)).collect();
+                format!("{head}::{method}@[{}]({})", tys.join(", "), args.join(", "))
+            }
+        }
+        MetaExpr::RecordUpdate((base, fields)) => {
+            let base = render_expr(env, base)?;
+            let mut entries = Vec::with_capacity(fields.len());
+            for (key, val) in fields {
+                entries.push(format!("{key}: {}", render_expr(env, val)?));
+            }
+            format!("({base} <~ {{ {} }})", entries.join(", "))
         }
         MetaExpr::FieldAccess((recv, field)) => {
             let recv = render_expr(env, recv)?;
@@ -519,6 +674,106 @@ pub fn render_auto_impl_snippet(
     for method in &output.methods {
         let body = render_expr(&env, &method.body)?;
         let _ = writeln!(out, "    def {} = {body};", method.name);
+    }
+    out.push_str("};\n");
+    Ok(out)
+}
+
+pub fn render_auto_inherent_snippet(
+    target_module: &str,
+    target: &MetaTypeDecl,
+    output: &MetaAutoInherentOutput,
+    unique_tag: &str,
+) -> Result<String, String> {
+    let mut modules = BTreeSet::new();
+    for bound in &output.bounds {
+        if !bound.trait_sym.module.is_empty() {
+            modules.insert(bound.trait_sym.module.clone());
+        }
+    }
+    for method in &output.methods {
+        if !matches!(method.signature, DeserializeTypeRef::Fn(_)) {
+            return Err(format!(
+                "AutoInherent method `{}` must have a `TypeRef::Fn` signature",
+                method.name
+            ));
+        }
+        for bound in &method.type_param_bounds {
+            if !bound.trait_sym.module.is_empty() {
+                modules.insert(bound.trait_sym.module.clone());
+            }
+        }
+        AliasEnv::collect_type_ref(&method.signature, &mut modules);
+        AliasEnv::collect_expr(&method.body, &mut modules);
+    }
+
+    let env = AliasEnv::build_from_modules(target_module, target, modules, unique_tag);
+    let mut out = String::new();
+    out.push('\n');
+    for (module, alias) in &env.aliases {
+        let path = use_path_for_module(target_module, module);
+        let _ = writeln!(out, "use {path} as {alias};");
+    }
+
+    let mut bounds_by_param: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for bound in &output.bounds {
+        bounds_by_param
+            .entry(bound.param.as_str())
+            .or_default()
+            .push(env.sym_ref(&bound.trait_sym));
+    }
+
+    let target_name = &target.sym.name;
+    if target.type_params.is_empty() {
+        let _ = writeln!(out, "impl {target_name} {{");
+    } else {
+        let param_decls: Vec<_> = target
+            .type_params
+            .iter()
+            .map(|p| {
+                if let Some(traits) = bounds_by_param.get(p.as_str()) {
+                    format!("{p}: {}", traits.join(" + "))
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        let param_args = target.type_params.join(", ");
+        let _ = writeln!(
+            out,
+            "impl({}) {target_name}({param_args}) {{",
+            param_decls.join(", ")
+        );
+    }
+
+    for method in &output.methods {
+        let vis = if method.is_pub { "pub " } else { "" };
+        let mut method_bounds: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for bound in &method.type_param_bounds {
+            method_bounds
+                .entry(bound.param.as_str())
+                .or_default()
+                .push(env.sym_ref(&bound.trait_sym));
+        }
+        let for_prefix = if method.type_params.is_empty() {
+            String::new()
+        } else {
+            let params: Vec<_> = method
+                .type_params
+                .iter()
+                .map(|p| {
+                    if let Some(traits) = method_bounds.get(p.as_str()) {
+                        format!("{p}: {}", traits.join(" + "))
+                    } else {
+                        p.clone()
+                    }
+                })
+                .collect();
+            format!("for({}) ", params.join(", "))
+        };
+        let sig = env.render_type_ref(&method.signature);
+        let body = render_expr(&env, &method.body)?;
+        let _ = writeln!(out, "    {vis}def {}: {for_prefix}{sig} = {body};", method.name);
     }
     out.push_str("};\n");
     Ok(out)

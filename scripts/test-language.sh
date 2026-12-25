@@ -12,8 +12,12 @@ if [[ ! -x "$telora_bin" ]]; then
     echo "telora binary is not executable: $telora_bin" >&2
     exit 2
 fi
-if ! command -v jaq >/dev/null 2>&1; then
-    echo "jaq is required" >&2
+if command -v jaq >/dev/null 2>&1; then
+    jq_bin=jaq
+elif command -v jq >/dev/null 2>&1; then
+    jq_bin=jq
+else
+    echo "jaq or jq is required" >&2
     exit 2
 fi
 
@@ -130,8 +134,8 @@ generated="$build_root/check-all.telora"
     echo '};'
     echo 'type CheckerService = struct {};'
     echo 'impl entry::TransformService for CheckerService {'
-    echo '    init: fn(ctx) { {}.ty!(Self) },'
-    echo '    transform: fn(self, input) {'
+    echo '    def init = fn(ctx) { {}.ty!(Self) };'
+    echo '    def transform = fn(self, input) {'
     echo '    let actual = match input {'
     echo '        Value::Object(values) => values,'
     echo '        _ => fail!("actual test observations must be an object"),'
@@ -142,7 +146,7 @@ generated="$build_root/check-all.telora"
             printf '        "%s": case_%s::check(required(actual, "%s")),\n' \
                 "${cases[$index]}" "$index" "${cases[$index]}"
         elif [[ ${case_checks[$index]} -eq 2 ]]; then
-            expected=$(jaq -Rs 'split("\r\n") | join("\n") | split("\r") | join("\n") | rtrimstr("\n")' "$workspace/src/${cases[$index]}/expected.txt")
+            expected=$("$jq_bin" -Rs 'split("\r\n") | join("\n") | split("\r") | join("\n") | rtrimstr("\n")' "$workspace/src/${cases[$index]}/expected.txt")
             printf '        "%s": if support::failed_with(required(actual, "%s"), %s) { Value::True } else { Value::False },\n' \
                 "${cases[$index]}" "${cases[$index]}" "$expected"
         else
@@ -151,17 +155,17 @@ generated="$build_root/check-all.telora"
         fi
     done
     echo '    })'
-    echo '    },'
+    echo '    };'
     echo '};'
     echo '@entry::ServiceCollection'
     echo 'pub type MainService = struct { @entry::ServiceCollection::slot("transform") checker: CheckerService };'
 } >"$generated"
 
 printf '%s\n' '{"version":1,"members":["."]}' >"$workspace/telora-config.json"
-jaq -n \
+"$jq_bin" -n \
     '{name:"language_tests",dependencies:[]}' \
     >"$workspace/telora-crate.json"
-jaq -n \
+"$jq_bin" -n \
     '{version:1,packages:{"language_tests":{source:{workspace:""},dependencies:[]}}}' \
     >"$workspace/telora-lock.json"
 
@@ -207,7 +211,7 @@ for case_id in "${cases[@]}"; do
     exit_code=$?
     set -e
 
-    jaq -n \
+    "$jq_bin" -n \
         --arg key "$case_id" \
         --argjson exit_code "$exit_code" \
         --slurpfile stdout "$raw_stdout" \
@@ -217,9 +221,9 @@ for case_id in "${cases[@]}"; do
 done
 
 observations="$build_root/observations.json"
-jaq -s 'from_entries' "$entries" >"$observations"
+"$jq_bin" -s 'from_entries' "$entries" >"$observations"
 request="$build_root/request.json"
-jaq -n --slurpfile observations "$observations" '{method:"transform",input:$observations[0]}' >"$request"
+"$jq_bin" -n --slurpfile observations "$observations" '{method:"transform",input:$observations[0]}' >"$request"
 cp "$generated" "$workspace/src/lib.telora"
 
 check_stdout="$build_root/check.stdout.json"
@@ -233,15 +237,15 @@ check_exit=$?
 set -e
 
 if [[ $check_exit -ne 0 ]]; then
-    jaq -s '.' "$check_stderr" >&2
+    "$jq_bin" -s '.' "$check_stderr" >&2
     exit "$check_exit"
 fi
 
-if ! jaq -e 'all(.[]; . == true)' "$check_stdout" >/dev/null; then
-    jaq -n --slurpfile results "$check_stdout" \
+if ! "$jq_bin" -e 'all(.[]; . == true)' "$check_stdout" >/dev/null; then
+    "$jq_bin" -n --slurpfile results "$check_stdout" \
         '{status:"error",results:$results[0]}'
     exit 1
 fi
 
-jaq -n --argjson total "${#cases[@]}" \
+"$jq_bin" -n --argjson total "${#cases[@]}" \
     '{status:"ok",total:$total}'

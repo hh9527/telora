@@ -1733,3 +1733,141 @@ pub def answer: Value = {
         })
     );
 }
+
+#[test]
+fn stage0_auto_inherent_dynamic_methods_and_constrained_impl_work_in_js() {
+    let entity_plugin_src = r#"use std::meta as meta;
+use std::array as array;
+
+def has_attr: Fn(Array(meta::AttrInstance), String) -> Bool = fn(attrs, target_name) {
+    array::any(attrs, fn(attr) { attr.attr.name == target_name })
+};
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(input) {
+    let with_key = array::fold(input.target.fields, [].ty!(Array(meta::InherentMethod)), fn(acc, f) {
+        if has_attr(f.attrs, "id") {
+            let key_method: meta::InherentMethod = {
+                name: "key",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], f.ty)),
+                body: meta::Expr::Lambda((["self"], meta::Expr::SelfField(f.name))),
+            };
+            array::push(acc, key_method)
+        } else {
+            acc
+        }
+    });
+    let all_methods = array::fold(input.target.fields, with_key, fn(acc, f) {
+        let setter: meta::InherentMethod = {
+            name: `with_\{f.name}`,
+            is_pub: True,
+            type_params: [],
+            type_param_bounds: [],
+            signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType, f.ty], meta::TypeRef::SelfType)),
+            body: meta::Expr::Lambda((
+                ["self", "v"],
+                meta::Expr::RecordUpdate((
+                    meta::Expr::Var("self"),
+                    [(f.name, meta::Expr::Var("v"))],
+                )),
+            )),
+        };
+        array::push(acc, setter)
+    });
+    Ok({ bounds: [], methods: all_methods })
+};
+"#;
+
+    let box_plugin_src = r#"use std::meta as meta;
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(_input) {
+    let display_sym: meta::Sym = { module: "std/fmt", name: "Display" };
+    let to_string_sym: meta::Sym = { module: "std/fmt", name: "to_string" };
+    let join_sym: meta::Sym = { module: "std/string", name: "join" };
+    Ok({
+        bounds: [{ param: "A", trait_sym: display_sym }],
+        methods: [
+            {
+                name: "display_label",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], meta::TypeRef::String)),
+                body: meta::Expr::Lambda((
+                    ["self"],
+                    meta::Expr::SymRef((
+                        join_sym,
+                        [
+                            meta::Expr::ArrayLit([
+                                meta::Expr::LitString("box"),
+                                meta::Expr::SymRef((to_string_sym, [meta::Expr::SelfField("value")])),
+                            ]),
+                            meta::Expr::LitString(":"),
+                        ],
+                    )),
+                )),
+            },
+        ],
+    })
+};
+"#;
+
+    let app_src = r#"use std::meta as meta;
+
+@meta::auto_inherent("entity_plugin/lib:expand")
+trait Entity {
+    @meta::attr(Field)
+    decl id;
+};
+
+@meta::auto_inherent("box_plugin/lib:expand")
+trait BoxMeta {};
+
+@Entity
+type User = struct {
+    @Entity::id
+    user_id: Int,
+    name: String,
+};
+
+@BoxMeta
+type Box(A) = struct { value: A };
+
+pub def answer: (Int, String, String) = {
+    let u: User = { user_id: 9, name: "Alice" };
+    let u2 = u.with_name("Bob");
+    let b: Box(Int) = { value: 42 };
+    (u2.key(), u2.name, b.display_label())
+};
+"#;
+
+    let mut sources = BTreeMap::from([("app".to_owned(), app_src.to_owned())]);
+    let plugins = BTreeMap::from([
+        ("entity_plugin".to_owned(), entity_plugin_src.to_owned()),
+        ("box_plugin".to_owned(), box_plugin_src.to_owned()),
+    ]);
+    let mut cache = AutoImplCache::default();
+    let mir = telora_wasm_gc::auto_impl::expand_auto_impls_in_mir(
+        &mut sources,
+        "app",
+        "answer",
+        plugins,
+        &mut cache,
+    )
+    .map_err(|(m, e)| (m.map(|x| x.diagnostics), e))
+    .expect("expand auto_inherent");
+    let sealed = mir.seal().expect("seal mir");
+    let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("root unbound");
+    };
+    let sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("answer export");
+    let exe = sealed.seal_export(sym).expect("seal export");
+    let js_mod = compile_export(&exe).expect("compile js");
+    let out = eval_js_with_bridge(&[&js_mod], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(out, serde_json::json!([9, "Bob", "box:42"]));
+}

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
-    AutoImplRecord, AutoImplSite, HirId, HirKind, Mir, ResolveState, Role, SymbolId, SymbolKind,
-    TypeConstructor, TypeId, TypeOperation, TypeState,
+    AutoImplAttrUse, AutoImplRecord, AutoImplSite, AutoInherentRecord, HirId, HirKind, Mir,
+    ResolveState, Role, SymbolId, SymbolKind, TypeConstructor, TypeId, TypeOperation, TypeState,
 };
 use telora_core::source::{Location, TextRange};
 
@@ -28,17 +28,25 @@ pub enum MetaTypeKind {
 
 #[derive(Clone, Debug, Serialize)]
 pub enum MetaTypeRef {
+    SelfType,
     Named((MetaSym, Vec<MetaTypeRef>)),
     Param(String),
     Tuple(Vec<MetaTypeRef>),
     Array(Box<MetaTypeRef>),
     Option(Box<MetaTypeRef>),
+    Result((Box<MetaTypeRef>, Box<MetaTypeRef>)),
+    Map((Box<MetaTypeRef>, Box<MetaTypeRef>)),
+    Dict(Box<MetaTypeRef>),
+    Record(Vec<(String, MetaTypeRef)>),
+    Fn((Vec<MetaTypeRef>, Box<MetaTypeRef>)),
     Int,
     Float,
     String,
     Bool,
     Bytes,
     Unit,
+    Never,
+    Value,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -146,21 +154,77 @@ pub fn meta_type_ref(mir: &Mir, ty: TypeId) -> MetaTypeRef {
                 .unwrap_or(MetaTypeRef::Unit);
             MetaTypeRef::Option(Box::new(elem))
         }
-        TypeConstructor::Parameter(sym) => MetaTypeRef::Param(mir.symbols[sym.index()].name.clone()),
-        TypeConstructor::Nominal(sym) => MetaTypeRef::Named((
-            meta_sym(mir, *sym),
-            resolved
+        TypeConstructor::Result => {
+            let ok = resolved
                 .arguments
-                .iter()
-                .filter(|&&a| {
-                    !matches!(
-                        mir.types[a.index()].constructor,
-                        TypeConstructor::TypeIndex(_)
-                    )
-                })
+                .first()
                 .map(|&a| meta_type_ref(mir, a))
+                .unwrap_or(MetaTypeRef::Unit);
+            let err = resolved
+                .arguments
+                .get(1)
+                .map(|&a| meta_type_ref(mir, a))
+                .unwrap_or(MetaTypeRef::Unit);
+            MetaTypeRef::Result((Box::new(ok), Box::new(err)))
+        }
+        TypeConstructor::Dict => {
+            // Column maps store [V, K] internally.
+            let val = resolved
+                .arguments
+                .first()
+                .map(|&a| meta_type_ref(mir, a))
+                .unwrap_or(MetaTypeRef::Unit);
+            let key = resolved.arguments.get(1).copied();
+            if key.is_none_or(|k| mir.types[k.index()].constructor == TypeConstructor::String) {
+                MetaTypeRef::Dict(Box::new(val))
+            } else {
+                MetaTypeRef::Map((Box::new(meta_type_ref(mir, key.unwrap())), Box::new(val)))
+            }
+        }
+        TypeConstructor::Record(fields) => MetaTypeRef::Record(
+            fields
+                .iter()
+                .zip(&resolved.arguments)
+                .map(|(name, &a)| (name.clone(), meta_type_ref(mir, a)))
                 .collect(),
-        )),
+        ),
+        TypeConstructor::Function => {
+            if let Some((&ret, params)) = resolved.arguments.split_last() {
+                MetaTypeRef::Fn((
+                    params.iter().map(|&p| meta_type_ref(mir, p)).collect(),
+                    Box::new(meta_type_ref(mir, ret)),
+                ))
+            } else {
+                MetaTypeRef::Unit
+            }
+        }
+        TypeConstructor::Never => MetaTypeRef::Never,
+        TypeConstructor::Parameter(sym) => MetaTypeRef::Param(mir.symbols[sym.index()].name.clone()),
+        TypeConstructor::Nominal(sym) => {
+            let info = &mir.symbols[sym.index()];
+            let is_std_value = info.name == "Value"
+                && info
+                    .module
+                    .is_some_and(|m| mir.modules[m.index()].name == "std/value");
+            if is_std_value && resolved.arguments.is_empty() {
+                MetaTypeRef::Value
+            } else {
+                MetaTypeRef::Named((
+                    meta_sym(mir, *sym),
+                    resolved
+                        .arguments
+                        .iter()
+                        .filter(|&&a| {
+                            !matches!(
+                                mir.types[a.index()].constructor,
+                                TypeConstructor::TypeIndex(_)
+                            )
+                        })
+                        .map(|&a| meta_type_ref(mir, a))
+                        .collect(),
+                ))
+            }
+        }
         _ => MetaTypeRef::Unit,
     }
 }
@@ -264,14 +328,43 @@ pub fn build_auto_impl_input(
     mir: &Mir,
     record: &AutoImplRecord,
 ) -> Result<MetaAutoImplInput, String> {
+    build_auto_input_parts(
+        mir,
+        record.target_symbol,
+        record.trait_symbol,
+        &record.attr_uses,
+        record.location,
+    )
+}
+
+pub fn build_auto_inherent_input(
+    mir: &Mir,
+    record: &AutoInherentRecord,
+) -> Result<MetaAutoImplInput, String> {
+    build_auto_input_parts(
+        mir,
+        record.target_symbol,
+        record.trait_symbol,
+        &record.attr_uses,
+        record.location,
+    )
+}
+
+fn build_auto_input_parts(
+    mir: &Mir,
+    target_symbol: SymbolId,
+    trait_symbol: SymbolId,
+    attr_uses: &[AutoImplAttrUse],
+    location: Location,
+) -> Result<MetaAutoImplInput, String> {
     let target_def = mir
         .type_definitions
         .iter()
-        .find(|def| def.symbol == record.target_symbol)
+        .find(|def| def.symbol == target_symbol)
         .ok_or_else(|| {
             format!(
                 "AutoImpl target `{}` has no type definition",
-                mir.symbols[record.target_symbol.index()].name
+                mir.symbols[target_symbol.index()].name
             )
         })?;
 
@@ -282,7 +375,7 @@ pub fn build_auto_impl_input(
         other => {
             return Err(format!(
                 "AutoImpl target `{}` has unsupported kind {other:?}",
-                mir.symbols[record.target_symbol.index()].name
+                mir.symbols[target_symbol.index()].name
             ));
         }
     };
@@ -300,12 +393,12 @@ pub fn build_auto_impl_input(
 
     let mut type_attrs = Vec::new();
     let mut member_attrs: BTreeMap<String, Vec<MetaAttrInstance>> = BTreeMap::new();
-    let trait_module = mir.symbols[record.trait_symbol.index()]
+    let trait_module = mir.symbols[trait_symbol.index()]
         .module
         .map(|m| mir.modules[m.index()].name.clone())
         .unwrap_or_default();
-    for attr_use in &record.attr_uses {
-        let positions = expr_positions.get(&(record.trait_symbol, attr_use.attr_name.clone()));
+    for attr_use in attr_uses {
+        let positions = expr_positions.get(&(trait_symbol, attr_use.attr_name.clone()));
         let mut args = Vec::with_capacity(attr_use.args.len());
         for (idx, &arg_node) in attr_use.args.iter().enumerate() {
             let is_expr_ref = positions.is_some_and(|set| set.contains(&idx));
@@ -374,7 +467,7 @@ pub fn build_auto_impl_input(
         }
     }
 
-    let target_sym = meta_sym(mir, record.target_symbol);
+    let target_sym = meta_sym(mir, target_symbol);
     let mut trait_attrs = Vec::new();
     for sym in &mir.symbols {
         if let SymbolKind::Declaration(_) = sym.kind
@@ -393,9 +486,9 @@ pub fn build_auto_impl_input(
             fields,
             variants,
             attrs: type_attrs,
-            loc: meta_loc(mir, record.location),
+            loc: meta_loc(mir, location),
         },
-        trait_sym: meta_sym(mir, record.trait_symbol),
+        trait_sym: meta_sym(mir, trait_symbol),
         trait_attrs,
     })
 }

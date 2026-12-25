@@ -217,7 +217,7 @@ telora test fixtures
 ```
 
 `NAME` 是 `tests/` 下不带后缀的入口路径，支持子目录；当前每次显式选择一个入口。
-Test 必须由入口直接公开导出，放在 Array、Dict 或 Dyn 中不会被发现。普通 import
+Test 必须由入口直接公开导出，放在 Array 或 Dict 中不会被发现。普通 import
 不会执行依赖的 Test；显式重导出会按公开别名执行，同一 Test 的两个别名计为两次。
 
 查看退出码与 `telora.test/v2` summary，确认有用例执行、没有失败且没有中止。

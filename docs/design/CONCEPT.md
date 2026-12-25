@@ -298,12 +298,6 @@ Family 不是普通 metadata function，不能作为 higher-kinded 类型参数�
 常量替换。无生产 alias 环和持续增长的参数环被拒绝；展开另受编译期深度、
 宽度保护。保护触限不是无限递归证明。
 
-### `Dyn`
-
-`Dyn` 是狭窄的 existential package，保留值、权威类型关系和 provenance。投影
-需要 type witness，并比较精确的类型身份。`Dyn` 不是 unchecked cast，也不是
-polymorphism 的通用替代品。
-
 ### `Never`
 
 `Never` 是公开契约中可见的无居住者（bottom）静态类型，表示一条路径不产生普通值。
@@ -354,21 +348,22 @@ Interpreter、静态 trait implementation 和 codegen 都可以把封闭类型
 `Property(P)` 静态证明 `Ty(T, P)` 的声明关系，不要求先执行 provider。普通反射仍返回
 `Option(P)`；约束只证明 property 存在，不根据 payload 内容选择 implementation。
 
-### 编译期元编程与已移除的运行期反射
+### 编译期元编程（Stage 0 `std/meta`）
 
-早期设计的运行期反射模块（`std/type_desc`、`std/type_property`、`std/dyn`、`std/type_memorizer`）及 `interpreter!` 高阶适配器已从语言中移除。当前的元编程与类型导向代码生成统一通过编译期 Stage 0 `std/meta` 协议完成：
+编译期元编程与类型导向代码生成统一通过 Stage 0 `std/meta` 协议完成：
 
 - `@meta::auto_impl`：在编译期为目标类型展开静态 `trait impl`（如 `Display`、`ServiceSources`、`ServiceCollection`、`Routes`）；
+- `@meta::auto_inherent`：在编译期按类型结构与注解动态生成目标类型自身的固有 `impl`（如 `with_<field>`、主键查询及受约束固有方法）；
 - `@meta::type_fn`：把已知类型实参和常量数据投影为 `TypeData` 交给 Stage 0 纯计算，返回结果类型（可包含内核匿名 `Record`）；
 - `@meta::staged_fn`：在编译期计算结果类型并冻结 `plan: Value`，运行期仅执行对应 `runtime_fn`（本地或预构建 `sdk.wasm` 的外部 `sdk_staged_call`）；
 - `@meta::indexed`：允许为类型附加零运行期开销的规范化数据索引。
 
-Stage 0 只看到平凡数据（`std::meta` 中的 `TypeData`、`OpaqueTypeDecl`、`Value` 等），不直接持有 Stage 1 运行时对象或堆引用。
+Stage 0 只处理平凡数据（`std::meta` 中的 `TypeData`、`OpaqueTypeDecl`、`Value` 等），不直接持有 Stage 1 运行时对象或堆引用。
 
 ### Tool Stage
 
-**工具阶段**包含编译期 Stage 0 插件执行（`@meta::auto_impl`、`@meta::type_fn`、`@meta::staged_fn`）以及静态闭合后的顶层值初始化。
-Stage 0 只处理平凡数据，结果在进入 Stage 1 codegen 前已完成校验与物化；运行期不再查询动态类型描述符或属性注册表。
+**工具阶段**包含编译期 Stage 0 插件执行（`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn`）以及静态闭合后的顶层值初始化。
+Stage 0 只处理平凡数据，结果在进入 Stage 1 codegen 前已完成校验与物化。
 
 ### Program Stage
 
@@ -480,7 +475,6 @@ Telora 只负责其中一次封闭、确定的计算。
 | Validation 与 lowering | 两者概念不同，但经常必须在同一个过程完成。 |
 | `Type` 与 `TypeOf(A)` | 前者证明元数据有效；后者保留它描述什么。 |
 | 类型与 unknown | 类型描述值的契约；unknown 描述分析尚未取得依据的 fact state。 |
-| `Dyn` 与 Unknown | Dyn 是明确的静态类型，包内值有精确身份；Unknown 是分析缺口。 |
 | Diagnostic 与 `Result` | Diagnostic 是 Host-observed feedback；`Result` 是普通值协议。 |
 | Recovery 与 success | Recovery 保留信息，绝不自动授权发布。 |
 | 入口与服务实例 | MainService 是静态选定的类型；init 产生供请求使用的实例。 |

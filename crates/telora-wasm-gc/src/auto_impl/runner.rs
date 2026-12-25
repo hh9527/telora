@@ -1,5 +1,7 @@
-use super::input::build_auto_impl_input;
-use super::render::{PluginResult, render_auto_impl_snippet};
+use super::input::{build_auto_impl_input, build_auto_inherent_input};
+use super::render::{
+    InherentPluginResult, PluginResult, render_auto_impl_snippet, render_auto_inherent_snippet,
+};
 use crate::{GcCompiled, GcEngine, GcRuntimeConfig, GcSession};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -415,11 +417,11 @@ fn map_plugin_location(mir: &Mir, loc: Option<&super::input::MetaLoc>, fallback:
     }
 }
 
-fn invoke_stage0_plugin(
+fn invoke_stage0_plugin_typed<R: serde::de::DeserializeOwned>(
     plugin: &CompiledPlugin,
     input_json: &serde_json::Value,
     entry: &str,
-) -> Result<PluginResult, String> {
+) -> Result<R, String> {
     let engine = plugin_engine()?;
     let outcome = GcSession::call_root_json(engine, &plugin.compiled, input_json)?;
     if let Some(trap) = outcome.trap {
@@ -433,14 +435,22 @@ fn invoke_stage0_plugin(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(if msg.is_empty() {
-            format!("Stage 0 plugin `{entry}` failed without returning AutoImplResult")
+            format!("Stage 0 plugin `{entry}` failed without returning a result")
         } else {
             format!("Stage 0 plugin `{entry}` failed: {msg}")
         });
     };
-    serde_json::from_value::<PluginResult>(result_json).map_err(|e| {
-        format!("Stage 0 plugin `{entry}` returned incompatible AutoImplResult shape: {e}")
+    serde_json::from_value::<R>(result_json).map_err(|e| {
+        format!("Stage 0 plugin `{entry}` returned incompatible result shape: {e}")
     })
+}
+
+fn invoke_stage0_plugin(
+    plugin: &CompiledPlugin,
+    input_json: &serde_json::Value,
+    entry: &str,
+) -> Result<PluginResult, String> {
+    invoke_stage0_plugin_typed(plugin, input_json, entry)
 }
 
 pub trait AutoImplHost {
@@ -469,6 +479,7 @@ struct ExpansionPlan {
 }
 
 const EXPANSION_PLAN_VERSION: &str = "telora.auto_impl.plan.v1";
+const INHERENT_KEY_PREFIX: &str = "inherent:";
 
 fn sha256_document(doc: &telora_core::DocumentText) -> String {
     let mut ctx = telora_sha256::Context::default();
@@ -520,6 +531,276 @@ fn try_load_expansion_plan(
     Some(loaded)
 }
 
+pub trait AutoInherentHost {
+    fn solve(&mut self) -> Result<Mir, ()>;
+    fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String>;
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+pub enum AutoInherentExpandError {
+    Cancelled,
+    DiagnosticMir(Mir),
+    Message(String),
+}
+
+struct InherentRoundOutcome {
+    target_mod: String,
+    pair_key: (String, String),
+    trait_spec_crate: String,
+    plugin_entry: String,
+    plugin_fp: String,
+    cache_key: String,
+    snippet: String,
+}
+
+fn collect_pending_inherents(
+    mir: &Mir,
+    expanded_inherents: &BTreeSet<(String, String)>,
+) -> Vec<usize> {
+    mir.auto_inherents
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, record)| {
+            let target_sym = &mir.symbols[record.target_symbol.index()];
+            let target_mod = target_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.as_str())
+                .unwrap_or("");
+            let trait_sym = &mir.symbols[record.trait_symbol.index()];
+            let trait_mod = trait_sym
+                .module
+                .map(|m| mir.modules[m.index()].name.as_str())
+                .unwrap_or("");
+            let pair_key = (
+                format!("{target_mod}::{}", target_sym.name),
+                format!("{trait_mod}::{}", trait_sym.name),
+            );
+            (!expanded_inherents.contains(&pair_key)).then_some(idx)
+        })
+        .collect()
+}
+
+fn expand_pending_inherents_round(
+    mir: &mut Mir,
+    pending_inherents: Vec<usize>,
+    resolver: &PluginResolver<'_>,
+    cache: &mut AutoImplCache,
+    expanded_inherents: &mut BTreeSet<(String, String)>,
+    is_cancelled: &impl Fn() -> bool,
+    mut on_snippet: impl FnMut(InherentRoundOutcome) -> Result<(), String>,
+) -> Result<(), AutoInherentExpandError> {
+    let mut plugin_diagnostics = Vec::new();
+    for idx in pending_inherents {
+        if is_cancelled() {
+            return Err(AutoInherentExpandError::Cancelled);
+        }
+        let record = &mir.auto_inherents[idx];
+        let target_sym = &mir.symbols[record.target_symbol.index()];
+        let target_mod = target_sym
+            .module
+            .map(|m| mir.modules[m.index()].name.clone())
+            .unwrap_or_default();
+        let trait_sym = &mir.symbols[record.trait_symbol.index()];
+        let trait_mod = trait_sym
+            .module
+            .map(|m| mir.modules[m.index()].name.clone())
+            .unwrap_or_default();
+        let pair_key = (
+            format!("{target_mod}::{}", target_sym.name),
+            format!("{trait_mod}::{}", trait_sym.name),
+        );
+        if expanded_inherents.contains(&pair_key) {
+            continue;
+        }
+        let trait_spec_crate = mir
+            .auto_inherent_traits
+            .iter()
+            .find(|spec| spec.trait_symbol == record.trait_symbol)
+            .map(|spec| {
+                let m = mir.hir[spec.spec_node.index()].module;
+                mir.modules[m.index()]
+                    .name
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .unwrap_or_else(|| target_mod.split('/').next().unwrap_or("").to_owned());
+
+        let input = match build_auto_inherent_input(mir, record) {
+            Ok(input) => input,
+            Err(e) => {
+                if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                    return Err(AutoInherentExpandError::DiagnosticMir(std::mem::take(mir)));
+                }
+                return Err(AutoInherentExpandError::Message(format!(
+                    "cannot encode AutoInherent input: {e}"
+                )));
+            }
+        };
+        let input_json = serde_json::to_value(&input).map_err(|e| {
+            AutoInherentExpandError::Message(format!("cannot serialize AutoInherent input: {e}"))
+        })?;
+        let canonical_input = serde_json::to_vec(&input_json).map_err(|e| {
+            AutoInherentExpandError::Message(format!(
+                "cannot encode canonical AutoInherent input: {e}"
+            ))
+        })?;
+
+        let plugin_fp =
+            plugin_source_fingerprint(&trait_spec_crate, &record.plugin_entry, resolver, cache)
+                .map_err(AutoInherentExpandError::Message)?;
+        let cache_key = sha256_hex(&[
+            b"telora.auto_inherent.output.gc.v1",
+            plugin_fp.as_bytes(),
+            target_mod.as_bytes(),
+            &canonical_input,
+        ]);
+
+        let snippet = if let Some(hit) = cache.outputs.get(&cache_key) {
+            cache.stats.cache_hits += 1;
+            hit.clone()
+        } else if let Some(disk_text) = cache.disk_dir.as_ref().and_then(|dir| {
+            fs::read_to_string(dir.join(format!("{cache_key}.telora"))).ok()
+        }) {
+            cache.stats.cache_hits += 1;
+            cache.outputs.insert(cache_key.clone(), disk_text.clone());
+            disk_text
+        } else {
+            if is_cancelled() {
+                return Err(AutoInherentExpandError::Cancelled);
+            }
+            let plugin = if let Some(compiled) = cache.plugins.get(&record.plugin_entry) {
+                compiled.clone()
+            } else if record.plugin_entry.starts_with("std/") {
+                let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+                let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
+                let compiled = if let Some(hit) = existing {
+                    hit
+                } else {
+                    let compiled =
+                        compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
+                            .map_err(AutoInherentExpandError::Message)?;
+                    global
+                        .lock()
+                        .unwrap()
+                        .insert(record.plugin_entry.clone(), compiled.clone());
+                    compiled
+                };
+                cache.stats.compiled_plugins += 1;
+                cache
+                    .plugins
+                    .insert(record.plugin_entry.clone(), compiled.clone());
+                compiled
+            } else {
+                let compiled =
+                    compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
+                        .map_err(AutoInherentExpandError::Message)?;
+                cache.stats.compiled_plugins += 1;
+                cache
+                    .plugins
+                    .insert(record.plugin_entry.clone(), compiled.clone());
+                compiled
+            };
+            cache.stats.executions += 1;
+            let result: InherentPluginResult =
+                invoke_stage0_plugin_typed(&plugin, &input_json, &record.plugin_entry)
+                    .map_err(AutoInherentExpandError::Message)?;
+            match result {
+                InherentPluginResult::Ok(output) => {
+                    let snippet = render_auto_inherent_snippet(
+                        &target_mod,
+                        &input.target,
+                        &output,
+                        &cache_key[..16],
+                    )
+                    .map_err(AutoInherentExpandError::Message)?;
+                    if let Some(dir) = &cache.disk_dir {
+                        let _ = fs::create_dir_all(dir);
+                        let _ = fs::write(dir.join(format!("{cache_key}.telora")), &snippet);
+                    }
+                    cache.outputs.insert(cache_key.clone(), snippet.clone());
+                    snippet
+                }
+                InherentPluginResult::Err(diag) => {
+                    let loc = map_plugin_location(mir, diag.loc.as_ref(), record.location);
+                    plugin_diagnostics.push(Diagnostic::error(diag.message, loc));
+                    continue;
+                }
+            }
+        };
+
+        let plugin_entry = record.plugin_entry.clone();
+        on_snippet(InherentRoundOutcome {
+            target_mod,
+            pair_key: pair_key.clone(),
+            trait_spec_crate,
+            plugin_entry,
+            plugin_fp,
+            cache_key,
+            snippet,
+        })
+        .map_err(AutoInherentExpandError::Message)?;
+        expanded_inherents.insert(pair_key);
+    }
+    if !plugin_diagnostics.is_empty() {
+        mir.diagnostics.extend(plugin_diagnostics);
+        return Err(AutoInherentExpandError::DiagnosticMir(std::mem::take(mir)));
+    }
+    Ok(())
+}
+
+/// Pre-Seal-only expansion entry point for `check --only-types`, `query`, and LSP.
+/// Returns `Ok(initial_mir)` immediately when `initial_mir.auto_inherents` is empty.
+pub fn expand_auto_inherents_from_initial(
+    initial_mir: Mir,
+    resolver: &PluginResolver<'_>,
+    cache: &mut AutoImplCache,
+    host: &mut impl AutoInherentHost,
+) -> Result<Mir, AutoInherentExpandError> {
+    if initial_mir.auto_inherents.is_empty() {
+        return Ok(initial_mir);
+    }
+    let mut expanded_inherents = BTreeSet::<(String, String)>::new();
+    let mut mir = initial_mir;
+    for round in 0..MAX_EXPANSION_ROUNDS {
+        cache.stats.rounds = round + 1;
+        let pending_inherents = collect_pending_inherents(&mir, &expanded_inherents);
+        if pending_inherents.is_empty() {
+            return Ok(mir);
+        }
+        let cancelled = || host.is_cancelled();
+        let mut appends = Vec::new();
+        expand_pending_inherents_round(
+            &mut mir,
+            pending_inherents,
+            resolver,
+            cache,
+            &mut expanded_inherents,
+            &cancelled,
+            |outcome| {
+                appends.push((outcome.target_mod, outcome.snippet));
+                Ok(())
+            },
+        )?;
+        for (target_mod, snippet) in appends {
+            host.append_source(&target_mod, &snippet)
+                .map_err(AutoInherentExpandError::Message)?;
+        }
+        if host.is_cancelled() {
+            return Err(AutoInherentExpandError::Cancelled);
+        }
+        mir = host
+            .solve()
+            .map_err(|()| AutoInherentExpandError::Cancelled)?;
+    }
+    Err(AutoInherentExpandError::Message(format!(
+        "AutoInherent expansion exceeded {MAX_EXPANSION_ROUNDS} rounds"
+    )))
+}
+
 /// Repeatedly solves Stage 1, inspects only the reachable `AutoImplId`s from the
 /// selected `SealedExecutable`, invokes Stage 0 plugins (with SHA-256 caching),
 /// and appends hygienic `impl` code back to each target module until fixpoint.
@@ -529,6 +810,7 @@ pub fn expand_auto_impls(
     host: &mut impl AutoImplHost,
 ) -> Result<Mir, (Option<Mir>, String)> {
     let mut expanded = BTreeSet::<(String, String)>::new();
+    let mut expanded_inherents = BTreeSet::<(String, String)>::new();
     let plan_path = match (&cache.disk_dir, host.expansion_plan_id()) {
         (Some(dir), Some(plan_id)) => Some((
             dir.clone(),
@@ -546,7 +828,11 @@ pub fn expand_auto_impls(
         for (target_mod, pair_target, pair_trait, snippet) in loaded {
             host.append_source(&target_mod, &snippet)
                 .map_err(|e| (None, e))?;
-            expanded.insert((pair_target, pair_trait));
+            if let Some(raw_trait) = pair_trait.strip_prefix(INHERENT_KEY_PREFIX) {
+                expanded_inherents.insert((pair_target, raw_trait.to_owned()));
+            } else {
+                expanded.insert((pair_target, pair_trait));
+            }
             cache.stats.cache_hits += 1;
         }
         plan_preseeded = true;
@@ -608,11 +894,56 @@ pub fn expand_auto_impls(
     for round in 0..MAX_EXPANSION_ROUNDS {
         let mut mir = host.solve(&expanded);
         cache.stats.rounds = round + 1;
-        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err((Some(mir), String::new()));
-        }
         if !plan_preseeded {
             record_modules(&mir, &mut original_module_hashes, &modified_modules);
+        }
+
+        // Phase A (RFC 0328): Pre-Seal expansion of data-driven `@meta::auto_inherent` blocks.
+        let pending_inherents = collect_pending_inherents(&mir, &expanded_inherents);
+        if !pending_inherents.is_empty() {
+            let never_cancelled = || false;
+            match expand_pending_inherents_round(
+                &mut mir,
+                pending_inherents,
+                resolver,
+                cache,
+                &mut expanded_inherents,
+                &never_cancelled,
+                |outcome| {
+                    if !plan_preseeded && !original_module_hashes.contains_key(&outcome.target_mod) {
+                        if let Some(orig) = host.read_module_source(&outcome.target_mod) {
+                            original_module_hashes
+                                .insert(outcome.target_mod.clone(), sha256_hex(&[orig.as_bytes()]));
+                        }
+                    }
+                    host.append_source(&outcome.target_mod, &outcome.snippet)?;
+                    modified_modules.insert(outcome.target_mod.clone());
+                    if !plan_preseeded {
+                        used_plugins.insert(
+                            (outcome.trait_spec_crate, outcome.plugin_entry),
+                            outcome.plugin_fp,
+                        );
+                        applied_expansions.push((
+                            outcome.target_mod,
+                            outcome.pair_key.0,
+                            format!("{INHERENT_KEY_PREFIX}{}", outcome.pair_key.1),
+                            outcome.cache_key,
+                        ));
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(()) => continue,
+                Err(AutoInherentExpandError::DiagnosticMir(m)) => {
+                    return Err((Some(m), String::new()));
+                }
+                Err(AutoInherentExpandError::Message(e)) => return Err((None, e)),
+                Err(AutoInherentExpandError::Cancelled) => unreachable!("host cannot cancel"),
+            }
+        }
+
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            return Err((Some(mir), String::new()));
         }
         if !mir.auto_impls.iter().any(|record| {
             let target_sym = &mir.symbols[record.target_symbol.index()];

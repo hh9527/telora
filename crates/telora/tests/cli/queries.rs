@@ -532,3 +532,138 @@ fn query_methods_and_method_call_references() {
         "{arecords:?}"
     );
 }
+
+#[test]
+fn auto_inherent_works_across_check_query_methods_and_eval() {
+    let cwd = fixture();
+    fs::create_dir_all(cwd.join("plugin/src")).unwrap();
+    fs::write(
+        cwd.join("telora-config.json"),
+        r#"{"version":1,"members":[".","plugin"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("plugin/telora-crate.json"),
+        r#"{"name":"plugin","dependencies":[],"metaDependencies":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("plugin/src/lib.telora"),
+        r#"use std::meta as meta;
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(_input) {
+    Ok({
+        bounds: [],
+        methods: [
+            {
+                name: "magic",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], meta::TypeRef::Int)),
+                body: meta::Expr::Lambda((["self"], meta::Expr::SelfField("n"))),
+            },
+        ],
+    })
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("telora-crate.json"),
+        r#"{"name":"app","dependencies":[],"metaDependencies":["plugin"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("src/lib.telora"),
+        r#"use std::meta as meta;
+use std::value::{ Value };
+
+@meta::auto_inherent("plugin/lib:expand")
+trait Magic {};
+
+@Magic
+pub type Item = struct { n: Int };
+
+pub def answer: Value = Value::Int({ n: 42 }.ty!(Item).magic());
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(cwd.join("telora-lock.json"));
+    let lock = telora(&cwd).args(["lock"]).output().unwrap();
+    assert!(
+        lock.status.success(),
+        "lock stdout:\n{}\nlock stderr:\n{}",
+        String::from_utf8_lossy(&lock.stdout),
+        String::from_utf8_lossy(&lock.stderr),
+    );
+
+    // 1. check --only-types succeeds via Pre-Seal inherent expansion.
+    let check_types = telora(&cwd)
+        .args(["check", "--only-types", "@src/lib"])
+        .output()
+        .unwrap();
+    assert!(
+        check_types.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check_types.stdout),
+        String::from_utf8_lossy(&check_types.stderr),
+    );
+    let ct_records = jsonl(&check_types.stdout);
+    assert!(
+        ct_records
+            .iter()
+            .any(|r| r["record"] == "summary" && r["status"] == "ok"),
+        "{ct_records:?}"
+    );
+
+    // 2. query methods returns the dynamically generated inherent method.
+    let methods = telora(&cwd)
+        .args(["query", "methods", "@src/lib"])
+        .output()
+        .unwrap();
+    assert!(
+        methods.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&methods.stdout),
+        String::from_utf8_lossy(&methods.stderr),
+    );
+    let mrecords = jsonl(&methods.stdout);
+    assert!(
+        mrecords.iter().any(|r| {
+            r["record"] == "method"
+                && r["name"] == "magic"
+                && r["kind"] == "method"
+                && r["visibility"] == "pub"
+        }),
+        "{mrecords:?}"
+    );
+
+    // 3. full check succeeds.
+    let check_full = telora(&cwd)
+        .args(["check", "@src/lib"])
+        .output()
+        .unwrap();
+    assert!(
+        check_full.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check_full.stdout),
+        String::from_utf8_lossy(&check_full.stderr),
+    );
+
+    // 4. eval executes the generated inherent method and returns 42.
+    let eval = telora(&cwd)
+        .args(["eval", "@src/lib:answer"])
+        .output()
+        .unwrap();
+    assert!(
+        eval.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&eval.stdout),
+        String::from_utf8_lossy(&eval.stderr),
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&eval.stdout).unwrap(),
+        serde_json::json!(42)
+    );
+}

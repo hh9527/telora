@@ -24,6 +24,7 @@ pub struct Workspace {
 struct State {
     documents: BTreeMap<PathBuf, DocumentSnapshot>,
     published: Option<Rc<Snapshot>>,
+    auto_impl_cache: Option<telora_wasm_gc::auto_impl::AutoImplCache>,
 }
 
 pub struct Snapshot {
@@ -154,7 +155,95 @@ impl Workspace {
         roots.sort();
         roots.dedup();
         context.checkpoint().await?;
-        let mir = inventory.solve_documents(&roots, &overlays, context)?;
+        let initial_mir = inventory.solve_documents(&roots, &overlays, context)?;
+        let mir = if initial_mir.auto_inherents.is_empty() {
+            initial_mir
+        } else {
+            context.checkpoint().await?;
+            let ws = inventory.workspace();
+            let resolver = match ws.as_deref() {
+                Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
+                None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
+            };
+            let mut cache = self.state.borrow_mut().auto_impl_cache.take().unwrap_or_else(|| {
+                match ws.as_deref() {
+                    Some(ws) => telora_wasm_gc::auto_impl::AutoImplCache::with_disk_dir(
+                        ws.root().join(".telora-cache/auto-impl"),
+                    ),
+                    None => telora_wasm_gc::auto_impl::AutoImplCache::default(),
+                }
+            });
+            struct WorkspaceInherentHost<'a> {
+                inventory: &'a mut crate::static_input::Inventory,
+                roots: &'a [String],
+                expanded_overlays: BTreeMap<String, telora_core::DocumentText>,
+                context: &'a QueryContext,
+                query_err: Option<QueryError>,
+            }
+            impl telora_wasm_gc::auto_impl::AutoInherentHost for WorkspaceInherentHost<'_> {
+                fn is_cancelled(&self) -> bool {
+                    self.context.check().is_err()
+                }
+                fn solve(&mut self) -> Result<Mir, ()> {
+                    match self
+                        .inventory
+                        .solve_documents(self.roots, &self.expanded_overlays, self.context)
+                    {
+                        Ok(mir) => Ok(mir),
+                        Err(err) => {
+                            self.query_err = Some(err);
+                            Err(())
+                        }
+                    }
+                }
+                fn append_source(
+                    &mut self,
+                    target_module: &str,
+                    snippet: &str,
+                ) -> Result<(), String> {
+                    let mut text = if let Some(doc) = self.expanded_overlays.get(target_module) {
+                        doc.to_string()
+                    } else {
+                        self.inventory
+                            .read_original_source(target_module)
+                            .ok_or_else(|| format!("missing target module {target_module:?}"))?
+                    };
+                    text.push_str(snippet);
+                    self.expanded_overlays
+                        .insert(target_module.to_owned(), telora_core::DocumentText::new(text));
+                    Ok(())
+                }
+            }
+            let mut host = WorkspaceInherentHost {
+                inventory: &mut inventory,
+                roots: &roots,
+                expanded_overlays: overlays.clone(),
+                context,
+                query_err: None,
+            };
+            let result = telora_wasm_gc::auto_impl::expand_auto_inherents_from_initial(
+                initial_mir,
+                &resolver,
+                &mut cache,
+                &mut host,
+            );
+            let query_err = host.query_err;
+            self.state.borrow_mut().auto_impl_cache = Some(cache);
+            match result {
+                Ok(m)
+                | Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::DiagnosticMir(m)) => m,
+                Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::Cancelled) => {
+                    return Err(Error::Query(
+                        query_err
+                            .or_else(|| context.check().err())
+                            .unwrap_or(QueryError::Cancelled),
+                    ));
+                }
+                Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::Message(msg)) => {
+                    return Err(Error::Input(msg));
+                }
+            }
+        };
         context.checkpoint().await?;
         let files = inventory.module_paths();
         let mut paths = BTreeMap::new();
@@ -495,5 +584,101 @@ mod tests {
         assert_eq!(exported_type(&snapshot, "first"), "String");
         assert!(snapshot.module_by_path(&first).is_some());
         assert!(snapshot.module_by_path(&second).is_some());
+    }
+
+    #[tokio::test]
+    async fn auto_inherent_workspace_expands_respects_fast_path_and_cancels() {
+        // Fast path: workspace without @meta::auto_inherent never initializes auto_impl_cache.
+        let plain_dir = fixture();
+        let plain_ws = Workspace::new(&plain_dir.path().join("src/main.telora")).unwrap();
+        let _ = plain_ws.rebuild(&plain_ws.context()).await.unwrap();
+        assert!(plain_ws.state.borrow().auto_impl_cache.is_none());
+
+        // 2-crate workspace: `plugin` + `app` with `metaDependencies: ["plugin"]`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("plugin/src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("app/src")).unwrap();
+        std::fs::write(
+            dir.path().join("telora-config.json"),
+            r#"{"version":1,"members":["plugin","app"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("plugin/telora-crate.json"),
+            r#"{"name":"plugin","dependencies":[],"metaDependencies":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("plugin/src/lib.telora"),
+            r#"use std::meta as meta;
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(_input) {
+    Ok({
+        bounds: [],
+        methods: [
+            {
+                name: "magic",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], meta::TypeRef::Int)),
+                body: meta::Expr::Lambda((["self"], meta::Expr::SelfField("n"))),
+            },
+        ],
+    })
+};
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app/telora-crate.json"),
+            r#"{"name":"app","dependencies":[],"metaDependencies":["plugin"]}"#,
+        )
+        .unwrap();
+        let app_lib = dir.path().join("app/src/lib.telora");
+        std::fs::write(
+            &app_lib,
+            r#"use std::meta as meta;
+
+@meta::auto_inherent("plugin/lib:expand")
+trait Magic {};
+
+@Magic
+pub type Item = struct { n: Int };
+
+pub def answer: Int = { n: 7 }.ty!(Item).magic();
+"#,
+        )
+        .unwrap();
+        let spec = telora_core::WorkspaceSpec::discover(dir.path()).unwrap();
+        spec.write_lock(&spec.generate_lock(&BTreeMap::new()).unwrap())
+            .unwrap();
+
+        let ws = Workspace::new(&app_lib).unwrap();
+        let snapshot = ws.rebuild(&ws.context()).await.unwrap();
+        assert!(
+            snapshot.mir.diagnostics.is_empty(),
+            "unexpected diags: {:?}",
+            snapshot.mir.diagnostics
+        );
+        assert!(ws.state.borrow().auto_impl_cache.is_some());
+        assert!(
+            snapshot
+                .mir
+                .inherent_implementations
+                .iter()
+                .flat_map(|imp| &imp.members)
+                .any(|m| m.name == "magic"),
+            "expected generated inherent method `magic`"
+        );
+
+        // Cancelled token returns QueryError::Cancelled cleanly.
+        let token = CancellationToken::default();
+        token.cancel();
+        let cancelled = ws.cancellable_context(token);
+        assert!(matches!(
+            ws.rebuild(&cancelled).await,
+            Err(Error::Query(QueryError::Cancelled))
+        ));
     }
 }
