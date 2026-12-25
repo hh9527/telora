@@ -237,6 +237,7 @@ impl Emitter<'_> {
         Ok(match name {
             "pack_parser_table" => "(_rr, _er, _tr, _ro, _nd, _pl) => __parPackTable(_rr, _er, _tr, _ro, _nd, _pl)".into(),
             "parse_source" => "(_lt, _pt, _s, _im, _ek) => __parParseSource(_lt, _pt, _s, _im, _ek)".into(),
+            "parse_cst_native" => "(_lt, _pt, _s, _im, _ek) => __parParseCst(_lt, _pt, _s, _im, _ek)".into(),
             "bytes_to_hex" => "(_b) => Array.from(_b, (_x) => _x.toString(16).padStart(2, \"0\")).join(\"\")".into(),
             _ => return Err(format!("telora-js: unknown parser native {name:?}")),
         })

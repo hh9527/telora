@@ -660,7 +660,7 @@ const __parPackTable = (rootRule, errRule, triviaFlags, ruleRoots, nodesFlat, po
   for (let i = 0; i < poolLen; i++) dv.setUint32(offPool + i * 4, pool[i] >>> 0, true);
   return out;
 };
-const __parParseSource = (lt, pt, src, initMode, errKind) => {
+const __parRunVm = (lt, pt, src, initMode, errKind) => {
   const ldv = new DataView(lt.buffer, lt.byteOffset, lt.byteLength);
   const pdv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
   const offRuleActions = ldv.getUint32(32, true);
@@ -682,6 +682,7 @@ const __parParseSource = (lt, pt, src, initMode, errKind) => {
 
   // Pull lexer (TLX2) with exact rewind for WithMode
   const tokens = [];
+  const tokDyns = [];
   const dynTexts = [];
   const snaps = [];
   let bytePos = 0, curMode = initMode, curParam = 0, spanStart = -1;
@@ -689,7 +690,12 @@ const __parParseSource = (lt, pt, src, initMode, errKind) => {
   const emitTok = (kind, isDyn, start, end, snap) => {
     snaps.push(snap);
     tokens.push([kind, end - start]);
-    if (isDyn) dynTexts.push(__decFatal.decode(bytes.subarray(start, end)));
+    if (isDyn) {
+      tokDyns.push(dynTexts.length);
+      dynTexts.push(__decFatal.decode(bytes.subarray(start, end)));
+    } else {
+      tokDyns.push(-1);
+    }
   };
   const lexOne = (ovMode) => {
     while (bytePos < bytes.length) {
@@ -807,6 +813,7 @@ const __parParseSource = (lt, pt, src, initMode, errKind) => {
       const want = ovMode >= 0 ? ovMode : sn[3];
       if (sn[2] === want) return true;
       tokens.length = idx;
+      tokDyns.length = idx;
       snaps.length = idx;
       dynTexts.length = sn[1];
       bytePos = sn[0];
@@ -1318,6 +1325,58 @@ const __parParseSource = (lt, pt, src, initMode, errKind) => {
       events.push([2, e[1]]);
     }
   }
-  return [events, tokens, dynTexts, errors];
+  return [events, tokens, tokDyns, dynTexts, errors, rootRule];
+};
+const __parParseSource = (lt, pt, src, initMode, errKind) => {
+  const r = __parRunVm(lt, pt, src, initMode, errKind);
+  return [r[0], r[1], r[3], r[4]];
+};
+const __parParseCst = (lt, pt, src, initMode, errKind) => {
+  const [events, tokens, tokDyns, dynTexts, errors, rootRule] = __parRunVm(lt, pt, src, initMode, errKind);
+  const cstTokens = new Array(tokens.length);
+  let off = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tk = tokens[i];
+    const start = off;
+    const end = off + tk[1];
+    off = end;
+    cstTokens[i] = { kind: tk[0], start, end, dyn_idx: tokDyns[i] };
+  }
+  const stack = [];
+  let root = null;
+  let curOff = 0;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    const ek = ev[0];
+    if (ek === 0) {
+      stack.push({ kind: ev[1], start: curOff, children: [] });
+    } else if (ek === 1) {
+      if (stack.length > 0) {
+        const frame = stack.pop();
+        const ch = frame.children;
+        let s = frame.start, e = curOff;
+        if (ch.length > 0) {
+          const c0 = ch[0];
+          s = c0.tag === "Node" ? c0.value.start : cstTokens[c0.value].start;
+          const cl = ch[ch.length - 1];
+          e = cl.tag === "Node" ? cl.value.end : cstTokens[cl.value].end;
+        }
+        const nd = { kind: frame.kind, start: s, end: e, children: ch };
+        if (stack.length === 0) {
+          if (root === null) root = nd;
+        } else {
+          stack[stack.length - 1].children.push({ tag: "Node", value: nd });
+        }
+      }
+    } else {
+      const tidx = ev[1];
+      if (tidx < cstTokens.length) curOff = cstTokens[tidx].end;
+      if (stack.length > 0) {
+        stack[stack.length - 1].children.push({ tag: "Token", value: tidx });
+      }
+    }
+  }
+  if (root === null) root = { kind: rootRule, start: 0, end: 0, children: [] };
+  return [root, cstTokens, dynTexts, errors];
 };
 "#;

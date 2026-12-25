@@ -820,6 +820,9 @@ type CstTree = struct {
     errors: Array((Int, Int, Int)),
 };
 
+# Native module ID 44: build CstNode tree & CstToken array directly with zero intermediate tuple boxing
+native parse_cst_native: Fn(Bytes, Bytes, String, Int, Int) -> (CstNode, Array(CstToken), Array(String), Array((Int, Int, Int)));
+
 type BuildStack = enum {
     Empty,
     Frame((Int, Int, Array(CstChild), BuildStack)),
@@ -926,8 +929,15 @@ def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree
 
 def parse_tree: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> CstTree =
     fn(lx, cp, src) {
-        let out = parse_with_lexer(lx, cp, src);
-        build_tree(lx, cp, out)
+        let out = parse_cst_native(lx.table, cp.table, src, 0, lx.error_kind_id);
+        {
+            root: out.0,
+            tokens: out.1,
+            dynamic_texts: out.2,
+            reprs: lx.reprs,
+            trivia_flags: cp.trivia_flags,
+            errors: out.3,
+        }
     };
 
 def is_trivia_kind: Fn(CstTree, Int) -> Bool = fn(tree, kid) {
@@ -970,35 +980,94 @@ def all_token_indices: Fn(CstTree, CstNode) -> Array(Int) = fn(tree, nd) {
     })
 };
 
+def write_node_text_loop: Fn(CstTree, Array(CstChild), Int, Int, fmt::Fmt) -> fmt::Fmt =
+    fn(tree, children, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Token(tidx) => fmt::write_str(acc, token_text(tree, tidx)),
+                    CstChild::Node(sub) => write_node_text_loop(tree, sub.children, 0, array::length(sub.children), acc),
+                },
+                None => acc,
+            };
+            write_node_text_loop(tree, children, i + 1, n, next_acc)
+        }
+    };
+
 def node_text: Fn(CstTree, CstNode) -> String = fn(tree, nd) {
-    let f = array::fold(all_token_indices_raw(nd), fmt::empty(), fn(acc, tidx) {
-        fmt::write_str(acc, token_text(tree, tidx))
-    });
-    fmt::render(f)
+    fmt::render(write_node_text_loop(tree, nd.children, 0, array::length(nd.children), fmt::empty()))
+};
+
+def first_non_trivia_tok_loop: Fn(CstTree, Array(CstChild), Int, Int) -> Option(Int) =
+    fn(tree, children, i, n) {
+        if i >= n {
+            None
+        } else {
+            let found = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                        Some(tk) => if is_trivia_kind(tree, tk.kind) { None } else { Some(tidx) },
+                        None => None,
+                    },
+                    CstChild::Node(sub) => first_non_trivia_tok_loop(tree, sub.children, 0, array::length(sub.children)),
+                },
+                None => None,
+            };
+            match found {
+                Some(tidx) => Some(tidx),
+                None => first_non_trivia_tok_loop(tree, children, i + 1, n),
+            }
+        }
+    };
+
+def last_non_trivia_tok_loop: Fn(CstTree, Array(CstChild), Int) -> Option(Int) =
+    fn(tree, children, i) {
+        if i < 0 {
+            None
+        } else {
+            let found = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                        Some(tk) => if is_trivia_kind(tree, tk.kind) { None } else { Some(tidx) },
+                        None => None,
+                    },
+                    CstChild::Node(sub) => last_non_trivia_tok_loop(tree, sub.children, array::length(sub.children) - 1),
+                },
+                None => None,
+            };
+            match found {
+                Some(tidx) => Some(tidx),
+                None => last_non_trivia_tok_loop(tree, children, i - 1),
+            }
+        }
+    };
+
+def first_non_trivia_tok: Fn(CstTree, CstNode) -> Option(Int) = fn(tree, nd) {
+    first_non_trivia_tok_loop(tree, nd.children, 0, array::length(nd.children))
+};
+
+def last_non_trivia_tok: Fn(CstTree, CstNode) -> Option(Int) = fn(tree, nd) {
+    last_non_trivia_tok_loop(tree, nd.children, array::length(nd.children) - 1)
 };
 
 def node_trimmed_span: Fn(CstTree, CstNode) -> (Int, Int) = fn(tree, nd) {
-    let idxs = all_token_indices(tree, nd);
-    let n = array::length(idxs);
-    if n == 0 {
-        (nd.start, nd.end)
-    } else {
-        let s = match array::get(idxs, 0) {
-            Some(t0) => match array::get(tree.tokens, t0) {
-                Some(tk) => tk.start,
-                None => nd.start,
-            },
+    let s = match first_non_trivia_tok(tree, nd) {
+        Some(t0) => match array::get(tree.tokens, t0) {
+            Some(tk) => tk.start,
             None => nd.start,
-        };
-        let e = match array::get(idxs, n - 1) {
-            Some(tl) => match array::get(tree.tokens, tl) {
-                Some(tk) => tk.end,
-                None => nd.end,
-            },
+        },
+        None => nd.start,
+    };
+    let e = match last_non_trivia_tok(tree, nd) {
+        Some(tl) => match array::get(tree.tokens, tl) {
+            Some(tk) => tk.end,
             None => nd.end,
-        };
-        (s, e)
-    }
+        },
+        None => nd.end,
+    };
+    (s, e)
 };
 
 def node_elements: Fn(CstTree, CstNode) -> Array(CstChild) = fn(tree, nd) {
@@ -1011,6 +1080,37 @@ def node_elements: Fn(CstTree, CstNode) -> Array(CstChild) = fn(tree, nd) {
             },
         }
     })
+};
+
+def nth_element_loop: Fn(CstTree, Array(CstChild), Int, Int, Int) -> Option(CstChild) =
+    fn(tree, children, i, n, rem) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => {
+                    let is_keep = match ch {
+                        CstChild::Node(_) => True,
+                        CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                            Some(tk) => !is_trivia_kind(tree, tk.kind),
+                            None => False,
+                        },
+                    };
+                    if is_keep {
+                        if rem == 0 { Some(ch) }
+                        else { nth_element_loop(tree, children, i + 1, n, rem - 1) }
+                    } else {
+                        nth_element_loop(tree, children, i + 1, n, rem)
+                    }
+                },
+                None => None,
+            }
+        }
+    };
+
+def nth_element: Fn(CstTree, CstNode, Int) -> Option(CstChild) = fn(tree, nd, target_idx) {
+    if target_idx < 0 { None }
+    else { nth_element_loop(tree, nd.children, 0, array::length(nd.children), target_idx) }
 };
 
 def child_nodes: Fn(CstNode) -> Array(CstNode) = fn(nd) {
@@ -1026,8 +1126,133 @@ def child_nodes_of: Fn(CstNode, Int) -> Array(CstNode) = fn(nd, kind) {
     array::filter(child_nodes(nd), fn(sub) { sub.kind == kind })
 };
 
+def first_child_node_loop: Fn(Array(CstChild), Int, Int, Int) -> Option(CstNode) =
+    fn(children, i, n, kind) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => if sub.kind == kind { Some(sub) } else { first_child_node_loop(children, i + 1, n, kind) },
+                    CstChild::Token(_) => first_child_node_loop(children, i + 1, n, kind),
+                },
+                None => None,
+            }
+        }
+    };
+
 def first_child_node: Fn(CstNode, Int) -> Option(CstNode) = fn(nd, kind) {
-    array::find(child_nodes(nd), fn(sub) { sub.kind == kind })
+    first_child_node_loop(nd.children, 0, array::length(nd.children), kind)
+};
+
+def nth_child_node_loop: Fn(Array(CstChild), Int, Int, Int) -> Option(CstNode) =
+    fn(children, i, n, rem) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => if rem == 0 { Some(sub) } else { nth_child_node_loop(children, i + 1, n, rem - 1) },
+                    CstChild::Token(_) => nth_child_node_loop(children, i + 1, n, rem),
+                },
+                None => None,
+            }
+        }
+    };
+
+def nth_child_node: Fn(CstNode, Int) -> Option(CstNode) = fn(nd, target_idx) {
+    if target_idx < 0 { None }
+    else { nth_child_node_loop(nd.children, 0, array::length(nd.children), target_idx) }
+};
+
+def nth_child_node_of_loop: Fn(Array(CstChild), Int, Int, Int, Int) -> Option(CstNode) =
+    fn(children, i, n, kind, rem) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => if sub.kind == kind {
+                        if rem == 0 { Some(sub) } else { nth_child_node_of_loop(children, i + 1, n, kind, rem - 1) }
+                    } else {
+                        nth_child_node_of_loop(children, i + 1, n, kind, rem)
+                    },
+                    CstChild::Token(_) => nth_child_node_of_loop(children, i + 1, n, kind, rem),
+                },
+                None => None,
+            }
+        }
+    };
+
+def nth_child_node_of: Fn(CstNode, Int, Int) -> Option(CstNode) = fn(nd, kind, target_idx) {
+    if target_idx < 0 { None }
+    else { nth_child_node_of_loop(nd.children, 0, array::length(nd.children), kind, target_idx) }
+};
+
+def fold_elements_loop: for(A) Fn(CstTree, Array(CstChild), Int, Int, A, Fn(A, CstChild) -> A) -> A =
+    fn(tree, children, i, n, acc, f) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = match array::get(children, i) {
+                Some(ch) => {
+                    let is_keep = match ch {
+                        CstChild::Node(_) => True,
+                        CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                            Some(tk) => !is_trivia_kind(tree, tk.kind),
+                            None => False,
+                        },
+                    };
+                    if is_keep { f(acc, ch) } else { acc }
+                },
+                None => acc,
+            };
+            fold_elements_loop(tree, children, i + 1, n, next_acc, f)
+        }
+    };
+
+def fold_elements: for(A) Fn(CstTree, CstNode, A, Fn(A, CstChild) -> A) -> A = fn(tree, nd, init, f) {
+    fold_elements_loop(tree, nd.children, 0, array::length(nd.children), init, f)
+};
+
+def fold_child_nodes_loop: for(A) Fn(Array(CstChild), Int, Int, A, Fn(A, CstNode) -> A) -> A =
+    fn(children, i, n, acc, f) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => f(acc, sub),
+                    CstChild::Token(_) => acc,
+                },
+                None => acc,
+            };
+            fold_child_nodes_loop(children, i + 1, n, next_acc, f)
+        }
+    };
+
+def fold_child_nodes: for(A) Fn(CstNode, A, Fn(A, CstNode) -> A) -> A = fn(nd, init, f) {
+    fold_child_nodes_loop(nd.children, 0, array::length(nd.children), init, f)
+};
+
+def fold_child_nodes_of_loop: for(A) Fn(Array(CstChild), Int, Int, Int, A, Fn(A, CstNode) -> A) -> A =
+    fn(children, i, n, kind, acc, f) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => if sub.kind == kind { f(acc, sub) } else { acc },
+                    CstChild::Token(_) => acc,
+                },
+                None => acc,
+            };
+            fold_child_nodes_of_loop(children, i + 1, n, kind, next_acc, f)
+        }
+    };
+
+def fold_child_nodes_of: for(A) Fn(CstNode, Int, A, Fn(A, CstNode) -> A) -> A = fn(nd, kind, init, f) {
+    fold_child_nodes_of_loop(nd.children, 0, array::length(nd.children), kind, init, f)
 };
 
 def child_token_indices: Fn(CstTree, CstNode) -> Array(Int) = fn(tree, nd) {
@@ -1042,13 +1267,30 @@ def child_token_indices: Fn(CstTree, CstNode) -> Array(Int) = fn(tree, nd) {
     })
 };
 
-def first_token_of: Fn(CstTree, CstNode, Int) -> Option(Int) = fn(tree, nd, kind) {
-    array::find(child_token_indices(tree, nd), fn(tidx) {
-        match array::get(tree.tokens, tidx) {
-            Some(tk) => tk.kind == kind,
-            None => False,
+def first_token_of_loop: Fn(CstTree, Array(CstChild), Int, Int, Int) -> Option(Int) =
+    fn(tree, children, i, n, kind) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                        Some(tk) => if tk.kind == kind && !is_trivia_kind(tree, tk.kind) {
+                            Some(tidx)
+                        } else {
+                            first_token_of_loop(tree, children, i + 1, n, kind)
+                        },
+                        None => first_token_of_loop(tree, children, i + 1, n, kind),
+                    },
+                    CstChild::Node(_) => first_token_of_loop(tree, children, i + 1, n, kind),
+                },
+                None => None,
+            }
         }
-    })
+    };
+
+def first_token_of: Fn(CstTree, CstNode, Int) -> Option(Int) = fn(tree, nd, kind) {
+    first_token_of_loop(tree, nd.children, 0, array::length(nd.children), kind)
 };
 
 def first_token_text: Fn(CstTree, CstNode, Int) -> Option(String) = fn(tree, nd, kind) {
@@ -1369,8 +1611,7 @@ def parse_grammar_output: Fn(CompiledGrammar, String) -> ParseOutput = fn(g, src
 };
 
 def parse_grammar: Fn(CompiledGrammar, String) -> CstTree = fn(g, src) {
-    let out = parse_grammar_output(g, src);
-    build_tree(g.lexer, g.parser, out)
+    parse_tree(g.lexer, g.parser, src)
 };
 
 def child_nodes_named: Fn(CompiledGrammar, CstNode, String) -> Array(CstNode) = fn(g, nd, name) {
@@ -1528,7 +1769,9 @@ pub use self::{
     define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
     build_tree, parse_tree, is_trivia_kind, token_at, token_text,
     all_token_indices_raw, all_token_indices, node_text, node_trimmed_span,
-    node_elements, child_nodes, child_nodes_of, first_child_node,
+    node_elements, nth_element, child_nodes, child_nodes_of, first_child_node,
+    nth_child_node, nth_child_node_of,
+    fold_elements, fold_child_nodes, fold_child_nodes_of,
     child_token_indices, first_token_of, first_token_text,
     act_stay, act_switch, act_push, act_pop, act_inc_param, act_dec_or_pop,
     act_push_with_len, act_pop_if_len_ge,
@@ -1542,5 +1785,5 @@ pub use self::{
     first_token_of_named, first_token_text_named, render_grammar_events,
     grammar_tlx2, grammar_tpx1, grammar_tlx2_hex, grammar_tpx1_hex, emit_rust_bindings,
     reconstruct_from_events, render_events,
-    pack_parser_table, parse_source, bytes_to_hex,
+    pack_parser_table, parse_source, parse_cst_native, bytes_to_hex,
 };

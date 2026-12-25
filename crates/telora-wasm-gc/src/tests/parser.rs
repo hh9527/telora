@@ -273,12 +273,16 @@ def p_rules: Array(par::RuleDef) = [
 
 def cp: par::CompiledParser = par::compile(8, 4, 0, 3, [6], p_rules);
 
-pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = {{
+pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String), Bool, Int) = {{
     let s = {sample:?};
     let tree = par::parse_tree(lx, cp, s);
+    let legacy = par::build_tree(lx, cp, par::parse_with_lexer(lx, cp, s));
     let full = par::node_text(tree, tree.root);
+    let legacy_full = par::node_text(legacy, legacy.root);
     let span = par::node_trimmed_span(tree, tree.root);
+    let legacy_span = par::node_trimmed_span(legacy, legacy.root);
     let name = par::first_token_text(tree, tree.root, 1);
+    let legacy_name = par::first_token_text(legacy, legacy.root, 1);
     let bins = match par::first_child_node(tree.root, 1) {{
         Some(en) => par::child_nodes_of(en, 2),
         None => [].ty!(Array(par::CstNode)),
@@ -288,7 +292,27 @@ pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = 
         None => [].ty!(Array(String)),
     }};
     let non_trivia_cnt = array::length(par::all_token_indices(tree, tree.root));
-    (full, span, name, array::length(bins), non_trivia_cnt, bin_tok_texts)
+    # Zero-alloc traversal helpers parity
+    let el_cnt = par::fold_elements(tree, tree.root, 0, fn(a, _ch) {{ a + 1 }});
+    let ch_cnt = par::fold_child_nodes(tree.root, 0, fn(a, _nd) {{ a + 1 }});
+    let expr_cnt = par::fold_child_nodes_of(tree.root, 1, 0, fn(a, _nd) {{ a + 1 }});
+    let nth_ok = match (par::nth_element(tree, tree.root, 1), par::nth_child_node(tree.root, 0), par::nth_child_node_of(tree.root, 1, 0)) {{
+        (Some(par::CstChild::Token(t1)), Some(cn0), Some(en0)) =>
+            par::token_text(tree, t1) == "foo" && cn0.kind == 1 && en0.kind == 1,
+        _ => False,
+    }};
+    let eq_legacy = full == legacy_full
+        && span.0 == legacy_span.0 && span.1 == legacy_span.1
+        && tree.root.start == legacy.root.start && tree.root.end == legacy.root.end
+        && array::length(tree.tokens) == array::length(legacy.tokens)
+        && array::length(tree.errors) == array::length(legacy.errors)
+        && match (name, legacy_name) {{
+            (Some(a), Some(b)) => a == b,
+            (None, None) => True,
+            _ => False,
+        }}
+        && nth_ok && ch_cnt == 1 && expr_cnt == 1;
+    (full, span, name, array::length(bins), non_trivia_cnt, bin_tok_texts, eq_legacy, el_cnt)
 }};
 "#
     );
@@ -309,6 +333,8 @@ pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = 
             GcValue::String("34".into()),
         ])
     );
+    assert_eq!(f[6], GcValue::Bool(true), "parse_cst_native vs build_tree mismatch or zero-alloc helper failure");
+    assert_eq!(f[7], GcValue::Int(5)); // let, foo, =, Expr, ;
 
     // JS parity
     let j = run_js_answer(&src);
@@ -318,6 +344,8 @@ pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = 
     assert_eq!(j[3], serde_json::json!(1));
     assert_eq!(j[4], serde_json::json!(7));
     assert_eq!(j[5], serde_json::json!(["12", "+", "34"]));
+    assert_eq!(j[6], serde_json::json!(true));
+    assert_eq!(j[7], serde_json::json!(5));
 }
 
 #[test]
