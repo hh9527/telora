@@ -4,15 +4,16 @@ use crate::{
     auto_impl::runner::{PluginResolver, compile_stage0_plugin},
     codegen::compile_sdk,
     sdk::{
-        SDK_VERSION, SdkMetadata, SdkModuleIface, SdkRuntimeOp, SdkStage0Entry, SdkStage0Plugin,
-        attach_sdk_sections,
+        SDK_VERSION, SdkMetadata, SdkModuleIface, SdkOpKind, SdkRuntimeOp, SdkStage0Entry,
+        SdkStage0Plugin, attach_sdk_sections,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::mir::{
-    Mir, ModuleId, ResolveState, Role, Stage0Target, StagedFnSpec, StagedRuntimeTarget, SymbolId,
-    SymbolKind, TypeConstructor as T, TypeDefinition, TypeFnSpec, TypeId, TypeOperation, TypeSlotId,
-    TypeState,
+    AutoImplParamMode, AutoImplSite, AutoImplTraitSpec, AutoInherentTraitSpec, HirKind, Mir,
+    ModuleId, ResolveState, Role, Stage0Target, StagedFnSpec, StagedRuntimeTarget, SymbolId,
+    SymbolKind, TypeConstructor as T, TypeDefinition, TypeFnSpec, TypeId, TypeOperation,
+    TypeSlotId, TypeState,
 };
 use telora_core::syntax::kinds::BindingKind;
 
@@ -88,9 +89,14 @@ fn is_public_symbol_in_sdk(
     sym: SymbolId,
     sdk_modules: &BTreeSet<ModuleId>,
     exported_types: &BTreeSet<SymbolId>,
+    exported_traits: &BTreeSet<SymbolId>,
+    exported_abi_fns: &BTreeSet<SymbolId>,
 ) -> bool {
     let sym = canonical_symbol(mir, sym);
-    if exported_types.contains(&sym) {
+    if exported_types.contains(&sym)
+        || exported_traits.contains(&sym)
+        || exported_abi_fns.contains(&sym)
+    {
         return true;
     }
     if let Some(m) = mir.symbols[sym.index()].module {
@@ -111,6 +117,8 @@ struct IfaceEmitter<'a> {
     is_primary_crate: bool,
     sdk_modules: &'a BTreeSet<ModuleId>,
     exported_types: &'a BTreeSet<SymbolId>,
+    exported_traits: &'a BTreeSet<SymbolId>,
+    exported_abi_fns: &'a BTreeSet<SymbolId>,
     type_defs_by_sym: &'a BTreeMap<SymbolId, &'a TypeDefinition>,
     next_alias_id: usize,
     imports: Vec<String>,
@@ -135,16 +143,23 @@ impl<'a> IfaceEmitter<'a> {
         if !self.sdk_modules.contains(&target_mod) && !is_std_module(mod_name) {
             self.referenced_external.push(sym);
         }
-        if info.module == Some(self.current_mod) {
-            return Ok(info.name.clone());
-        }
         if self.is_primary_crate
-            && !is_public_symbol_in_sdk(self.mir, sym, self.sdk_modules, self.exported_types)
+            && !is_public_symbol_in_sdk(
+                self.mir,
+                sym,
+                self.sdk_modules,
+                self.exported_types,
+                self.exported_traits,
+                self.exported_abi_fns,
+            )
         {
             return Err(format!(
                 "SDK public interface cannot reference private type `{}` from `{}`",
                 info.name, mod_name
             ));
+        }
+        if info.module == Some(self.current_mod) {
+            return Ok(info.name.clone());
         }
         if !self.is_primary_crate && self.sdk_modules.contains(&target_mod) {
             return Err(format!(
@@ -233,8 +248,16 @@ impl<'a> IfaceEmitter<'a> {
                     format!("{base}({})", args.join(", "))
                 }
             }
-            T::Record(_) => {
-                return Err("SDK public nominal type declarations cannot embed anonymous Record fields directly".into());
+            T::Record(fields) => {
+                if fields.is_empty() {
+                    "struct {}".into()
+                } else {
+                    let mut parts = Vec::with_capacity(fields.len());
+                    for (name, &arg_ty) in fields.iter().zip(&resolved.arguments) {
+                        parts.push(format!("{name}: {}", self.render_type_id(arg_ty)?));
+                    }
+                    format!("struct {{ {} }}", parts.join(", "))
+                }
             }
             other => {
                 return Err(format!("unsupported type constructor in SDK header: {other:?}"));
@@ -338,6 +361,128 @@ fn render_nominal_type_decl(
     Ok(format!("{indexed_attr}pub type {orig_name}{params_str} = {body};"))
 }
 
+fn render_trait_decl(
+    mir: &Mir,
+    emitter: &mut IfaceEmitter<'_>,
+    canon: SymbolId,
+    type_defs_by_sym: &BTreeMap<SymbolId, &TypeDefinition>,
+    auto_inherent_by_trait: &BTreeMap<SymbolId, &AutoInherentTraitSpec>,
+    auto_impl_by_trait: &BTreeMap<SymbolId, &AutoImplTraitSpec>,
+) -> Result<String, String> {
+    let orig_name = &mir.symbols[canon.index()].name;
+    let mut header_attrs = Vec::new();
+    let mut param_mode: Option<&AutoImplParamMode> = None;
+    if let Some(spec) = auto_inherent_by_trait.get(&canon) {
+        header_attrs.push(format!("@__sdk_meta::auto_inherent({:?})", spec.plugin_entry));
+        param_mode = Some(&spec.param_mode);
+    }
+    if let Some(spec) = auto_impl_by_trait.get(&canon) {
+        header_attrs.push(format!("@__sdk_meta::auto_impl({:?})", spec.plugin_entry));
+        if param_mode.is_none() || spec.param_mode != AutoImplParamMode::Inherit {
+            param_mode = Some(&spec.param_mode);
+        }
+    }
+    match param_mode {
+        Some(AutoImplParamMode::None) => {
+            header_attrs.push("@__sdk_meta::auto_impl_params(__sdk_meta::ParamMode::None)".into());
+        }
+        Some(AutoImplParamMode::All(traits)) => {
+            let mut rendered = Vec::with_capacity(traits.len());
+            for &t in traits {
+                rendered.push(emitter.import_alias(t)?);
+            }
+            header_attrs.push(format!(
+                "@__sdk_meta::auto_impl_params(__sdk_meta::ParamMode::All([{}]))",
+                rendered.join(", ")
+            ));
+        }
+        _ => {}
+    }
+
+    let mut body_lines = Vec::new();
+    if let Some(&decl_node) = mir.symbols[canon.index()].declarations.last() {
+        for edge in &mir.hir[decl_node.index()].children {
+            if edge.role != Role::Attribute {
+                continue;
+            }
+            let attr_node = edge.node;
+            let HirKind::TraitAttribute { name, nullary } = &mir.hir[attr_node.index()].kind
+            else {
+                continue;
+            };
+            let site = mir
+                .auto_impl_attrs
+                .iter()
+                .find(|a| canonical_symbol(mir, a.trait_symbol) == canon && a.attr_name == *name)
+                .map(|a| match a.site {
+                    AutoImplSite::Type => "Type",
+                    AutoImplSite::Field => "Field",
+                    AutoImplSite::Variant => "Variant",
+                })
+                .ok_or_else(|| {
+                    format!("SDK trait `{orig_name}` attribute `{name}` missing @meta::attr site")
+                })?;
+            if *nullary {
+                body_lines.push(format!(
+                    "    @__sdk_meta::attr(__sdk_meta::TargetSite::{site}) decl {name};"
+                ));
+            } else {
+                let ann = mir.hir[attr_node.index()]
+                    .children
+                    .iter()
+                    .find(|e| e.role == Role::Annotation)
+                    .map(|e| e.node)
+                    .ok_or_else(|| {
+                        format!(
+                            "SDK trait `{orig_name}` attribute `{name}` missing contract annotation"
+                        )
+                    })?;
+                let raw_ty = slot_type_id(mir, ann.ty()).ok_or_else(|| {
+                    format!("SDK trait `{orig_name}` attribute `{name}` contract unresolved")
+                })?;
+                let inner_ty = if mir.types[raw_ty.index()].constructor == T::Meta
+                    && mir.types[raw_ty.index()].arguments.len() == 1
+                {
+                    mir.types[raw_ty.index()].arguments[0]
+                } else {
+                    raw_ty
+                };
+                let rendered = emitter.render_type_id(inner_ty)?;
+                body_lines.push(format!(
+                    "    @__sdk_meta::attr(__sdk_meta::TargetSite::{site}) decl {name}: {rendered};"
+                ));
+            }
+        }
+    }
+
+    if let Some(def) = type_defs_by_sym.get(&canon) {
+        for m in &def.members {
+            let mslot = m
+                .payload
+                .ok_or_else(|| format!("SDK trait `{orig_name}` member `{}` missing type", m.name))?;
+            let mty = slot_type_id(mir, mslot).ok_or_else(|| {
+                format!("SDK trait `{orig_name}` member `{}` type unresolved", m.name)
+            })?;
+            let rendered = emitter.render_type_id(mty)?;
+            body_lines.push(format!("    decl {}: {rendered};", m.name));
+        }
+    }
+
+    let prefix = if header_attrs.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", header_attrs.join("\n"))
+    };
+    if body_lines.is_empty() {
+        Ok(format!("{prefix}pub trait {orig_name} {{}};"))
+    } else {
+        Ok(format!(
+            "{prefix}pub trait {orig_name} {{\n{}\n}};",
+            body_lines.join("\n")
+        ))
+    }
+}
+
 fn assemble_iface_source(
     child_mods: &[String],
     imports: &[String],
@@ -418,28 +563,47 @@ pub fn build_sdk_artifact_with_data_loader(
         .iter()
         .map(|d| (canonical_symbol(mir, d.symbol), d))
         .collect();
+    let auto_inherent_by_trait: BTreeMap<SymbolId, &AutoInherentTraitSpec> = mir
+        .auto_inherent_traits
+        .iter()
+        .map(|s| (canonical_symbol(mir, s.trait_symbol), s))
+        .collect();
+    let auto_impl_by_trait: BTreeMap<SymbolId, &AutoImplTraitSpec> = mir
+        .auto_impl_traits
+        .iter()
+        .map(|s| (canonical_symbol(mir, s.trait_symbol), s))
+        .collect();
 
-    // Collect all public exported type / type_fn / staged_fn canonical symbols in the SDK crate.
+    // Collect all public exported types, traits, type_fn, staged_fn, and abi_export symbols.
     let mut exported_types = BTreeSet::new();
+    let mut exported_traits = BTreeSet::new();
+    let mut exported_abi_fns = BTreeSet::new();
     for &mod_id in &sdk_module_ids {
         for &exp in &mir.exports[mod_id.index()] {
             let canon = canonical_symbol(mir, exp);
-            if matches!(
-                mir.symbols[canon.index()].kind,
+            match mir.symbols[canon.index()].kind {
                 SymbolKind::Declaration(BindingKind::Type | BindingKind::NativeType)
-            ) && !is_service_collection_symbol(mir, canon)
-            {
-                exported_types.insert(canon);
+                    if !is_service_collection_symbol(mir, canon) =>
+                {
+                    exported_types.insert(canon);
+                }
+                SymbolKind::Declaration(BindingKind::Trait) => {
+                    exported_traits.insert(canon);
+                }
+                _ => {}
             }
         }
     }
 
-    // Collect exported @meta::staged_fn ops (from defining modules in deterministic module/export order)
-    // and all Stage 0 targets (external plugin crates or in-SDK Stage 0 functions) referenced by
-    // exported @meta::staged_fn and @meta::type_fn.
+    // Collect exported @meta::staged_fn ops, @meta::abi_export functions/methods,
+    // and all Stage 0 targets (external plugin crates or in-SDK Stage 0 functions).
     let mut runtime_ops: Vec<SdkRuntimeOp> = Vec::new();
-    let mut runtime_symbols: Vec<SymbolId> = Vec::new();
+    let mut runtime_ops_codegen: Vec<(SymbolId, SdkOpKind)> = Vec::new();
+    let mut seen_op_names: BTreeSet<String> = BTreeSet::new();
     let mut op_names_by_staged_sym: BTreeMap<SymbolId, String> = BTreeMap::new();
+    let mut abi_op_by_sym: BTreeMap<SymbolId, String> = BTreeMap::new();
+    let mut inherent_abi_by_mod_target: BTreeMap<(ModuleId, SymbolId), Vec<(SymbolId, String, String)>> =
+        BTreeMap::new();
     let mut plugin_entries: BTreeMap<String, String> = BTreeMap::new();
     let mut stage0_symbols: Vec<SymbolId> = Vec::new();
     let mut stage0_entry_stubs: Vec<(String, String, String, SymbolId)> = Vec::new();
@@ -453,6 +617,28 @@ pub fn build_sdk_artifact_with_data_loader(
                 continue;
             }
             let canon_name = mir.symbols[canon.index()].name.clone();
+            if let Some(ai_spec) = auto_inherent_by_trait.get(&canon) {
+                let decl_crate = mir.modules[mir.hir[ai_spec.spec_node.index()].module.index()]
+                    .name
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                plugin_entries
+                    .entry(ai_spec.plugin_entry.clone())
+                    .or_insert(decl_crate);
+            }
+            if let Some(ai_spec) = auto_impl_by_trait.get(&canon) {
+                let decl_crate = mir.modules[mir.hir[ai_spec.spec_node.index()].module.index()]
+                    .name
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                plugin_entries
+                    .entry(ai_spec.plugin_entry.clone())
+                    .or_insert(decl_crate);
+            }
             if let Some(tf_spec) = type_fns_by_sym.get(&canon) {
                 match &tf_spec.stage0_target {
                     Stage0Target::ExternalPlugin(entry) => {
@@ -492,13 +678,17 @@ pub fn build_sdk_artifact_with_data_loader(
                 };
                 let op_name = format!("{mod_name}:{canon_name}");
                 if !op_names_by_staged_sym.contains_key(&canon) {
+                    if !seen_op_names.insert(op_name.clone()) {
+                        return Err(format!("duplicate SDK runtime op name `{op_name}`"));
+                    }
                     op_names_by_staged_sym.insert(canon, op_name.clone());
                     runtime_ops.push(SdkRuntimeOp {
                         op_name: op_name.clone(),
                         module: mod_name.clone(),
                         export_name: canon_name.clone(),
+                        kind: SdkOpKind::StagedFn,
                     });
-                    runtime_symbols.push(rt_sym);
+                    runtime_ops_codegen.push((rt_sym, SdkOpKind::StagedFn));
                 }
                 match &sf_spec.stage0_target {
                     Stage0Target::ExternalPlugin(entry) => {
@@ -532,6 +722,62 @@ pub fn build_sdk_artifact_with_data_loader(
         }
     }
 
+    // Collect @meta::abi_export top-level defs and inherent impl methods inside SDK modules.
+    for record in &mir.abi_exports {
+        let canon = canonical_symbol(mir, record.symbol);
+        let mod_id = mir.hir[record.binding_node.index()].module;
+        if !sdk_module_set.contains(&mod_id) {
+            continue;
+        }
+        let mod_name = &mir.modules[mod_id.index()].name;
+        if let Some(target_sym) = record.inherent_target {
+            let target_canon = canonical_symbol(mir, target_sym);
+            if !exported_types.contains(&target_canon) {
+                return Err(format!(
+                    "SDK @meta::abi_export inherent method `{}` targets non-exported type `{}`",
+                    record.member_name, mir.symbols[target_canon.index()].name
+                ));
+            }
+            let target_name = &mir.symbols[target_canon.index()].name;
+            let op_name = format!("{mod_name}:{target_name}::{}", record.member_name);
+            if !seen_op_names.insert(op_name.clone()) {
+                return Err(format!("duplicate SDK runtime op name `{op_name}`"));
+            }
+            runtime_ops.push(SdkRuntimeOp {
+                op_name: op_name.clone(),
+                module: mod_name.clone(),
+                export_name: format!("{target_name}::{}", record.member_name),
+                kind: SdkOpKind::AbiExport,
+            });
+            runtime_ops_codegen.push((canon, SdkOpKind::AbiExport));
+            abi_op_by_sym.insert(canon, op_name.clone());
+            inherent_abi_by_mod_target
+                .entry((mod_id, target_canon))
+                .or_default()
+                .push((canon, record.member_name.clone(), op_name));
+        } else {
+            let is_mod_exported = mir.exports[mod_id.index()]
+                .iter()
+                .any(|&e| canonical_symbol(mir, e) == canon);
+            if !is_mod_exported {
+                continue;
+            }
+            let op_name = format!("{mod_name}:{}", record.member_name);
+            if !seen_op_names.insert(op_name.clone()) {
+                return Err(format!("duplicate SDK runtime op name `{op_name}`"));
+            }
+            runtime_ops.push(SdkRuntimeOp {
+                op_name: op_name.clone(),
+                module: mod_name.clone(),
+                export_name: record.member_name.clone(),
+                kind: SdkOpKind::AbiExport,
+            });
+            runtime_ops_codegen.push((canon, SdkOpKind::AbiExport));
+            abi_op_by_sym.insert(canon, op_name);
+            exported_abi_fns.insert(canon);
+        }
+    }
+
     // Compile all Stage 0 plugins once into WasmGC bytecode for bundling.
     let mut stage0_wasms = BTreeMap::new();
     let mut stage0_plugins = Vec::with_capacity(plugin_entries.len());
@@ -560,6 +806,8 @@ pub fn build_sdk_artifact_with_data_loader(
             is_primary_crate: true,
             sdk_modules: &sdk_module_set,
             exported_types: &exported_types,
+            exported_traits: &exported_traits,
+            exported_abi_fns: &exported_abi_fns,
             type_defs_by_sym: &type_defs_by_sym,
             next_alias_id: 0,
             imports: Vec::new(),
@@ -582,16 +830,40 @@ pub fn build_sdk_artifact_with_data_loader(
             if is_service_collection_symbol(mir, canon) {
                 continue;
             }
+            let sym_kind = mir.symbols[canon.index()].kind;
+            let is_abi_def = matches!(sym_kind, SymbolKind::Declaration(BindingKind::Def))
+                && abi_op_by_sym.contains_key(&canon);
+            let is_trait = matches!(sym_kind, SymbolKind::Declaration(BindingKind::Trait));
             if !matches!(
-                mir.symbols[canon.index()].kind,
+                sym_kind,
                 SymbolKind::Declaration(BindingKind::Type | BindingKind::NativeType)
-            ) {
+            ) && !is_abi_def
+                && !is_trait
+            {
                 continue;
             }
             let defined_here = mir.symbols[canon.index()].module == Some(mod_id);
             if defined_here && seen_defined.insert(canon) {
                 let orig_name = &mir.symbols[canon.index()].name;
-                if let Some(tf_spec) = type_fns_by_sym.get(&canon) {
+                if is_abi_def {
+                    let op_name = &abi_op_by_sym[&canon];
+                    let fn_ty = slot_type_id(mir, mir.symbol_types[canon.index()])
+                        .ok_or_else(|| format!("SDK @meta::abi_export `{orig_name}` type unresolved"))?;
+                    let sig = emitter.render_type_id(fn_ty)?;
+                    let sdk_target = format!("sdk:{op_name}");
+                    decl_blocks.push(format!(
+                        "@__sdk_meta::abi_import({sdk_target:?})\npub def {orig_name}: {sig} = panic!(\"abi_import stub\");"
+                    ));
+                } else if is_trait {
+                    decl_blocks.push(render_trait_decl(
+                        mir,
+                        &mut emitter,
+                        canon,
+                        &type_defs_by_sym,
+                        &auto_inherent_by_trait,
+                        &auto_impl_by_trait,
+                    )?);
+                } else if let Some(tf_spec) = type_fns_by_sym.get(&canon) {
                     let stage0_arg = match &tf_spec.stage0_target {
                         Stage0Target::ExternalPlugin(entry) => entry.clone(),
                         Stage0Target::Local(_) => {
@@ -660,7 +932,33 @@ pub fn build_sdk_artifact_with_data_loader(
             }
         }
 
-        let needs_meta = !decl_blocks.is_empty();
+        for (&(m_id, target_sym), methods) in &inherent_abi_by_mod_target {
+            if m_id != mod_id {
+                continue;
+            }
+            let target_ref = emitter.import_alias(target_sym)?;
+            let mut method_blocks = Vec::with_capacity(methods.len());
+            for (method_sym, member_name, op_name) in methods {
+                let fn_ty = slot_type_id(mir, mir.symbol_types[method_sym.index()]).ok_or_else(
+                    || {
+                        format!(
+                            "SDK @meta::abi_export inherent method `{member_name}` type unresolved"
+                        )
+                    },
+                )?;
+                let sig = emitter.render_type_id(fn_ty)?;
+                let sdk_target = format!("sdk:{op_name}");
+                method_blocks.push(format!(
+                    "    @__sdk_meta::abi_import({sdk_target:?})\n    pub def {member_name}: {sig} = panic!(\"abi_import stub\");"
+                ));
+            }
+            decl_blocks.push(format!(
+                "impl {target_ref} {{\n{}\n}};",
+                method_blocks.join("\n")
+            ));
+        }
+
+        let needs_meta = decl_blocks.iter().any(|b| b.contains("__sdk_meta::"));
         iface_modules.push(SdkModuleIface {
             name: mod_name.clone(),
             source: assemble_iface_source(
@@ -705,6 +1003,8 @@ pub fn build_sdk_artifact_with_data_loader(
             is_primary_crate: false,
             sdk_modules: &sdk_module_set,
             exported_types: &exported_types,
+            exported_traits: &exported_traits,
+            exported_abi_fns: &exported_abi_fns,
             type_defs_by_sym: &type_defs_by_sym,
             next_alias_id: 0,
             imports: Vec::new(),
@@ -749,6 +1049,8 @@ pub fn build_sdk_artifact_with_data_loader(
                     is_primary_crate: false,
                     sdk_modules: &sdk_module_set,
                     exported_types: &exported_types,
+                    exported_traits: &exported_traits,
+                    exported_abi_fns: &exported_abi_fns,
                     type_defs_by_sym: &type_defs_by_sym,
                     next_alias_id: 0,
                     imports: Vec::new(),
@@ -773,12 +1075,31 @@ pub fn build_sdk_artifact_with_data_loader(
         }
     }
 
-    let mut all_sdk_roots = Vec::with_capacity(runtime_symbols.len() + stage0_symbols.len());
+    let mut all_sdk_roots = Vec::with_capacity(runtime_ops_codegen.len() + stage0_symbols.len());
     let mut seen_roots = BTreeSet::new();
-    for &sym in runtime_symbols.iter().chain(stage0_symbols.iter()) {
+    for &(sym, _) in &runtime_ops_codegen {
         if seen_roots.insert(sym) {
             all_sdk_roots.push(sym);
         }
+    }
+    for &sym in &stage0_symbols {
+        if seen_roots.insert(sym) {
+            all_sdk_roots.push(sym);
+        }
+    }
+    if all_sdk_roots.is_empty() && !stage0_plugins.is_empty() {
+        let meta_mod_idx = mir
+            .modules
+            .iter()
+            .position(|m| m.name == "std/meta")
+            .ok_or("pure Stage 0 plugin SDK build requires std/meta module")?;
+        let dummy_sym = mir.exports[meta_mod_idx]
+            .iter()
+            .copied()
+            .map(|s| canonical_symbol(mir, s))
+            .find(|&s| mir.symbols[s.index()].name == "abi_export")
+            .ok_or("pure Stage 0 plugin SDK build requires std/meta::abi_export symbol")?;
+        all_sdk_roots.push(dummy_sym);
     }
 
     let sealed = mir.seal().map_err(|ds| {
@@ -793,7 +1114,7 @@ pub fn build_sdk_artifact_with_data_loader(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    let compiled = compile_sdk(&executable, &runtime_symbols, &stage0_symbols)?;
+    let compiled = compile_sdk(&executable, &runtime_ops_codegen, &stage0_symbols)?;
     let mut stage0_entries = Vec::with_capacity(stage0_entry_stubs.len());
     for (entry_name, module, export_name, s0_sym) in stage0_entry_stubs {
         let fn_ty = slot_type_id(mir, mir.symbol_types[s0_sym.index()])

@@ -164,7 +164,13 @@ impl<'a> PluginResolver<'a> {
             PluginResolver::InMemory(map) => {
                 sources = map.clone();
             }
-            PluginResolver::Prebuilt(_) => unreachable!("handled in compile_stage0_plugin"),
+            PluginResolver::Prebuilt(_) => {
+                if plugin_crate != "std" {
+                    return Err(format!(
+                        "Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK"
+                    ));
+                }
+            }
         }
         if !sources.contains_key(&plugin_module) {
             return Err(format!(
@@ -251,13 +257,14 @@ fn plugin_source_fingerprint(
     if let Some(fp) = cache.plugin_fingerprints.get(entry) {
         return Ok(fp.clone());
     }
-    let fp = if let PluginResolver::Prebuilt(map) = resolver {
-        map.get(entry)
-            .ok_or_else(|| {
-                format!("Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK")
-            })?
-            .sha256
-            .clone()
+    let fp = if let PluginResolver::Prebuilt(map) = resolver
+        && let Some(compiled) = map.get(entry)
+    {
+        compiled.sha256.clone()
+    } else if matches!(resolver, PluginResolver::Prebuilt(_)) && !entry.starts_with("std/") {
+        return Err(format!(
+            "Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK"
+        ));
     } else {
         let (plugin_module, export_name, file_sources) =
             resolver.resolve_plugin_module(declaring_crate, entry)?;
@@ -290,9 +297,14 @@ pub(crate) fn compile_stage0_plugin(
     resolver: &PluginResolver<'_>,
 ) -> Result<CompiledPlugin, String> {
     if let PluginResolver::Prebuilt(map) = resolver {
-        return map.get(entry).cloned().ok_or_else(|| {
-            format!("Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK")
-        });
+        if let Some(compiled) = map.get(entry) {
+            return Ok(compiled.clone());
+        }
+        if !entry.starts_with("std/") {
+            return Err(format!(
+                "Stage 0 plugin `{entry}` is not bundled in the prebuilt SDK"
+            ));
+        }
     }
     let (plugin_module, export_name, file_sources) =
         resolver.resolve_plugin_module(declaring_crate, entry)?;

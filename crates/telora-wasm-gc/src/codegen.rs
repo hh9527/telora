@@ -2,6 +2,7 @@
 use crate::{
     host_abi::{IMP_SET_INIT_ROOT, append_host_imports},
     plan::{Key, Plan, Special},
+    sdk::SdkOpKind,
     types::{
         DataModuleInfo, GlobalInfo, Manifest, REC_BASE, TY_ANY_ARR, TY_BYTES, TY_STR, TypeKind,
         TypeRegistry, ref_abstract, ref_concrete,
@@ -118,10 +119,10 @@ pub fn compile_service(executable: &SealedExecutable<'_>) -> Result<CompiledGcMo
 
 pub fn compile_sdk(
     executable: &SealedExecutable<'_>,
-    runtime_symbols: &[SymbolId],
+    runtime_ops: &[(SymbolId, SdkOpKind)],
     stage0_symbols: &[SymbolId],
 ) -> Result<CompiledGcModule, String> {
-    compile_with_mode_and_sdk(executable, CompileMode::Sdk, runtime_symbols, stage0_symbols)
+    compile_with_mode_and_sdk(executable, CompileMode::Sdk, runtime_ops, stage0_symbols)
 }
 
 struct ServiceContract {
@@ -218,12 +219,12 @@ pub fn compile_with_mode(
 pub fn compile_with_mode_and_sdk(
     executable: &SealedExecutable<'_>,
     mode: CompileMode,
-    sdk_ops: &[SymbolId],
+    sdk_ops: &[(SymbolId, SdkOpKind)],
     sdk_stage0: &[SymbolId],
 ) -> Result<CompiledGcModule, String> {
     let mir = executable.sealed_mir().mir();
     let mut types = TypeRegistry::build_for_executable(executable)?;
-    let plan = Plan::new(executable, &mut types)?;
+    let plan = Plan::new_with_sdk(executable, &mut types, sdk_ops)?;
     let root_ty = plan.root.result_type(mir)?;
     let mut manifest = types.build_manifest(mir, root_ty);
 
@@ -835,16 +836,20 @@ pub fn compile_with_mode_and_sdk(
                 .position(|n| n == "Array")
                 .ok_or("WasmGC SDK Value lacks Array variant")?;
             let arr_var_w = types.layouts[vty as usize].variant_types[arr_idx];
-            let first_key = *plan
-                .globals
-                .get(&sdk_ops[0])
-                .ok_or("WasmGC SDK runtime op missing from sealed plan")?;
-            let first_fn_ty = first_key.ty(mir, first_key.node)?;
-            let clo_w = types.layouts[first_fn_ty.index()]
-                .wasm_type
-                .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
-            locals.push((1u32, ref_concrete(true, clo_w)));
-            Some((vty, value_w, arr_var_w, clo_w))
+            if let Some(&(first_staged_sym, _)) =
+                sdk_ops.iter().find(|(_, k)| *k == SdkOpKind::StagedFn)
+            {
+                let first_key = *plan
+                    .globals
+                    .get(&first_staged_sym)
+                    .ok_or("WasmGC SDK runtime op missing from sealed plan")?;
+                let first_fn_ty = first_key.ty(mir, first_key.node)?;
+                let clo_w = types.layouts[first_fn_ty.index()]
+                    .wasm_type
+                    .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
+                locals.push((1u32, ref_concrete(true, clo_w)));
+            }
+            Some((vty, value_w, arr_var_w))
         } else {
             None
         };
@@ -855,53 +860,74 @@ pub fn compile_with_mode_and_sdk(
         call_f.instruction(&I::GlobalSet(GLOBAL_PARSE_DEPTH));
         call_f.instruction(&I::I32Const(0));
         call_f.instruction(&I::GlobalSet(GLOBAL_CALL_DEPTH));
-        if let Some((_, value_w, arr_var_w, _)) = dispatch_info {
+        if let Some((_, value_w, arr_var_w)) = dispatch_info {
             let clo_l = 4u32;
-            for (idx, &rt_sym) in sdk_ops.iter().enumerate() {
+            for (idx, &(rt_sym, op_kind)) in sdk_ops.iter().enumerate() {
                 let rt_key = *plan
                     .globals
                     .get(&rt_sym)
                     .ok_or("WasmGC SDK runtime op missing from sealed plan")?;
-                let rt_fn_ty = rt_key.ty(mir, rt_key.node)?;
-                let clo_w = types.layouts[rt_fn_ty.index()]
-                    .wasm_type
-                    .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
-                let sig_w = types.layouts[rt_fn_ty.index()]
-                    .sig_type
-                    .ok_or("WasmGC SDK runtime op lacks sig_type")?;
                 call_f.instruction(&I::LocalGet(0));
                 call_f.instruction(&I::I32Const(idx as i32));
                 call_f.instruction(&I::I32Eq);
                 call_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
-                call_f.instruction(&I::Call(plan.functions[&rt_key]));
-                call_f.instruction(&I::LocalTee(clo_l));
-                call_f.instruction(&I::RefIsNull);
-                call_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
-                call_f.instruction(&I::RefNull(any_heap));
-                call_f.instruction(&I::Return);
-                call_f.instruction(&I::End);
-                call_f.instruction(&I::LocalGet(clo_l));
-                call_f.instruction(&I::StructGet {
-                    struct_type_index: clo_w,
-                    field_index: 2,
-                });
-                call_f.instruction(&I::LocalGet(1));
-                call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(value_w)));
-                call_f.instruction(&I::LocalGet(2));
-                call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(arr_var_w)));
-                call_f.instruction(&I::StructGet {
-                    struct_type_index: arr_var_w,
-                    field_index: 2,
-                });
-                call_f.instruction(&I::LocalGet(3));
-                call_f.instruction(&I::LocalGet(clo_l));
-                call_f.instruction(&I::StructGet {
-                    struct_type_index: clo_w,
-                    field_index: 1,
-                });
-                call_f.instruction(&I::RefAsNonNull);
-                call_f.instruction(&I::CallRef(sig_w));
-                call_f.instruction(&I::Return);
+                match op_kind {
+                    SdkOpKind::StagedFn => {
+                        let rt_fn_ty = rt_key.ty(mir, rt_key.node)?;
+                        let clo_w = types.layouts[rt_fn_ty.index()]
+                            .wasm_type
+                            .ok_or("WasmGC SDK runtime op lacks closure wasm type")?;
+                        let sig_w = types.layouts[rt_fn_ty.index()]
+                            .sig_type
+                            .ok_or("WasmGC SDK runtime op lacks sig_type")?;
+                        call_f.instruction(&I::Call(plan.functions[&rt_key]));
+                        call_f.instruction(&I::LocalTee(clo_l));
+                        call_f.instruction(&I::RefIsNull);
+                        call_f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+                        call_f.instruction(&I::RefNull(any_heap));
+                        call_f.instruction(&I::Return);
+                        call_f.instruction(&I::End);
+                        call_f.instruction(&I::LocalGet(clo_l));
+                        call_f.instruction(&I::StructGet {
+                            struct_type_index: clo_w,
+                            field_index: 2,
+                        });
+                        call_f.instruction(&I::LocalGet(1));
+                        call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(value_w)));
+                        call_f.instruction(&I::LocalGet(2));
+                        call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(arr_var_w)));
+                        call_f.instruction(&I::StructGet {
+                            struct_type_index: arr_var_w,
+                            field_index: 2,
+                        });
+                        call_f.instruction(&I::LocalGet(3));
+                        call_f.instruction(&I::LocalGet(clo_l));
+                        call_f.instruction(&I::StructGet {
+                            struct_type_index: clo_w,
+                            field_index: 1,
+                        });
+                        call_f.instruction(&I::RefAsNonNull);
+                        call_f.instruction(&I::CallRef(sig_w));
+                        call_f.instruction(&I::Return);
+                    }
+                    SdkOpKind::AbiExport => {
+                        let wrapper_key = Key {
+                            node: rt_key.node,
+                            instance: None,
+                            callable: true,
+                            special: Special::SdkAbiWrapper(rt_sym),
+                        };
+                        let wrapper_fn = *plan
+                            .functions
+                            .get(&wrapper_key)
+                            .ok_or("WasmGC SDK abi_export wrapper missing from plan")?;
+                        call_f.instruction(&I::LocalGet(2));
+                        call_f.instruction(&I::RefCastNonNull(HeapType::Concrete(value_w)));
+                        call_f.instruction(&I::LocalGet(3));
+                        call_f.instruction(&I::Call(wrapper_fn));
+                        call_f.instruction(&I::Return);
+                    }
+                }
                 call_f.instruction(&I::End);
             }
         }
@@ -1417,6 +1443,15 @@ fn function_type_index(
         Special::NeverCoerce(_, expected) => types.layouts[expected.index()]
             .sig_type
             .ok_or_else(|| format!("WasmGC: NeverCoerce target {expected:?} lacks sig_type")),
+        Special::SdkAbiWrapper(_) => {
+            let vty = types
+                .value_type_id
+                .ok_or("WasmGC: SdkAbiWrapper missing std::value::Value")?;
+            Ok(types.alloc_fn_type(
+                vec![types.valtype(vty, false), ValType::I64],
+                vec![types.valtype(vty, true)],
+            ))
+        }
         _ if key.callable => {
             let fn_ty = key.effective_ty(mir, key.node)?;
             if let Some(sig) = types.layouts[fn_ty.index()].sig_type {

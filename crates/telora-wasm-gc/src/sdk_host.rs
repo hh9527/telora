@@ -1,7 +1,10 @@
 //! Pure in-memory SDK host: loads `sdk.wasm` once and checks/runs transient scripts in memory.
 use crate::{
     artifact::GcBundledData,
-    auto_impl::runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes, sha256_hex},
+    auto_impl::{
+        AutoImplCache, AutoImplHost, AutoImplStats, expand_auto_impls,
+        runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes, sha256_hex},
+    },
     host::{GcRuntimeConfig, StoreState, read_bytes_slice},
     host_encode::{TypePres, encode_json_to_anyref},
     host_json::parse_json_bytes_to_value_ref,
@@ -12,17 +15,18 @@ use crate::{
     types::Manifest,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 use telora_core::{
     CompilerOptions,
     mir::{
-        MetaStagedCallOutput, MetaTypeData, MetaTypeDiagnostic, Mir, ModuleKind, ModuleTarget,
-        StagedFnEvalRequest, SymbolKind, TypeFnEvalRequest, TypeFnEvaluator,
+        AutoImplId, MetaStagedCallOutput, MetaTypeData, MetaTypeDiagnostic, Mir, ModuleKind,
+        ModuleTarget, SealedMir, StagedFnEvalRequest, SymbolKind, TypeFnEvalRequest,
+        TypeFnEvaluator,
     },
     module_resolve::{self, ModuleSpec},
-    source::Severity,
+    source::{Diagnostic, Severity},
     static_sources::{BUILTINS, native_module},
     symbol_resolve,
     syntax::kinds::BindingKind,
@@ -525,6 +529,7 @@ pub struct SdkHost {
     stage0_outputs: BTreeMap<String, MetaTypeData>,
     stage0_staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
     pub stage0_stats: TypeFnStats,
+    auto_impl_cache: AutoImplCache,
     warm_sdk: Arc<SharedWarmSdk>,
     transient_engine: GcEngine,
 }
@@ -622,6 +627,7 @@ impl SdkHost {
             stage0_outputs: BTreeMap::new(),
             stage0_staged_outputs: BTreeMap::new(),
             stage0_stats: TypeFnStats::default(),
+            auto_impl_cache: AutoImplCache::default(),
             warm_sdk,
             transient_engine,
         })
@@ -629,6 +635,10 @@ impl SdkHost {
 
     pub fn metadata(&self) -> &SdkMetadata {
         &self.meta
+    }
+
+    pub fn auto_impl_stats(&self) -> &AutoImplStats {
+        &self.auto_impl_cache.stats
     }
 
     pub fn call_op_json(
@@ -662,77 +672,154 @@ impl SdkHost {
                 root_module, script_crate
             )]);
         }
-        let mut inventory = Vec::new();
-        let mut texts = BTreeMap::new();
-        for &(name, text) in BUILTINS {
-            inventory.push(ModuleSpec {
-                native: native_module(name),
-                name: name.to_owned(),
-                kind: ModuleKind::Source,
-                implicit_imports: if name == "std/prelude" {
-                    vec![]
-                } else {
-                    vec!["std/prelude".into()]
-                },
-            });
-            texts.insert(name.to_owned(), text.to_owned());
-        }
-        for iface in &self.meta.modules {
-            inventory.push(ModuleSpec {
-                native: None,
-                name: iface.name.clone(),
-                kind: ModuleKind::Source,
-                implicit_imports: vec!["std/prelude".into()],
-            });
-            texts.insert(iface.name.clone(), iface.source.clone());
-        }
-        inventory.push(ModuleSpec {
-            native: None,
-            name: root_module.to_owned(),
-            kind: ModuleKind::Source,
-            implicit_imports: vec!["std/prelude".into()],
-        });
-        texts.insert(root_module.to_owned(), source.to_owned());
-
-        let roots = vec![root_module.to_owned()];
-        let mut mir = module_resolve::resolve(inventory, &roots, |_, name| {
-            texts
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("missing module {name:?}"))
-        });
-        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
-        }
-        symbol_resolve::resolve(&mut mir);
-        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
-        }
-
         let resolver = PluginResolver::Prebuilt(self.stage0_plugins.clone());
-        let mut fallback = WasmGcTypeFnEvaluator::new(&resolver);
-        fallback.outputs = std::mem::take(&mut self.stage0_outputs);
-        fallback.staged_outputs = std::mem::take(&mut self.stage0_staged_outputs);
-        fallback.stats = self.stage0_stats.clone();
-        let mut evaluator = SdkTypeFnEvaluator {
+        let mut stage0_outputs = std::mem::take(&mut self.stage0_outputs);
+        let mut stage0_staged_outputs = std::mem::take(&mut self.stage0_staged_outputs);
+        let mut stage0_stats = self.stage0_stats.clone();
+
+        struct SdkTransientHost<'a> {
+            sdk_meta: &'a SdkMetadata,
+            sdk_sha256: &'a str,
+            warm_sdk: &'a Arc<SharedWarmSdk>,
+            resolver: &'a PluginResolver<'a>,
+            root_module: String,
+            root_source: String,
+            stage0_outputs: &'a mut BTreeMap<String, MetaTypeData>,
+            stage0_staged_outputs: &'a mut BTreeMap<String, MetaStagedCallOutput>,
+            stage0_stats: &'a mut TypeFnStats,
+        }
+
+        impl AutoImplHost for SdkTransientHost<'_> {
+            fn solve(&mut self, expanded: &BTreeSet<(String, String)>) -> Mir {
+                let mut inventory = Vec::new();
+                let mut texts = BTreeMap::new();
+                for &(name, text) in BUILTINS {
+                    inventory.push(ModuleSpec {
+                        native: native_module(name),
+                        name: name.to_owned(),
+                        kind: ModuleKind::Source,
+                        implicit_imports: if name == "std/prelude" {
+                            vec![]
+                        } else {
+                            vec!["std/prelude".into()]
+                        },
+                    });
+                    texts.insert(name.to_owned(), text.to_owned());
+                }
+                for iface in &self.sdk_meta.modules {
+                    inventory.push(ModuleSpec {
+                        native: None,
+                        name: iface.name.clone(),
+                        kind: ModuleKind::Source,
+                        implicit_imports: vec!["std/prelude".into()],
+                    });
+                    texts.insert(iface.name.clone(), iface.source.clone());
+                }
+                inventory.push(ModuleSpec {
+                    native: None,
+                    name: self.root_module.clone(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: vec!["std/prelude".into()],
+                });
+                texts.insert(self.root_module.clone(), self.root_source.clone());
+
+                let roots = vec![self.root_module.clone()];
+                let mut mir = module_resolve::resolve(inventory, &roots, |_, name| {
+                    texts
+                        .get(name)
+                        .cloned()
+                        .ok_or_else(|| format!("missing module {name:?}"))
+                });
+                if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                    return mir;
+                }
+                symbol_resolve::resolve(&mut mir);
+                if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                    return mir;
+                }
+
+                let mut fallback = WasmGcTypeFnEvaluator::new(self.resolver);
+                fallback.outputs = std::mem::take(self.stage0_outputs);
+                fallback.staged_outputs = std::mem::take(self.stage0_staged_outputs);
+                fallback.stats = self.stage0_stats.clone();
+                let mut evaluator = SdkTypeFnEvaluator {
+                    sdk_sha256: self.sdk_sha256,
+                    warm_sdk: self.warm_sdk,
+                    fallback,
+                };
+                type_resolve::resolve_with_hooks(
+                    &mut mir,
+                    CompilerOptions::default(),
+                    expanded,
+                    Some(&mut evaluator),
+                );
+                *self.stage0_outputs = std::mem::take(&mut evaluator.fallback.outputs);
+                *self.stage0_staged_outputs =
+                    std::mem::take(&mut evaluator.fallback.staged_outputs);
+                *self.stage0_stats = evaluator.fallback.stats.clone();
+                mir
+            }
+
+            fn select_auto_impls(
+                &self,
+                mir: &Mir,
+                sealed: SealedMir<'_>,
+            ) -> Result<Vec<AutoImplId>, Vec<Diagnostic>> {
+                let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+                    return Err(vec![Diagnostic {
+                        severity: Severity::Error,
+                        message: format!("unresolved transient root module {:?}", self.root_module),
+                        locs: vec![],
+                    }]);
+                };
+                sealed.auto_impls_in_modules(&[root_id])
+            }
+
+            fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+                if target_module != self.root_module {
+                    return Err(format!(
+                        "SDK interface module `{target_module}` is read-only; Stage 0 plugins can only expand `{}`",
+                        self.root_module
+                    ));
+                }
+                self.root_source.push_str(snippet);
+                Ok(())
+            }
+        }
+
+        let mut host = SdkTransientHost {
+            sdk_meta: &self.meta,
             sdk_sha256: &self.sdk_sha256,
             warm_sdk: &self.warm_sdk,
-            fallback,
+            resolver: &resolver,
+            root_module: root_module.to_owned(),
+            root_source: source.to_owned(),
+            stage0_outputs: &mut stage0_outputs,
+            stage0_staged_outputs: &mut stage0_staged_outputs,
+            stage0_stats: &mut stage0_stats,
         };
-        type_resolve::resolve_with_hooks(
-            &mut mir,
-            CompilerOptions::default(),
-            &Default::default(),
-            Some(&mut evaluator),
-        );
-        self.stage0_outputs = std::mem::take(&mut evaluator.fallback.outputs);
-        self.stage0_staged_outputs = std::mem::take(&mut evaluator.fallback.staged_outputs);
-        self.stage0_stats = evaluator.fallback.stats.clone();
+        let expand_res = expand_auto_impls(&resolver, &mut self.auto_impl_cache, &mut host);
+        self.stage0_outputs = stage0_outputs;
+        self.stage0_staged_outputs = stage0_staged_outputs;
+        self.stage0_stats = stage0_stats;
 
-        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
-            return Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect());
+        match expand_res {
+            Ok(mir) => {
+                if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                    Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect())
+                } else {
+                    Ok(mir)
+                }
+            }
+            Err((Some(mir), msg)) => {
+                if !mir.diagnostics.is_empty() {
+                    Err(mir.diagnostics.iter().map(|d| mir.sources.render(d)).collect())
+                } else {
+                    Err(vec![msg])
+                }
+            }
+            Err((None, msg)) => Err(vec![msg]),
         }
-        Ok(mir)
     }
 
     pub fn compile_transient_with<T, F>(
