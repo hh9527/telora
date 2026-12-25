@@ -383,6 +383,7 @@ impl<'a> Emitter<'a> {
             }
             HirKind::Raise(action) => self.emit_raise(node, *action),
             HirKind::Panic => self.emit_raise(node, BlameAction::Fail),
+            HirKind::Quote => self.emit_quote_expression(node),
             other => Err(format!("telora-js: unsupported expression {other:?}")),
         }
     }

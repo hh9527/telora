@@ -4,6 +4,7 @@ mod emit_codec;
 mod emit_natives;
 mod emit_parse;
 mod emit_pat;
+mod emit_quote;
 mod layout;
 mod plan;
 mod runtime;

@@ -319,3 +319,101 @@ pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String)) = 
     assert_eq!(j[4], serde_json::json!(7));
     assert_eq!(j[5], serde_json::json!(["12", "+", "34"]));
 }
+
+#[test]
+fn quote_full_forms_wasm_gc_matches_js() {
+    let src = r#"
+use std::fmt as fmt;
+use std::json as json;
+use std::meta as meta;
+use std::value as value;
+
+pub def answer: String = {
+    let k = 41;
+    let body = quote!({
+        let s = fmt::render(fmt::write_int(fmt::empty(), $(k)));
+        let xs = [1, 2];
+        let v = value::Value::Int(xs[0]);
+        let pair = (10, 20);
+        let neg = -pair.0;
+        let flag = !False;
+        let n = match v {
+            value::Value::Int(i) => i,
+            value::Value::None => fail!("none", v),
+            _ => 0,
+        };
+        if flag { n + (-neg) } else { 0 }
+    });
+    let d: meta::DefDecl = {
+        name: "computed",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Int),
+        body: body,
+        loc: None,
+    };
+    let m: meta::Module = {
+        types: [].ty!(Array(meta::TypeDecl)),
+        defs: [d],
+        inherent_impls: [].ty!(Array(meta::InherentImplDecl)),
+        trait_impls: [].ty!(Array(meta::TraitImplDecl)),
+    };
+    json::encode(m)
+};
+"#;
+    let w = eval_val(src);
+    let GcValue::String(w_json) = w else { panic!("expected string, got {w:?}"); };
+    let j = run_js_answer(src);
+    let j_json = j.as_str().expect("expected JS string");
+    assert_eq!(w_json, j_json, "quote! WasmGC vs JS JSON mismatch");
+
+    // Verify generated MetaModule JSON lowers & typechecks cleanly in telora-core!
+    let meta: telora_core::meta_lower::MetaModule =
+        serde_json::from_str(&w_json).expect("deserialize MetaModule");
+    let inv: Vec<telora_core::module_resolve::ModuleSpec> = telora_core::static_sources::BUILTINS
+        .iter()
+        .map(|&(name, _)| telora_core::module_resolve::ModuleSpec {
+            native: telora_core::static_sources::native_module(name),
+            name: name.to_owned(),
+            kind: telora_core::mir::ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        })
+        .chain(std::iter::once(telora_core::module_resolve::ModuleSpec {
+            native: None,
+            name: "qmod".into(),
+            kind: telora_core::mir::ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        }))
+        .collect();
+    let mut mir = telora_core::module_resolve::resolve_with_meta_root(
+        inv,
+        "qmod",
+        "q.dsl",
+        String::new(),
+        &meta,
+        |_, name| {
+            telora_core::static_sources::BUILTINS
+                .iter()
+                .find(|&&(n, _)| n == name)
+                .map(|&(_, t)| t.to_owned())
+                .ok_or_else(|| format!("missing builtin {name}"))
+        },
+    );
+    assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+    telora_core::symbol_resolve::resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "symbol diags: {:?}", mir.diagnostics);
+    telora_core::type_resolve::resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "type diags: {:?}", mir.diagnostics);
+    let export = mir
+        .exports
+        .iter()
+        .flatten()
+        .copied()
+        .find(|s| mir.symbols[s.index()].name == "computed")
+        .unwrap();
+    assert!(mir.seal_export(export).is_ok());
+}
