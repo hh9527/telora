@@ -2,9 +2,9 @@
 //! unified with `"TLX2"` stateful DFA jump tables (zero callbacks, zero host bridge).
 //! Uses an explicit iterative VM stack and O(1) `forward_parent` Pratt wrapping.
 use crate::lexer_rt::{
-    DfaTable, OP_DEC_OR_POP, OP_INC_PARAM, OP_POP, OP_POP_IF_LEN_GE, OP_PUSH, OP_PUSH_WITH_LEN,
-    OP_STAY, OP_SWITCH, RULE_FLAG_ALT_DYNAMIC, RULE_FLAG_KEEP_SPAN, RULE_FLAG_PRIMARY_DYNAMIC,
-    RULE_FLAG_SKIP,
+    DfaTable, OP_DEC_OR_POP, OP_INC_PARAM, OP_POP, OP_POP_IF_LEN_GE, OP_POP_REPLAY, OP_PUSH,
+    OP_PUSH_WITH_LEN, OP_STAY, OP_SWITCH, RULE_FLAG_ALT_DYNAMIC, RULE_FLAG_KEEP_SPAN,
+    RULE_FLAG_PRIMARY_DYNAMIC, RULE_FLAG_SKIP,
 };
 
 pub const TPX1_MAGIC: &[u8; 4] = b"TPX1";
@@ -24,6 +24,8 @@ pub const POP_DELIMITED: u8 = 9;
 pub const POP_PRATT: u8 = 10;
 pub const POP_RECOVER_UNTIL: u8 = 11;
 pub const POP_WITH_MODE: u8 = 12;
+pub const POP_REQUIRED: u8 = 13;
+pub const POP_MANY_UNTIL: u8 = 14;
 
 pub const EV_START: u8 = 0;
 pub const EV_FINISH: u8 = 1;
@@ -438,6 +440,42 @@ impl<'a> PullLexer<'a> {
                             self.byte_pos = next_pos;
                         }
                     }
+                    OP_POP_REPLAY => {
+                        if let Some((pm, pp)) = self.stack.pop() {
+                            self.cur_mode = pm;
+                            self.cur_param = pp;
+                            if self.span_start >= 0 && (self.span_start as usize) < pos {
+                                let ss = self.span_start as usize;
+                                self.span_start = -1;
+                                self.emit_one(
+                                    act.alt_kind_id,
+                                    (flags & RULE_FLAG_ALT_DYNAMIC) != 0,
+                                    ss,
+                                    pos,
+                                    snap,
+                                );
+                                return true;
+                            }
+                        } else {
+                            let s = if self.span_start >= 0 {
+                                self.span_start as usize
+                            } else {
+                                pos
+                            };
+                            self.span_start = -1;
+                            self.byte_pos = next_pos;
+                            if (flags & RULE_FLAG_SKIP) == 0 {
+                                self.emit_one(
+                                    act.kind_id,
+                                    (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                    s,
+                                    next_pos,
+                                    snap,
+                                );
+                                return true;
+                            }
+                        }
+                    }
                     _ => self.byte_pos = next_pos,
                 }
             } else {
@@ -597,6 +635,15 @@ enum Frame {
     },
     RestoreMode {
         prev_mode: i32,
+    },
+    Required {
+        cp_idx: usize,
+    },
+    ManyUntil {
+        child_node: u32,
+        stop_off: usize,
+        stop_len: usize,
+        cp_idx: usize,
     },
 }
 
@@ -1258,6 +1305,46 @@ pub fn parse_source(
                         peek_tok_pos = usize::MAX;
                         frames.push(Frame::Enter { node_id: node.b });
                     }
+                    POP_REQUIRED => {
+                        let cp_idx = cps.len();
+                        cps.push(Cp {
+                            tok_pos,
+                            ev_len: raw_events.len(),
+                            err_len: errors.len(),
+                            committed: false,
+                            extra: 0,
+                        });
+                        frames.push(Frame::Required { cp_idx });
+                        frames.push(Frame::Enter { node_id: node.b });
+                    }
+                    POP_MANY_UNTIL => {
+                        let stop_off = node.c as usize;
+                        let stop_len = node.a as usize;
+                        let (_idx, pk) = peek_non_trivia!();
+                        let at_stop = pk < 0
+                            || (0..stop_len)
+                                .any(|si| parser.pool[stop_off + si] as i32 == pk);
+                        if at_stop {
+                            res_ok = true;
+                            res_committed = false;
+                        } else {
+                            let cp_idx = cps.len();
+                            cps.push(Cp {
+                                tok_pos,
+                                ev_len: raw_events.len(),
+                                err_len: errors.len(),
+                                committed: false,
+                                extra: tok_pos,
+                            });
+                            frames.push(Frame::ManyUntil {
+                                child_node: node.b,
+                                stop_off,
+                                stop_len,
+                                cp_idx,
+                            });
+                            frames.push(Frame::Enter { node_id: node.b });
+                        }
+                    }
                     _ => {
                         res_ok = false;
                         res_committed = false;
@@ -1636,6 +1723,117 @@ pub fn parse_source(
                 override_mode = prev_mode;
                 peek_tok_pos = usize::MAX;
             }
+            Frame::Required { cp_idx } => {
+                if !res_ok && !res_committed {
+                    let cp = cps[cp_idx];
+                    tok_pos = cp.tok_pos;
+                    raw_events.truncate(cp.ev_len);
+                    errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
+                    let (_idx, pk) = peek_non_trivia!();
+                    errors.push((tok_pos as u32, -3, pk));
+                }
+                cps.truncate(cp_idx);
+                res_ok = true;
+                res_committed = true;
+            }
+            Frame::ManyUntil {
+                child_node,
+                stop_off,
+                stop_len,
+                cp_idx,
+            } => {
+                if tok_pos > cps[cp_idx].extra {
+                    cps[cp_idx].committed = true;
+                    cps[cp_idx].extra = tok_pos;
+                    cps[cp_idx].tok_pos = tok_pos;
+                    cps[cp_idx].ev_len = raw_events.len();
+                    cps[cp_idx].err_len = errors.len();
+                    let (_idx, pk) = peek_non_trivia!();
+                    let at_stop = pk < 0
+                        || (0..stop_len).any(|si| parser.pool[stop_off + si] as i32 == pk);
+                    if at_stop {
+                        cps.truncate(cp_idx);
+                        res_ok = true;
+                        res_committed = true;
+                    } else {
+                        frames.push(Frame::ManyUntil {
+                            child_node,
+                            stop_off,
+                            stop_len,
+                            cp_idx,
+                        });
+                        frames.push(Frame::Enter {
+                            node_id: child_node,
+                        });
+                    }
+                } else {
+                    if !res_ok && !res_committed {
+                        let cp = cps[cp_idx];
+                        tok_pos = cp.tok_pos;
+                        raw_events.truncate(cp.ev_len);
+                        errors.truncate(cp.err_len);
+                        peek_tok_pos = usize::MAX;
+                    }
+                    let (_idx, pk) = peek_non_trivia!();
+                    let at_stop = pk < 0
+                        || (0..stop_len).any(|si| parser.pool[stop_off + si] as i32 == pk);
+                    if at_stop {
+                        let comm = cps[cp_idx].committed || res_committed;
+                        cps.truncate(cp_idx);
+                        res_ok = true;
+                        res_committed = comm;
+                    } else {
+                        if errors.len() == cps[cp_idx].err_len {
+                            errors.push((tok_pos as u32, -2, pk));
+                        }
+                        flush_trivia!();
+                        if lex.ensure(tok_pos, override_mode) {
+                            raw_events.push(RawEvent {
+                                kind: EV_START,
+                                payload: parser.error_rule,
+                                fwd_parent: -1,
+                            });
+                            raw_events.push(RawEvent {
+                                kind: EV_TOKEN,
+                                payload: tok_pos as u32,
+                                fwd_parent: -1,
+                            });
+                            raw_events.push(RawEvent {
+                                kind: EV_FINISH,
+                                payload: 0,
+                                fwd_parent: -1,
+                            });
+                            tok_pos += 1;
+                            peek_tok_pos = usize::MAX;
+                        }
+                        cps[cp_idx].committed = true;
+                        cps[cp_idx].extra = tok_pos;
+                        cps[cp_idx].tok_pos = tok_pos;
+                        cps[cp_idx].ev_len = raw_events.len();
+                        cps[cp_idx].err_len = errors.len();
+                        let (_idx, pk2) = peek_non_trivia!();
+                        let at_stop2 = pk2 < 0
+                            || (0..stop_len)
+                                .any(|si| parser.pool[stop_off + si] as i32 == pk2);
+                        if at_stop2 {
+                            cps.truncate(cp_idx);
+                            res_ok = true;
+                            res_committed = true;
+                        } else {
+                            frames.push(Frame::ManyUntil {
+                                child_node,
+                                stop_off,
+                                stop_len,
+                                cp_idx,
+                            });
+                            frames.push(Frame::Enter {
+                                node_id: child_node,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1696,7 +1894,8 @@ pub fn parse_source(
         }
     }
 
-    // Mark `fwd_parent` targets so `resolve_events` emits each parent exactly once at its child's site.
+    // Resolve `fwd_parent` chains with `pending_starts` trivia attachment
+    // (leading trivia belongs to the enclosing parent rule, matching `telora-cst`).
     let mut is_fwd_target = vec![false; raw_events.len()];
     for ev in &raw_events {
         if ev.kind == EV_START && ev.fwd_parent >= 0 {
@@ -1705,6 +1904,8 @@ pub fn parse_source(
     }
     let mut events = Vec::with_capacity(raw_events.len());
     let mut chain = Vec::new();
+    let mut pending: Vec<u32> = Vec::new();
+    let mut open_depth: usize = 0;
     for (i, ev) in raw_events.iter().enumerate() {
         match ev.kind {
             EV_START => {
@@ -1719,13 +1920,43 @@ pub fn parse_source(
                     cur = e.fwd_parent;
                 }
                 for &rid in chain.iter().rev() {
-                    events.push((EV_START, rid));
+                    if open_depth == 0 && pending.is_empty() {
+                        events.push((EV_START, rid));
+                        open_depth = 1;
+                    } else {
+                        pending.push(rid);
+                    }
                 }
             }
-            EV_FINISH => events.push((EV_FINISH, 0)),
-            EV_TOKEN => events.push((EV_TOKEN, ev.payload)),
+            EV_FINISH => {
+                if !pending.is_empty() {
+                    for rid in pending.drain(..) {
+                        events.push((EV_START, rid));
+                        open_depth += 1;
+                    }
+                }
+                events.push((EV_FINISH, 0));
+                open_depth = open_depth.saturating_sub(1);
+            }
+            EV_TOKEN => {
+                let tidx = ev.payload as usize;
+                let is_tr = lex
+                    .tokens
+                    .get(tidx)
+                    .is_some_and(|&(k, _)| parser.is_trivia(k));
+                if !is_tr && !pending.is_empty() {
+                    for rid in pending.drain(..) {
+                        events.push((EV_START, rid));
+                        open_depth += 1;
+                    }
+                }
+                events.push((EV_TOKEN, ev.payload));
+            }
             _ => {}
         }
+    }
+    for rid in pending.drain(..) {
+        events.push((EV_START, rid));
     }
 
     // Silence unused warning on helper (kept for clarity)

@@ -21,6 +21,7 @@ pub const OP_INC_PARAM: u8 = 4;
 pub const OP_DEC_OR_POP: u8 = 5;
 pub const OP_PUSH_WITH_LEN: u8 = 6;
 pub const OP_POP_IF_LEN_GE: u8 = 7;
+pub const OP_POP_REPLAY: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleAction {
@@ -399,6 +400,37 @@ impl DfaTable {
                         } else {
                             if span_start < 0 {
                                 span_start = pos as isize;
+                            }
+                            pos = next_pos;
+                        }
+                    }
+                    OP_POP_REPLAY => {
+                        if let Some((pm, pp)) = stack.pop() {
+                            cur_mode = pm;
+                            cur_param = pp;
+                            if span_start >= 0 && (span_start as usize) < pos {
+                                emit_tok(
+                                    act.alt_kind_id,
+                                    (flags & RULE_FLAG_ALT_DYNAMIC) != 0,
+                                    span_start as usize,
+                                    pos,
+                                );
+                                span_start = -1;
+                            }
+                        } else {
+                            let s = if span_start >= 0 {
+                                span_start as usize
+                            } else {
+                                pos
+                            };
+                            span_start = -1;
+                            if (flags & RULE_FLAG_SKIP) == 0 {
+                                emit_tok(
+                                    act.kind_id,
+                                    (flags & RULE_FLAG_PRIMARY_DYNAMIC) != 0,
+                                    s,
+                                    next_pos,
+                                );
                             }
                             pos = next_pos;
                         }

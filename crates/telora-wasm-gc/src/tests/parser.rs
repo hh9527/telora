@@ -779,3 +779,459 @@ pub def answer: (Bytes, Bytes, (Array((Int, Int)), Array((Int, Int)), Array(Stri
     assert_eq!(js_out, rust_out, "JS vs Rust mismatch");
     assert_eq!(js_arr[3].as_str().unwrap(), sample);
 }
+
+#[test]
+fn telora_cst_style_recovery_and_pending_starts_parity() {
+    let s1 = "f([1, 2);";
+    let s2 = "def x = ; def y = 2;";
+    let s3 = "def a = 1; , def b = 3;";
+    let s4 = "  def x = 1;  def y = 2;";
+
+    let source = format!(
+        r##"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_alnum: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+
+def g: par::CompiledGrammar = par::compile_grammar({{
+    name: "recovery_test",
+    modes: ["Normal"],
+    tokens: ["Space", "KwDef", "Eq", "Semi", "Comma", "LParen", "RParen", "LBracket", "RBracket", "Ident", "Int", "Error"],
+    error_token: "Error",
+    trivia: ["Space"],
+    nodes: ["Root", "ErrorNode", "Item", "DefStmt", "Expr", "IdentOrCall", "ArrayExpr"],
+    root_node: "Root",
+    error_node: "ErrorNode",
+    lex_rules: [
+        par::lex_rule("Space", lex::plus(lex::byte(32))),
+        par::lex_rule("KwDef", lex::lit("def")),
+        par::lex_rule("Eq", lex::lit("=")),
+        par::lex_rule("Semi", lex::lit(";")),
+        par::lex_rule("Comma", lex::lit(",")),
+        par::lex_rule("LParen", lex::lit("(")),
+        par::lex_rule("RParen", lex::lit(")")),
+        par::lex_rule("LBracket", lex::lit("[")),
+        par::lex_rule("RBracket", lex::lit("]")),
+        par::lex_rule("Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
+        par::lex_rule("Int", lex::plus(lex::class_of(bs_digit))),
+    ],
+    parser_rules: [
+        par::n_rule("Root", par::n_many_until(par::n_ref("Item"), [])),
+        par::n_rule("Item", par::n_choice([
+            par::n_ref("DefStmt"),
+            par::n_seq([par::n_ref("Expr"), par::n_opt(par::n_tok("Semi"))]),
+        ])),
+        par::n_rule("DefStmt", par::n_seq([
+            par::n_tok("KwDef"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_required(par::n_ref("Expr")),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_choice([
+            par::n_ref("ArrayExpr"),
+            par::n_tok("Int"),
+            par::n_ref("IdentOrCall"),
+        ])),
+        par::n_rule("IdentOrCall", par::n_seq([
+            par::n_tok("Ident"),
+            par::n_opt(par::n_delimited("LParen", par::n_sep_by(par::n_ref("Expr"), "Comma", True), "RParen")),
+        ])),
+        par::n_rule("ArrayExpr", par::n_delimited("LBracket", par::n_sep_by(par::n_ref("Expr"), "Comma", True), "RBracket")),
+    ],
+}});
+
+def def_texts: Fn(par::CstTree) -> Array(String) = fn(tree) {{
+    let items = par::child_nodes_named(g, tree.root, "Item");
+    array::fold(items, [].ty!(Array(String)), fn(acc, it) {{
+        match par::first_child_named(g, it, "DefStmt") {{
+            Some(ds) => array::push(acc, par::node_text(tree, ds)),
+            None => acc,
+        }}
+    }})
+}};
+
+def err_node_count: Fn(par::CstTree) -> Int = fn(tree) {{
+    array::length(par::child_nodes_named(g, tree.root, "ErrorNode"))
+}};
+
+pub def answer: (
+    Bytes,
+    Bytes,
+    (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int))),
+    (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int))),
+    (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int))),
+    (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int))),
+    Array(String),
+    Int,
+    Bool,
+    String,
+) = {{
+    let o1 = par::parse_grammar_output(g, {s1:?});
+    let o2 = par::parse_grammar_output(g, {s2:?});
+    let o3 = par::parse_grammar_output(g, {s3:?});
+    let o4 = par::parse_grammar_output(g, {s4:?});
+    let t3 = par::parse_grammar(g, {s3:?});
+    let t4 = par::parse_grammar(g, {s4:?});
+    let t4_leg = par::build_tree(g.lexer, g.parser, o4);
+    let dt4 = def_texts(t4);
+    let dt4_leg = def_texts(t4_leg);
+    let tree_eq = array::length(dt4) == array::length(dt4_leg)
+        && par::node_text(t4, t4.root) == par::node_text(t4_leg, t4_leg.root);
+    (
+        par::grammar_tlx2(g),
+        par::grammar_tpx1(g),
+        (o1.events, o1.tokens, o1.dynamic_texts, o1.errors),
+        (o2.events, o2.tokens, o2.dynamic_texts, o2.errors),
+        (o3.events, o3.tokens, o3.dynamic_texts, o3.errors),
+        (o4.events, o4.tokens, o4.dynamic_texts, o4.errors),
+        dt4,
+        err_node_count(t3),
+        tree_eq,
+        par::node_text(t4, t4.root),
+    )
+}};
+"##
+    );
+
+    let res = eval_val(&source);
+    let GcValue::Tuple(f) = &res else { panic!("expected tuple, got {res:?}"); };
+    let GcValue::Bytes(lt_bytes) = &f[0] else { panic!("expected TLX2"); };
+    let GcValue::Bytes(pt_bytes) = &f[1] else { panic!("expected TPX1"); };
+    let o1 = decode_gc_parse_output(&f[2]);
+    let o2 = decode_gc_parse_output(&f[3]);
+    let o3 = decode_gc_parse_output(&f[4]);
+    let o4 = decode_gc_parse_output(&f[5]);
+    assert_eq!(f[9], GcValue::String(s4.into()));
+    assert_eq!(f[8], GcValue::Bool(true), "parse_grammar CstTree != build_tree");
+
+    // s1: f([1, 2); -> 1 error: expected RBracket(8), got RParen(6); RParen/Semi NOT swallowed
+    assert_eq!(o1.3.len(), 1, "s1 errors: {:?}", o1.3);
+    assert_eq!(o1.3[0].1, 8); // RBracket
+    assert_eq!(o1.3[0].2, 6); // RParen
+
+    // s2: def x = ; def y = 2; -> 1 error: Required(-3) at Semi(3), sibling def y = 2; survives
+    assert_eq!(o2.3.len(), 1, "s2 errors: {:?}", o2.3);
+    assert_eq!(o2.3[0].1, -3);
+    assert_eq!(o2.3[0].2, 3); // Semi
+
+    // s3: def a = 1; , def b = 3; -> 1 ErrorNode wrapping ',', 1 error, sibling def b = 3; survives
+    assert_eq!(o3.3.len(), 1, "s3 errors: {:?}", o3.3);
+    assert_eq!(o3.3[0].1, -2);
+    assert_eq!(o3.3[0].2, 4); // Comma
+    assert_eq!(f[7], GcValue::Int(1), "expected 1 ErrorNode for stray comma");
+
+    // s4: leading spaces belong to Root, NOT to DefStmt nodes!
+    assert!(o4.3.is_empty(), "s4 unexpected errors: {:?}", o4.3);
+    assert_eq!(
+        f[6],
+        GcValue::Array(vec![
+            GcValue::String("def x = 1;".into()),
+            GcValue::String("def y = 2;".into()),
+        ]),
+        "pending_starts should exclude leading trivia from DefStmt nodes"
+    );
+
+    // 3-way parity: Rust === WasmGC === JS
+    let rust_lt = DfaTable::parse(lt_bytes).expect("parse TLX2");
+    let rust_pt = ParserTable::parse(pt_bytes).expect("parse TPX1");
+    let js_val = run_js_answer(&source);
+    let js_arr = js_val.as_array().expect("js tuple");
+    for (idx, (sample, w_out)) in [(s1, &o1), (s2, &o2), (s3, &o3), (s4, &o4)].into_iter().enumerate() {
+        let r = telora_core::parser_rt::parse_source(&rust_lt, &rust_pt, sample, 0, 11);
+        let r_out = (r.events, r.tokens, r.dynamic_texts, r.errors);
+        assert_eq!(w_out, &r_out, "WasmGC vs Rust mismatch on sample {idx}: {sample:?}");
+        let j_out = decode_js_parse_output(&js_arr[2 + idx]);
+        assert_eq!(&j_out, &r_out, "JS vs Rust mismatch on sample {idx}: {sample:?}");
+    }
+    assert_eq!(js_arr[6], serde_json::json!(["def x = 1;", "def y = 2;"]));
+    assert_eq!(js_arr[7], 1);
+    assert_eq!(js_arr[8], true);
+    assert_eq!(js_arr[9], s4);
+}
+
+#[test]
+fn telora_string_modes_unclosed_and_interpolation_parity() {
+    // Declarative GrammarSpec modeling Telora's own string handling modes:
+    //   - Double-quoted strings with \n, \x41, \u{1F600} and unknown escape \q
+    //   - Unclosed double-quoted string at EOF (stays StringExpr, 1 missing StringEnd error)
+    //   - Nested concat interpolation: `a \{b + `c \{ { x } }`} e`
+    //   - Empty interpolation: `hi \{}` (Required emits -3 at RBrace, keeps RBrace)
+    //   - Unclosed interpolation at EOF: `hi \{1 + `
+    //   - Raw strings: r##"a "b"# c"## and unclosed r#"oops
+    //   - Multiline block strings: """\n  | hello\n  | world\n"""
+    //   - Unclosed multiline block string mid-file using OP_POP_REPLAY so sibling `def after = 42;` survives!
+    let s_esc = r#"def s = "a\n\x41\u{1F600}\q";"#;
+    let s_unclosed_dq = "def a = \"hello\nworld";
+    let s_interp = "def s = `a \\{b + `c \\{ { x } }`} e`;";
+    let s_empty_interp = "def s = `hi \\{}`;";
+    let s_unclosed_interp = "def s = `hi \\{1 + ";
+    let s_raw = "def a = r##\"a \"b\"# c\"##; def b = r#\"oops";
+    let s_multi_ok = "def s = \"\"\"\n  | hello\n  | world\n  \"\"\";";
+    let s_multi_unclosed = "def s = \"\"\"\n  | line1\ndef after = 42;";
+
+    let source = format!(
+        r##"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_alnum: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+def bs_hex: lex::ByteSet = lex::bs_union(
+    lex::bs_union(bs_digit, lex::bs_range(65, 70)),
+    lex::bs_range(97, 102),
+);
+def bs_hws: lex::ByteSet = lex::bs_union(lex::bs_single(32), lex::bs_single(9));
+def bs_str_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_single(34), lex::bs_single(92)));
+def bs_concat_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_single(96), lex::bs_single(92)));
+def bs_raw_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_single(34));
+def bs_multi_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_single(92), lex::bs_single(10)));
+def bs_after_open_err: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(bs_hws, lex::bs_single(10)));
+
+def esc_chars_dq: lex::Re = lex::alt([lex::lit("0"), lex::lit("n"), lex::lit("r"), lex::lit("t"), lex::lit("\""), lex::lit("\\")]);
+def esc_chars_bt: lex::Re = lex::alt([lex::lit("0"), lex::lit("n"), lex::lit("r"), lex::lit("t"), lex::lit("`"), lex::lit("\\")]);
+def esc_ascii: lex::Re = lex::seq([lex::lit("\\x"), lex::class_of(bs_hex), lex::class_of(bs_hex)]);
+def esc_unicode: lex::Re = lex::seq([lex::lit("\\u{{"), lex::plus(lex::class_of(bs_hex)), lex::lit("}}")]);
+
+def g: par::CompiledGrammar = par::compile_grammar({{
+    name: "telora_strings_test",
+    modes: ["Normal", "Str", "Concat", "Raw", "MultiAfterOpen", "MultiLineStart", "MultiLineBody"],
+    tokens: [
+        "Space", "Lf", "KwDef", "Eq", "Semi", "Plus", "LBrace", "RBrace", "Ident", "Int",
+        "StrStart", "StrEnd", "ConcatStart", "ConcatEnd", "InterpStart",
+        "RawStart", "RawEnd", "MultiStrStart", "MultiStrEnd", "LinePrefix",
+        "EscChar", "EscAscii", "EscUnicode", "EscUnknown", "StrText", "Error",
+    ],
+    error_token: "Error",
+    trivia: ["Space", "Lf"],
+    nodes: [
+        "Root", "ErrorNode", "DefStmt", "Expr", "BinExpr", "BlockExpr",
+        "StringExpr", "ConcatExpr", "Interpolation", "RawExpr", "MultiStrExpr",
+    ],
+    root_node: "Root",
+    error_node: "ErrorNode",
+    lex_rules: [
+        # Normal
+        par::lex_rule_action("Normal", "MultiStrStart", lex::lit("\"\"\""), par::act_push("MultiAfterOpen")),
+        par::lex_rule_action("Normal", "RawStart", lex::seq([lex::lit("r"), lex::star(lex::byte(35)), lex::lit("\"")]), par::act_push_with_len("Raw", 2)),
+        par::lex_rule_action("Normal", "StrStart", lex::byte(34), par::act_push("Str")),
+        par::lex_rule_action("Normal", "ConcatStart", lex::byte(96), par::act_push("Concat")),
+        par::lex_rule_action("Normal", "LBrace", lex::lit("{{"), par::act_inc_param),
+        par::lex_rule_action("Normal", "RBrace", lex::lit("}}"), par::act_dec_or_pop("RBrace")),
+        par::lex_rule_in("Normal", "Space", lex::plus(lex::class_of(bs_hws))),
+        par::lex_rule_in("Normal", "Lf", lex::plus(lex::byte(10))),
+        par::lex_rule_in("Normal", "KwDef", lex::lit("def")),
+        par::lex_rule_in("Normal", "Eq", lex::lit("=")),
+        par::lex_rule_in("Normal", "Semi", lex::lit(";")),
+        par::lex_rule_in("Normal", "Plus", lex::lit("+")),
+        par::lex_rule_in("Normal", "Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
+        par::lex_rule_in("Normal", "Int", lex::plus(lex::class_of(bs_digit))),
+
+        # Double-quoted string
+        par::lex_rule_action("Str", "StrEnd", lex::byte(34), par::act_pop),
+        par::lex_rule_in("Str", "EscUnicode", esc_unicode),
+        par::lex_rule_in("Str", "EscAscii", esc_ascii),
+        par::lex_rule_in("Str", "EscChar", lex::seq([lex::byte(92), esc_chars_dq])),
+        par::lex_rule_in("Str", "EscUnknown", lex::byte(92)),
+        par::lex_rule_in("Str", "StrText", lex::plus(lex::class_of(bs_str_plain))),
+
+        # Concat string with nested \{{ ... }} interpolation
+        par::lex_rule_action("Concat", "ConcatEnd", lex::byte(96), par::act_pop),
+        par::lex_rule_action("Concat", "InterpStart", lex::lit("\\{{"), par::act_push("Normal")),
+        par::lex_rule_in("Concat", "EscUnicode", esc_unicode),
+        par::lex_rule_in("Concat", "EscAscii", esc_ascii),
+        par::lex_rule_in("Concat", "EscChar", lex::seq([lex::byte(92), esc_chars_bt])),
+        par::lex_rule_in("Concat", "EscUnknown", lex::byte(92)),
+        par::lex_rule_in("Concat", "StrText", lex::plus(lex::class_of(bs_concat_plain))),
+
+        # Raw string r#*"..."#*
+        par::lex_rule_action("Raw", "RawEnd", lex::seq([lex::byte(34), lex::star(lex::byte(35))]), par::act_pop_if_len_ge(1, "StrText")),
+        par::lex_rule_keep("Raw", "StrText", lex::plus(lex::class_of(bs_raw_plain)), par::act_stay),
+
+        # Multiline block string """\n  | ...\n  """
+        par::lex_rule_in("MultiAfterOpen", "Space", lex::plus(lex::class_of(bs_hws))),
+        par::lex_rule_action("MultiAfterOpen", "Lf", lex::byte(10), par::act_switch("MultiLineStart")),
+        par::lex_rule_in("MultiAfterOpen", "Error", lex::plus(lex::class_of(bs_after_open_err))),
+
+        par::lex_rule_in("MultiLineStart", "Space", lex::plus(lex::class_of(bs_hws))),
+        par::lex_rule_action("MultiLineStart", "MultiStrEnd", lex::lit("\"\"\""), par::act_pop),
+        par::lex_rule_action("MultiLineStart", "LinePrefix", lex::lit("| "), par::act_switch("MultiLineBody")),
+        par::lex_rule_action("MultiLineStart", "LinePrefix", lex::lit("|"), par::act_switch("MultiLineBody")),
+        par::lex_rule_action("MultiLineStart", "Error", lex::any(), par::act_pop_replay),
+
+        par::lex_rule_action("MultiLineBody", "Lf", lex::byte(10), par::act_switch("MultiLineStart")),
+        par::lex_rule_in("MultiLineBody", "EscUnicode", esc_unicode),
+        par::lex_rule_in("MultiLineBody", "EscAscii", esc_ascii),
+        par::lex_rule_in("MultiLineBody", "EscChar", lex::seq([lex::byte(92), esc_chars_dq])),
+        par::lex_rule_in("MultiLineBody", "EscUnknown", lex::byte(92)),
+        par::lex_rule_in("MultiLineBody", "StrText", lex::plus(lex::class_of(bs_multi_plain))),
+    ],
+    parser_rules: [
+        par::n_rule("Root", par::n_many_until(par::n_ref("DefStmt"), [])),
+        par::n_rule("DefStmt", par::n_seq([
+            par::n_tok("KwDef"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_required(par::n_ref("Expr")),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({{
+            atom: par::n_choice([
+                par::n_ref("StringExpr"),
+                par::n_ref("ConcatExpr"),
+                par::n_ref("RawExpr"),
+                par::n_ref("MultiStrExpr"),
+                par::n_ref("BlockExpr"),
+                par::n_tok("Int"),
+                par::n_tok("Ident"),
+            ]),
+            prefix: [],
+            infix: [par::n_infix_left(10, "Plus", "BinExpr")],
+            postfix: [],
+        }})),
+        par::n_rule("BlockExpr", par::n_delimited("LBrace", par::n_ref("Expr"), "RBrace")),
+        par::n_rule("StringExpr", par::n_delimited(
+            "StrStart",
+            par::n_many(par::n_choice([
+                par::n_tok("StrText"), par::n_tok("EscChar"), par::n_tok("EscAscii"),
+                par::n_tok("EscUnicode"), par::n_tok("EscUnknown"),
+            ])),
+            "StrEnd",
+        )),
+        par::n_rule("ConcatExpr", par::n_delimited(
+            "ConcatStart",
+            par::n_many(par::n_choice([
+                par::n_tok("StrText"), par::n_tok("EscChar"), par::n_tok("EscAscii"),
+                par::n_tok("EscUnicode"), par::n_tok("EscUnknown"),
+                par::n_ref("Interpolation"),
+            ])),
+            "ConcatEnd",
+        )),
+        par::n_rule("Interpolation", par::n_delimited("InterpStart", par::n_required(par::n_ref("Expr")), "RBrace")),
+        par::n_rule("RawExpr", par::n_delimited(
+            "RawStart",
+            par::n_many(par::n_choice([par::n_tok("StrText"), par::n_tok("Error")])),
+            "RawEnd",
+        )),
+        par::n_rule("MultiStrExpr", par::n_delimited(
+            "MultiStrStart",
+            par::n_many(par::n_choice([
+                par::n_tok("LinePrefix"), par::n_tok("StrText"), par::n_tok("EscChar"),
+                par::n_tok("EscAscii"), par::n_tok("EscUnicode"), par::n_tok("EscUnknown"),
+            ])),
+            "MultiStrEnd",
+        )),
+    ],
+}});
+
+def def_count: Fn(String) -> Int = fn(s) {{
+    let t = par::parse_grammar(g, s);
+    array::length(par::child_nodes_named(g, t.root, "DefStmt"))
+}};
+
+pub def answer: (
+    Bytes,
+    Bytes,
+    Array((Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)))),
+    Array(String),
+    Int,
+) = {{
+    let s0 = {s_esc:?};
+    let s1 = {s_unclosed_dq:?};
+    let s2 = {s_interp:?};
+    let s3 = {s_empty_interp:?};
+    let s4 = {s_unclosed_interp:?};
+    let s5 = {s_raw:?};
+    let s6 = {s_multi_ok:?};
+    let s7 = {s_multi_unclosed:?};
+    let samples = [s0, s1, s2, s3, s4, s5, s6, s7];
+    let outs = array::map(samples, fn(s) {{
+        let o = par::parse_grammar_output(g, s);
+        (o.events, o.tokens, o.dynamic_texts, o.errors)
+    }});
+    let recs = array::map(samples, fn(s) {{
+        let t = par::parse_grammar(g, s);
+        par::node_text(t, t.root)
+    }});
+    (par::grammar_tlx2(g), par::grammar_tpx1(g), outs, recs, def_count(s7))
+}};
+"##
+    );
+
+    let samples = [
+        s_esc,
+        s_unclosed_dq,
+        s_interp,
+        s_empty_interp,
+        s_unclosed_interp,
+        s_raw,
+        s_multi_ok,
+        s_multi_unclosed,
+    ];
+    let res = eval_val(&source);
+    let GcValue::Tuple(f) = &res else { panic!("expected tuple, got {res:?}"); };
+    let GcValue::Bytes(lt_bytes) = &f[0] else { panic!("expected TLX2"); };
+    let GcValue::Bytes(pt_bytes) = &f[1] else { panic!("expected TPX1"); };
+    let GcValue::Array(w_outs_raw) = &f[2] else { panic!("expected outs array"); };
+    let GcValue::Array(w_recs) = &f[3] else { panic!("expected recs array"); };
+
+    let rust_lt = DfaTable::parse(lt_bytes).expect("parse TLX2");
+    let rust_pt = ParserTable::parse(pt_bytes).expect("parse TPX1");
+    let js_val = run_js_answer(&source);
+    let js_arr = js_val.as_array().expect("js tuple");
+    let js_outs = js_arr[2].as_array().expect("js outs");
+    let js_recs = js_arr[3].as_array().expect("js recs");
+
+    for (idx, &sample) in samples.iter().enumerate() {
+        let w_out = decode_gc_parse_output(&w_outs_raw[idx]);
+        let r = telora_core::parser_rt::parse_source(&rust_lt, &rust_pt, sample, 0, 25);
+        let r_out = (r.events, r.tokens, r.dynamic_texts, r.errors);
+        let j_out = decode_js_parse_output(&js_outs[idx]);
+
+        assert_eq!(w_out, r_out, "WasmGC vs Rust mismatch on sample {idx}: {sample:?}");
+        assert_eq!(j_out, r_out, "JS vs Rust mismatch on sample {idx}: {sample:?}");
+        assert_eq!(w_recs[idx], GcValue::String(sample.into()), "WasmGC lossless rec failed on {idx}");
+        assert_eq!(js_recs[idx].as_str().unwrap(), sample, "JS lossless rec failed on {idx}");
+    }
+
+    // Check semantic assertions on each string mode:
+    let outs: Vec<_> = w_outs_raw.iter().map(decode_gc_parse_output).collect();
+    // 0) Escapes: 0 errors, contains EscChar(20), EscAscii(21), EscUnicode(22), EscUnknown(23)
+    assert!(outs[0].3.is_empty(), "esc errors: {:?}", outs[0].3);
+    let k0: Vec<u16> = outs[0].1.iter().map(|&(k, _)| k).collect();
+    for want in [20u16, 21, 22, 23] {
+        assert!(k0.contains(&want), "missing escape token {want} in {k0:?}");
+    }
+    // 1) Unclosed double-quoted string at EOF: missing StrEnd(11) and Semi(4)
+    assert!(outs[1].3.iter().any(|&(_, exp, _)| exp == 11), "expected missing StrEnd: {:?}", outs[1].3);
+    // 2) Nested concat interpolation with inner `{ x }`: 0 errors!
+    assert!(outs[2].3.is_empty(), "nested interp errors: {:?}", outs[2].3);
+    // 3) Empty interpolation `\{}`: 1 error (Required -3 at RBrace 7)
+    assert_eq!(outs[3].3.len(), 1, "empty interp errors: {:?}", outs[3].3);
+    assert_eq!(outs[3].3[0].1, -3);
+    assert_eq!(outs[3].3[0].2, 7);
+    // 4) Unclosed interpolation at EOF: missing RBrace(7) and ConcatEnd(13)
+    assert!(outs[4].3.iter().any(|&(_, exp, _)| exp == 7), "expected missing RBrace: {:?}", outs[4].3);
+    assert!(outs[4].3.iter().any(|&(_, exp, _)| exp == 13), "expected missing ConcatEnd: {:?}", outs[4].3);
+    // 5) Raw string + unclosed raw string at EOF: missing RawEnd(16)
+    assert!(outs[5].3.iter().any(|&(_, exp, _)| exp == 16), "expected missing RawEnd: {:?}", outs[5].3);
+    // 6) Valid multiline block string: 0 errors!
+    assert!(outs[6].3.is_empty(), "multi ok errors: {:?}", outs[6].3);
+    // 7) Mid-file unclosed multiline block string: missing MultiStrEnd(18) at KwDef(2),
+    //    AND sibling `def after = 42;` survives so Root has 2 DefStmt nodes!
+    assert!(outs[7].3.iter().any(|&(_, exp, act)| exp == 18 && act == 2), "expected missing MultiStrEnd at KwDef: {:?}", outs[7].3);
+    assert_eq!(f[4], GcValue::Int(2), "sibling `def after = 42;` should survive");
+    assert_eq!(js_arr[4], 2);
+}

@@ -366,6 +366,7 @@ type Action = enum {
     DecOrPop(Int),           # (alt_kind_id)
     PushWithLen((Int, Int)), # (target_mode, fixed_len_delta)
     PopIfLenGe((Int, Int)),  # (fixed_len_delta, body_alt_kind_id)
+    PopReplay,
 };
 
 type RuleSpec = struct {
@@ -659,7 +660,7 @@ def update_repr_entry: Fn(Array((Bool, TokenRepr)), Int, TokenRepr) -> Array((Bo
         }
     };
 
-def merge_kind_reprs: Fn(Int, Array(RuleSpec)) -> Array(TokenRepr) = fn(kind_count, rules) {
+def merge_kind_reprs: Fn(Int, Array(RuleSpec), Int) -> Array(TokenRepr) = fn(kind_count, rules, error_kind_id) {
     let init = array::fold(array::enumerate(zeros_array(kind_count, [])), [].ty!(Array((Bool, TokenRepr))), fn(acc, _p) {
         array::push(acc, (False, TokenRepr::Dynamic))
     });
@@ -684,7 +685,8 @@ def merge_kind_reprs: Fn(Int, Array(RuleSpec)) -> Array(TokenRepr) = fn(kind_cou
             _ => acc1,
         }
     });
-    array::map(merged, fn(entry) { entry.1 })
+    let with_err = update_repr_entry(merged, error_kind_id, TokenRepr::Dynamic);
+    array::map(with_err, fn(entry) { entry.1 })
 };
 
 def count_repr_kinds: Fn(Array(TokenRepr)) -> (Int, Int, Int, Int) = fn(reprs) {
@@ -808,6 +810,7 @@ def encode_rule_action: Fn(Array(TokenRepr), RuleSpec, Int) -> Array(Int) = fn(r
         Action::DecOrPop(alt_kid) => (alt_kid, 5, 0, 0),
         Action::PushWithLen((tm, delta)) => (err_kid, 6, tm, delta),
         Action::PopIfLenGe((delta, alt_kid)) => (alt_kid, 7, 0, delta),
+        Action::PopReplay => (err_kid, 8, 0, 0),
     };
     let alt_kid = encoded.0;
     let op = encoded.1;
@@ -825,7 +828,7 @@ def encode_rule_action: Fn(Array(TokenRepr), RuleSpec, Int) -> Array(Int) = fn(r
 def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
     fn(kind_count, rules, kind_from_id, error_kind_id) {
         let mode_count = max_mode_of(rules);
-        let reprs = merge_kind_reprs(kind_count, rules);
+        let reprs = merge_kind_reprs(kind_count, rules, error_kind_id);
 
         # 1) Compile all rules into Glushkov position-NFA with synthetic accept sentinels
         let compiled = array::fold(

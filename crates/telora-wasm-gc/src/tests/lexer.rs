@@ -627,3 +627,117 @@ pub def answer: (
     assert_eq!(decode_js_raw(&j[6]), r3);
     assert_eq!(decode_js_raw(&j[8]), r4);
 }
+
+#[test]
+fn pop_replay_tlx2_parity() {
+    // Exercises OP_POP_REPLAY (op 8) in ALL 3 paths:
+    //   1) Mode 1 (LineStr): '\n' pops back to Mode 0 WITHOUT consuming '\n', so Mode 0 emits Lf.
+    //   2) Mode 2 (SpanBlock, keep_span): '\n' flushes accumulated body as Error and replays '\n' in Mode 0.
+    //   3) Mode 0 (empty stack fallback): '!' emits Bang and consumes '!' without looping.
+    let s1 = "\"ok\" \"unclosed\ndef";
+    let s2 = "/* oops\ndef!";
+
+    let src = format!(
+        r##"
+use std::lexer as lex;
+
+type K = enum {{ Spaces, Lf, KwDef, Ident, Bang, StrStart, StrEnd, StrText, BlockComment, Error }};
+def k_from_id: Fn(Int) -> K = fn(id) {{
+    match id {{
+        0 => K::Spaces, 1 => K::Lf, 2 => K::KwDef, 3 => K::Ident, 4 => K::Bang,
+        5 => K::StrStart, 6 => K::StrEnd, 7 => K::StrText, 8 => K::BlockComment, _ => K::Error,
+    }}
+}};
+
+def bs_alpha: lex::ByteSet = lex::bs_range(97, 122);
+def bs_line_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_single(34), lex::bs_single(10)));
+def bs_blk_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_union(lex::bs_single(47), lex::bs_single(42)), lex::bs_single(10)));
+
+def rules: Array(lex::RuleSpec) = [
+    # Mode 0: Normal
+    lex::rule_keep(0, 8, lex::lit("/*"), lex::Action::Push(2)),
+    lex::rule_action(0, 5, lex::byte(34), lex::Action::Push(1)),
+    lex::rule_action(0, 4, lex::lit("!"), lex::Action::PopReplay),
+    lex::rule(2, lex::lit("def")),
+    lex::rule(0, lex::plus(lex::lit(" "))),
+    lex::rule(1, lex::plus(lex::lit("\n"))),
+    lex::rule(3, lex::plus(lex::class_of(bs_alpha))),
+
+    # Mode 1: Single-line string; newline replays in Mode 0
+    lex::rule_action(1, 6, lex::byte(34), lex::Action::Pop),
+    lex::rule_action(1, 9, lex::byte(10), lex::Action::PopReplay),
+    lex::rule_in(1, 7, lex::plus(lex::class_of(bs_line_plain))),
+
+    # Mode 2: Keep-span block comment; newline flushes span as Error and replays '\n' in Mode 0
+    lex::rule_keep(2, 8, lex::lit("*/"), lex::Action::Pop),
+    lex::rule_action(2, 9, lex::byte(10), lex::Action::PopReplay),
+    lex::rule_keep(2, 8, lex::plus(lex::class_of(bs_blk_plain)), lex::Action::Stay),
+    lex::rule_keep(2, 8, lex::byte(47), lex::Action::Stay),
+    lex::rule_keep(2, 8, lex::byte(42), lex::Action::Stay),
+];
+
+def lx: lex::Lexer(K) = lex::compile(10, rules, k_from_id, 9);
+
+pub def answer: (
+    Bytes,
+    (Array((Int, Int)), Array(String)),
+    String,
+    (Array((Int, Int)), Array(String)),
+    String,
+) = {{
+    let a = {s1:?};
+    let b = {s2:?};
+    let ra = lex::lex_raw(lx, a);
+    let rb = lex::lex_raw(lx, b);
+    (lex::table_bytes(lx), ra, lex::reconstruct_raw(lx, ra.0, ra.1), rb, lex::reconstruct_raw(lx, rb.0, rb.1))
+}};
+"##
+    );
+
+    let w = eval_val(&src);
+    let GcValue::Tuple(fields) = w else { panic!("expected tuple"); };
+    let GcValue::Bytes(table_bytes) = &fields[0] else { panic!("expected TLX2 bytes"); };
+    assert_eq!(fields[2], GcValue::String(s1.into()));
+    assert_eq!(fields[4], GcValue::String(s2.into()));
+
+    let decode_raw = |val: &GcValue| -> (Vec<(u16, u32)>, Vec<String>) {
+        let GcValue::Tuple(pair) = val else { panic!("expected pair"); };
+        let GcValue::Array(toks) = &pair[0] else { panic!("expected toks"); };
+        let GcValue::Array(dyns) = &pair[1] else { panic!("expected dyns"); };
+        let ts = toks.iter().map(|t| {
+            let GcValue::Tuple(f) = t else { panic!("expected tok tuple"); };
+            let (GcValue::Int(k), GcValue::Int(n)) = (&f[0], &f[1]) else { panic!("expected ints"); };
+            (*k as u16, *n as u32)
+        }).collect();
+        let ds = dyns.iter().map(|d| {
+            let GcValue::String(s) = d else { panic!("expected string"); };
+            s.clone()
+        }).collect();
+        (ts, ds)
+    };
+    let ra = decode_raw(&fields[1]);
+    let rb = decode_raw(&fields[3]);
+    assert_eq!(
+        ra.0,
+        vec![(5, 1), (7, 2), (6, 1), (0, 1), (5, 1), (7, 8), (1, 1), (2, 3)]
+    );
+    assert_eq!(rb.0, vec![(9, 7), (1, 1), (2, 3), (4, 1)]);
+    assert_eq!(rb.1, vec!["/* oops"]);
+
+    // Rust parity
+    let rust_table = DfaTable::parse(table_bytes).expect("parse TLX2");
+    assert_eq!(rust_table.lex_all(s1, 0, 9), ra);
+    assert_eq!(rust_table.lex_all(s2, 0, 9), rb);
+
+    // JS parity
+    let j = run_js_answer(&src);
+    assert_eq!(j[2].as_str().unwrap(), s1);
+    assert_eq!(j[4].as_str().unwrap(), s2);
+    let decode_js_raw = |v: &serde_json::Value| -> (Vec<(u16, u32)>, Vec<String>) {
+        let ts = v[0].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as u16, p[1].as_u64().unwrap() as u32)).collect();
+        let ds = v[1].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        (ts, ds)
+    };
+    assert_eq!(decode_js_raw(&j[1]), ra);
+    assert_eq!(decode_js_raw(&j[3]), rb);
+}

@@ -770,6 +770,7 @@ impl Emitter<'_> {
             I::I32Const(1),
             I::LocalSet(one_l),
             I::Block(BlockType::Empty), // break target for return true/false
+            I::Block(BlockType::Empty), // break target for EOF flush
             I::Loop(BlockType::Empty),
             I::LocalGet(c.byte_pos),
             I::LocalGet(c.s_len),
@@ -879,7 +880,7 @@ impl Emitter<'_> {
             I::LocalGet(act_flags), I::I32Const(1), I::I32And, I::LocalSet(e_dyn),
         ]);
         self.par_emit_lex_token(c, act_kind, e_dyn, e_start, next_pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
-        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(5), I::End, I::End, I::Else]);
+        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(6), I::End, I::End, I::Else]);
 
         // op == 5 (DecOrPop)
         self.extend([
@@ -903,7 +904,7 @@ impl Emitter<'_> {
             I::LocalGet(act_flags), I::I32Const(2), I::I32And, I::LocalSet(e_dyn),
         ]);
         self.par_emit_lex_token(c, act_alt, e_dyn, e_start, next_pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
-        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(7), I::End, I::End, I::Else]);
+        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(8), I::End, I::End, I::Else]);
         self.emit_stack_pop(c.lex_stack, c.lex_sp, c.cur_mode, c.cur_param);
         self.extend([
             I::LocalGet(c.span_start), I::I32Const(0), I::I32GeS,
@@ -915,7 +916,7 @@ impl Emitter<'_> {
             I::LocalGet(act_flags), I::I32Const(1), I::I32And, I::LocalSet(e_dyn),
         ]);
         self.par_emit_lex_token(c, act_kind, e_dyn, e_start, next_pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
-        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(6), I::End, I::End, I::Else]);
+        self.extend([I::I32Const(1), I::LocalSet(out_ok), I::Br(7), I::End, I::End, I::Else]);
 
         // op == 6 (PushWithLen)
         self.extend([
@@ -953,9 +954,9 @@ impl Emitter<'_> {
         ]);
         self.par_emit_lex_token(c, act_kind, e_dyn, pos, next_pos, pos, cand, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
         self.extend([
-            I::I32Const(1), I::LocalSet(out_ok), I::Br(7),
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(8),
             I::End, I::End,
-            I::LocalGet(flushed), I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(out_ok), I::Br(6), I::End,
+            I::LocalGet(flushed), I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(out_ok), I::Br(7), I::End,
             I::Else,
         ]);
 
@@ -994,17 +995,52 @@ impl Emitter<'_> {
         ]);
         self.par_emit_lex_token(c, act_kind, e_dyn, pos, e_end, pos, cand, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
         self.extend([
-            I::I32Const(1), I::LocalSet(out_ok), I::Br(8),
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(9),
             I::End,
-            I::LocalGet(flushed), I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(out_ok), I::Br(8), I::End,
+            I::LocalGet(flushed), I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(out_ok), I::Br(9), I::End,
             I::Else,
             I::LocalGet(c.span_start), I::I32Const(0), I::I32LtS,
             I::If(BlockType::Empty), I::LocalGet(pos), I::LocalSet(c.span_start), I::End,
             I::LocalGet(next_pos), I::LocalSet(c.byte_pos),
             I::End,
             I::Else,
+            // op == 8 (PopReplay)
+            I::LocalGet(act_op), I::I32Const(8), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(c.lex_sp), I::I32Const(0), I::I32GtU,
+            I::If(BlockType::Empty),
+        ]);
+        self.emit_stack_pop(c.lex_stack, c.lex_sp, c.cur_mode, c.cur_param);
+        self.extend([
+            I::LocalGet(c.span_start), I::I32Const(0), I::I32GeS,
+            I::LocalGet(c.span_start), I::LocalGet(pos), I::I32LtS, I::I32And,
+            I::If(BlockType::Empty),
+            I::LocalGet(c.span_start), I::LocalSet(e_start),
+            I::I32Const(-1), I::LocalSet(c.span_start),
+            I::LocalGet(act_flags), I::I32Const(2), I::I32And, I::LocalSet(e_dyn),
+        ]);
+        self.par_emit_lex_token(c, act_alt, e_dyn, e_start, pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
+        self.extend([
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(10),
+            I::End,
+            I::Else,
             I::LocalGet(next_pos), I::LocalSet(c.byte_pos),
-            I::End, I::End, I::End, I::End,
+            I::LocalGet(c.span_start), I::I32Const(0), I::I32GeS,
+            I::If(BlockType::Result(ValType::I32)), I::LocalGet(c.span_start), I::Else, I::LocalGet(pos), I::End,
+            I::LocalSet(e_start),
+            I::I32Const(-1), I::LocalSet(c.span_start),
+            I::LocalGet(act_flags), I::I32Const(4), I::I32And, I::I32Eqz,
+            I::If(BlockType::Empty),
+            I::LocalGet(act_flags), I::I32Const(1), I::I32And, I::LocalSet(e_dyn),
+        ]);
+        self.par_emit_lex_token(c, act_kind, e_dyn, e_start, next_pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
+        self.extend([
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(10),
+            I::End,
+            I::End,
+            I::Else,
+            I::LocalGet(next_pos), I::LocalSet(c.byte_pos),
+            I::End, I::End, I::End, I::End, I::End,
             I::Else,
             // No match: flush open span or emit single UTF-8 char Error token
             I::LocalGet(c.span_start), I::I32Const(0), I::I32GeS,
@@ -1015,7 +1051,7 @@ impl Emitter<'_> {
         ]);
         self.par_emit_lex_token(c, c.err_kind, one_l, e_start, pos, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
         self.extend([
-            I::I32Const(1), I::LocalSet(out_ok), I::Br(3),
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(4),
             I::End,
             I::LocalGet(c.s_buf), I::LocalGet(c.s_off), I::LocalGet(pos), I::I32Add, I::ArrayGetU(TY_BYTES),
             I::LocalTee(lead), I::I32Const(0x80), I::I32LtU,
@@ -1032,10 +1068,11 @@ impl Emitter<'_> {
         ]);
         self.par_emit_lex_token(c, c.err_kind, one_l, pos, e_end, pos, sn_dyn, want_mode, sn_mbef, sn_pbef, sn_spbef, sn_spanbef);
         self.extend([
-            I::I32Const(1), I::LocalSet(out_ok), I::Br(2),
+            I::I32Const(1), I::LocalSet(out_ok), I::Br(3),
             I::End,
             I::Br(0),
             I::End, // end Loop
+            I::End, // end eof_blk
             // EOF flush
             I::LocalGet(c.span_start), I::I32Const(0), I::I32GeS,
             I::LocalGet(c.span_start), I::LocalGet(c.s_len), I::I32LtS, I::I32And,
@@ -1742,8 +1779,8 @@ impl Emitter<'_> {
         ]);
         self.par_read_node(&c, nid, nop, nfl, na, nb, nc);
 
-        // br_table over op 0..=12 (13 cases + default)
-        let n_ops: u32 = 13;
+        // br_table over op 0..=14 (15 cases + default)
+        let n_ops: u32 = 15;
         for _ in 0..(n_ops + 2) {
             self.emit(I::Block(BlockType::Empty));
         }
@@ -2063,14 +2100,52 @@ impl Emitter<'_> {
             I::I32Const(-1), I::LocalSet(c.peek_tok_pos),
             I::LocalGet(nb), I::LocalSet(c.cur_enter),
         ]);
-        self.extend([I::Br(n_ops - 12), I::End]); // exit -> default
+        self.extend([I::Br(n_ops - 12), I::End]); // exit -> op 13
+
+        // op 13: Required
+        self.par_push_cp(&c, zero_l, aux);
+        self.par_push_fr(&c, 14, &[aux]);
+        self.extend([I::LocalGet(nb), I::LocalSet(c.cur_enter)]);
+        self.extend([I::Br(n_ops - 13), I::End]); // exit -> op 14
+
+        // op 14: ManyUntil (na=stop_len, nb=child_node, nc=stop_off)
+        let mu_pk = self.local(ValType::I32);
+        let mu_stop = self.local(ValType::I32);
+        let mu_si = self.local(ValType::I32);
+        let mu_ct = self.local(ValType::I32);
+        self.par_emit_peek_nt(&c, mu_pk);
+        self.extend([
+            I::LocalGet(mu_pk), I::I32Const(0), I::I32LtS, I::LocalSet(mu_stop),
+            I::LocalGet(mu_stop), I::I32Eqz,
+            I::If(BlockType::Empty),
+            I::I32Const(0), I::LocalSet(mu_si),
+            I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+            I::LocalGet(mu_si), I::LocalGet(na), I::I32GeU, I::BrIf(1),
+            I::LocalGet(nc), I::LocalGet(mu_si), I::I32Add, I::LocalSet(c.addr),
+        ]);
+        self.par_read_pool(&c, c.addr, mu_ct);
+        self.extend([
+            I::LocalGet(mu_ct), I::LocalGet(mu_pk), I::I32Eq,
+            I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(mu_stop), I::Br(2), I::End,
+            I::LocalGet(mu_si), I::I32Const(1), I::I32Add, I::LocalSet(mu_si),
+            I::Br(0), I::End, I::End, I::End,
+            I::LocalGet(mu_stop),
+            I::If(BlockType::Empty),
+            I::I32Const(1), I::LocalSet(c.res_ok),
+            I::I32Const(0), I::LocalSet(c.res_comm),
+            I::Else,
+        ]);
+        self.par_push_cp(&c, c.tok_pos, aux);
+        self.par_push_fr(&c, 15, &[nb, nc, na, aux]);
+        self.extend([I::LocalGet(nb), I::LocalSet(c.cur_enter), I::End]);
+        self.extend([I::Br(n_ops - 14), I::End]); // exit -> default
 
         // default op
         self.extend([
             I::I32Const(0), I::LocalSet(c.res_ok),
             I::I32Const(0), I::LocalSet(c.res_comm),
             I::End, // exit op br_table
-            I::Else, // cur_enter < 0: pop frame and dispatch tags 1..=13 via br_table
+            I::Else, // cur_enter < 0: pop frame and dispatch tags 1..=15 via br_table
             I::LocalGet(c.fr_cnt), I::I32Eqz, I::BrIf(2),
             I::LocalGet(c.fr_cnt), I::I32Const(1), I::I32Sub,
             I::LocalTee(c.fr_cnt),
@@ -2078,7 +2153,7 @@ impl Emitter<'_> {
         ]);
         self.par_read_base_i32(c.fr_buf, fr_base, 0, tag);
 
-        let n_tags: u32 = 13;
+        let n_tags: u32 = 15;
         for _ in 0..(n_tags + 2) {
             self.emit(I::Block(BlockType::Empty));
         }
@@ -2499,7 +2574,136 @@ impl Emitter<'_> {
             I::LocalGet(f1), I::LocalSet(c.ov_mode),
             I::I32Const(-1), I::LocalSet(c.peek_tok_pos),
         ]);
-        self.extend([I::Br(n_tags - 12), I::End]); // -> default
+        self.extend([I::Br(n_tags - 12), I::End]); // -> tag 14
+
+        // tag 14: Required(cp_idx=f1)
+        self.par_read_base_i32(c.fr_buf, fr_base, 1, f1);
+        self.extend([
+            I::LocalGet(c.res_ok), I::I32Eqz,
+            I::LocalGet(c.res_comm), I::I32Eqz,
+            I::I32And,
+            I::If(BlockType::Empty),
+        ]);
+        self.par_restore_cp(&c, f1);
+        self.par_emit_peek_nt(&c, c.tmp1);
+        self.par_push_err(&c, c.tok_pos, neg3, c.tmp1);
+        self.extend([
+            I::End,
+            I::LocalGet(f1), I::LocalSet(c.cp_cnt),
+            I::I32Const(1), I::LocalSet(c.res_ok),
+            I::I32Const(1), I::LocalSet(c.res_comm),
+        ]);
+        self.extend([I::Br(n_tags - 13), I::End]); // -> tag 15
+
+        // tag 15: ManyUntil(child_node=f1, stop_off=f2, stop_len=f3, cp_idx=f4)
+        self.par_read_base_i32(c.fr_buf, fr_base, 1, f1);
+        self.par_read_base_i32(c.fr_buf, fr_base, 2, f2);
+        self.par_read_base_i32(c.fr_buf, fr_base, 3, f3);
+        self.par_read_base_i32(c.fr_buf, fr_base, 4, f4);
+        let mu_prev = self.local(ValType::I32);
+        let mu_ok = self.local(ValType::I32);
+        let mu_err0 = self.local(ValType::I32);
+        let mu_comm0 = self.local(ValType::I32);
+        let emit_mu_check = |this: &mut Self, out_pk: u32, out_stop: u32| {
+            this.par_emit_peek_nt(&c, out_pk);
+            this.extend([
+                I::LocalGet(out_pk), I::I32Const(0), I::I32LtS, I::LocalSet(out_stop),
+                I::LocalGet(out_stop), I::I32Eqz,
+                I::If(BlockType::Empty),
+                I::I32Const(0), I::LocalSet(mu_si),
+                I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+                I::LocalGet(mu_si), I::LocalGet(f3), I::I32GeU, I::BrIf(1),
+                I::LocalGet(f2), I::LocalGet(mu_si), I::I32Add, I::LocalSet(c.addr),
+            ]);
+            this.par_read_pool(&c, c.addr, mu_ct);
+            this.extend([
+                I::LocalGet(mu_ct), I::LocalGet(out_pk), I::I32Eq,
+                I::If(BlockType::Empty), I::I32Const(1), I::LocalSet(out_stop), I::Br(2), I::End,
+                I::LocalGet(mu_si), I::I32Const(1), I::I32Add, I::LocalSet(mu_si),
+                I::Br(0), I::End, I::End, I::End,
+            ]);
+        };
+        let emit_mu_update_cp = |this: &mut Self| {
+            this.extend([I::LocalGet(f4), I::I32Const(CP_STRIDE), I::I32Mul, I::LocalSet(c.addr)]);
+            this.par_write_base_i32(c.cp_buf, c.addr, 0, c.tok_pos);
+            this.par_write_base_i32(c.cp_buf, c.addr, 1, c.ev_cnt);
+            this.par_write_base_i32(c.cp_buf, c.addr, 2, c.err_cnt);
+            this.par_write_base_const(c.cp_buf, c.addr, 3, 1);
+            this.par_write_base_i32(c.cp_buf, c.addr, 4, c.tok_pos);
+        };
+        self.par_read_rec_i32(c.cp_buf, f4, CP_STRIDE, 4, mu_prev);
+        self.extend([
+            I::LocalGet(c.tok_pos), I::LocalGet(mu_prev), I::I32GtU,
+            I::If(BlockType::Empty),
+        ]);
+        emit_mu_update_cp(self);
+        emit_mu_check(self, mu_pk, mu_stop);
+        self.extend([
+            I::LocalGet(mu_stop),
+            I::If(BlockType::Empty),
+            I::LocalGet(f4), I::LocalSet(c.cp_cnt),
+            I::I32Const(1), I::LocalSet(c.res_ok),
+            I::I32Const(1), I::LocalSet(c.res_comm),
+            I::Else,
+        ]);
+        self.par_push_fr(&c, 15, &[f1, f2, f3, f4]);
+        self.extend([
+            I::LocalGet(f1), I::LocalSet(c.cur_enter),
+            I::End,
+            I::Else, // tok_pos <= mu_prev (zero progress)
+            I::LocalGet(c.res_ok), I::I32Eqz,
+            I::LocalGet(c.res_comm), I::I32Eqz,
+            I::I32And,
+            I::If(BlockType::Empty),
+        ]);
+        self.par_restore_cp(&c, f4);
+        self.extend([I::End]);
+        emit_mu_check(self, mu_pk, mu_stop);
+        self.extend([
+            I::LocalGet(mu_stop),
+            I::If(BlockType::Empty),
+        ]);
+        self.par_read_rec_i32(c.cp_buf, f4, CP_STRIDE, 3, mu_comm0);
+        self.extend([
+            I::LocalGet(mu_comm0), I::LocalGet(c.res_comm), I::I32Or, I::LocalSet(c.res_comm),
+            I::LocalGet(f4), I::LocalSet(c.cp_cnt),
+            I::I32Const(1), I::LocalSet(c.res_ok),
+            I::Else,
+        ]);
+        self.par_read_rec_i32(c.cp_buf, f4, CP_STRIDE, 2, mu_err0);
+        self.extend([
+            I::LocalGet(c.err_cnt), I::LocalGet(mu_err0), I::I32Eq,
+            I::If(BlockType::Empty),
+        ]);
+        self.par_push_err(&c, c.tok_pos, neg2, mu_pk);
+        self.extend([I::End]);
+        self.par_emit_flush_trivia(&c);
+        self.par_emit_ensure(&c, c.tok_pos, mu_ok);
+        self.extend([I::LocalGet(mu_ok), I::If(BlockType::Empty)]);
+        self.par_push_ev_local(&c, 0, c.p_err_rule, -1);
+        self.par_push_ev_local(&c, 2, c.tok_pos, -1);
+        self.par_push_ev_const(&c, 1, 0, -1);
+        self.extend([
+            I::LocalGet(c.tok_pos), I::I32Const(1), I::I32Add, I::LocalSet(c.tok_pos),
+            I::I32Const(-1), I::LocalSet(c.peek_tok_pos),
+            I::End,
+        ]);
+        emit_mu_update_cp(self);
+        emit_mu_check(self, mu_pk, mu_stop);
+        self.extend([
+            I::LocalGet(mu_stop),
+            I::If(BlockType::Empty),
+            I::LocalGet(f4), I::LocalSet(c.cp_cnt),
+            I::I32Const(1), I::LocalSet(c.res_ok),
+            I::I32Const(1), I::LocalSet(c.res_comm),
+            I::Else,
+        ]);
+        self.par_push_fr(&c, 15, &[f1, f2, f3, f4]);
+        self.extend([
+            I::LocalGet(f1), I::LocalSet(c.cur_enter),
+            I::End, I::End, I::End,
+        ]);
+        self.extend([I::Br(n_tags - 14), I::End]); // -> default
 
         // default tag (no-op)
         self.extend([
@@ -2671,9 +2875,19 @@ impl Emitter<'_> {
         let epair = self.local(ref_concrete(true, ev_pair_w));
         let n_ev_back = self.local(ref_concrete(true, ev_back_w));
         let ncap = self.local(ValType::I32);
+        let pend_buf = self.local(ref_concrete(true, TY_I32_ARR));
+        let pend_cap = self.local(ValType::I32);
+        let pend_len = self.local(ValType::I32);
+        let open_depth = self.local(ValType::I32);
+        let p_idx = self.local(ValType::I32);
+        let is_tr = self.local(ValType::I32);
+        let tk_k = self.local(ValType::I32);
 
         self.extend([
             I::I32Const(32), I::LocalTee(chain_cap), I::ArrayNewDefault(TY_I32_ARR), I::LocalSet(chain_buf),
+            I::I32Const(32), I::LocalTee(pend_cap), I::ArrayNewDefault(TY_I32_ARR), I::LocalSet(pend_buf),
+            I::I32Const(0), I::LocalSet(pend_len),
+            I::I32Const(0), I::LocalSet(open_depth),
             I::LocalGet(c.ev_cnt), I::I32Const(16), I::I32Add, I::LocalTee(ev_out_cap),
             I::ArrayNewDefault(ev_back_w), I::LocalSet(ev_back),
             I::I32Const(0), I::LocalSet(ev_out_cnt),
@@ -2713,6 +2927,24 @@ impl Emitter<'_> {
                 I::LocalGet(ev_out_cnt), I::I32Const(1), I::I32Add, I::LocalSet(ev_out_cnt),
             ]);
         };
+        let emit_flush_pending = |this: &mut Self| {
+            this.extend([
+                I::LocalGet(pend_len), I::I32Const(0), I::I32GtU,
+                I::If(BlockType::Empty),
+                I::I32Const(0), I::LocalSet(p_idx),
+                I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+                I::LocalGet(p_idx), I::LocalGet(pend_len), I::I32GeU, I::BrIf(1),
+            ]);
+            this.par_read_rec_i32(pend_buf, p_idx, 1, 0, c.tmp0);
+            emit_ev_pair(this, (true, 0), c.tmp0);
+            this.extend([
+                I::LocalGet(open_depth), I::I32Const(1), I::I32Add, I::LocalSet(open_depth),
+                I::LocalGet(p_idx), I::I32Const(1), I::I32Add, I::LocalSet(p_idx),
+                I::Br(0), I::End, I::End,
+                I::I32Const(0), I::LocalSet(pend_len),
+                I::End,
+            ]);
+        };
 
         self.extend([I::LocalGet(ek), I::I32Eqz, I::If(BlockType::Empty)]);
         self.extend([I::LocalGet(is_fwd), I::LocalGet(i), I::ArrayGetU(TY_BYTES), I::I32Eqz, I::If(BlockType::Empty)]);
@@ -2734,17 +2966,55 @@ impl Emitter<'_> {
             I::LocalGet(chain_len), I::I32Const(1), I::I32Sub, I::LocalSet(chain_len),
         ]);
         self.par_read_rec_i32(chain_buf, chain_len, 1, 0, c.tmp0);
+        self.extend([
+            I::LocalGet(open_depth), I::I32Eqz,
+            I::LocalGet(pend_len), I::I32Eqz,
+            I::I32And,
+            I::If(BlockType::Empty),
+        ]);
         emit_ev_pair(self, (true, 0), c.tmp0);
-        self.extend([I::Br(0), I::End, I::End, I::End, I::Else]);
+        self.extend([
+            I::I32Const(1), I::LocalSet(open_depth),
+            I::Else,
+        ]);
+        self.par_grow_i32(pend_buf, pend_cap, pend_len, 1);
+        self.par_write_rec_i32(pend_buf, pend_len, 1, 0, c.tmp0);
+        self.extend([
+            I::LocalGet(pend_len), I::I32Const(1), I::I32Add, I::LocalSet(pend_len),
+            I::End,
+            I::Br(0), I::End, I::End, I::End, I::Else,
+        ]);
         self.extend([I::LocalGet(ek), I::I32Const(1), I::I32Eq, I::If(BlockType::Empty)]);
+        emit_flush_pending(self);
         emit_ev_pair(self, (true, 1), zero_l);
-        self.extend([I::Else, I::LocalGet(ek), I::I32Const(2), I::I32Eq, I::If(BlockType::Empty)]);
+        self.extend([
+            I::LocalGet(open_depth), I::I32Const(0), I::I32GtU,
+            I::If(BlockType::Empty),
+            I::LocalGet(open_depth), I::I32Const(1), I::I32Sub, I::LocalSet(open_depth),
+            I::End,
+            I::Else, I::LocalGet(ek), I::I32Const(2), I::I32Eq, I::If(BlockType::Empty),
+            I::LocalGet(ep), I::LocalGet(c.tok_cnt), I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+        ]);
+        self.par_read_rec_i32(c.tok_buf, ep, TOK_STRIDE, 0, tk_k);
+        self.par_is_trivia(&c, tk_k, is_tr);
+        self.extend([
+            I::LocalGet(is_tr),
+            I::Else,
+            I::I32Const(0),
+            I::End,
+            I::I32Eqz,
+            I::If(BlockType::Empty),
+        ]);
+        emit_flush_pending(self);
+        self.extend([I::End]);
         emit_ev_pair(self, (true, 2), ep);
         self.extend([
             I::End, I::End, I::End,
             I::LocalGet(i), I::I32Const(1), I::I32Add, I::LocalSet(i),
             I::Br(0), I::End, I::End,
         ]);
+        emit_flush_pending(self);
 
         // Build output tokens Array((Int, Int))
         let tok_back = self.local(ref_concrete(true, tok_back_w));
@@ -2922,6 +3192,34 @@ impl Emitter<'_> {
         let v_ns = self.local(ref_concrete(true, TY_INT));
         let v_ne = self.local(ref_concrete(true, TY_INT));
         let v_tidx = self.local(ref_concrete(true, TY_INT));
+        let cst_pend_buf = self.local(ref_concrete(true, TY_I32_ARR));
+        let cst_pend_cap = self.local(ValType::I32);
+        let cst_pend_len = self.local(ValType::I32);
+        let cst_p_idx = self.local(ValType::I32);
+        let cst_is_tr = self.local(ValType::I32);
+        let cst_tk_k = self.local(ValType::I32);
+        let emit_cst_flush_pending = |this: &mut Self| {
+            this.extend([
+                I::LocalGet(cst_pend_len), I::I32Const(0), I::I32GtU,
+                I::If(BlockType::Empty),
+                I::I32Const(0), I::LocalSet(cst_p_idx),
+                I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+                I::LocalGet(cst_p_idx), I::LocalGet(cst_pend_len), I::I32GeU, I::BrIf(1),
+            ]);
+            this.par_read_rec_i32(cst_pend_buf, cst_p_idx, 1, 0, nk);
+            this.par_grow_i32(nstk, nstk_cap, nsp, 3);
+            this.extend([I::LocalGet(nsp), I::I32Const(3), I::I32Mul, I::LocalSet(c.addr)]);
+            this.par_write_base_i32(nstk, c.addr, 0, nk);
+            this.par_write_base_i32(nstk, c.addr, 1, cur_off);
+            this.par_write_base_i32(nstk, c.addr, 2, ch_top);
+            this.extend([
+                I::LocalGet(nsp), I::I32Const(1), I::I32Add, I::LocalSet(nsp),
+                I::LocalGet(cst_p_idx), I::I32Const(1), I::I32Add, I::LocalSet(cst_p_idx),
+                I::Br(0), I::End, I::End,
+                I::I32Const(0), I::LocalSet(cst_pend_len),
+                I::End,
+            ]);
+        };
 
         let emit_push_child = |this: &mut Self, ch_l: u32, s_l: u32, e_l: u32| {
             this.extend([
@@ -2947,6 +3245,8 @@ impl Emitter<'_> {
 
         self.extend([
             I::I32Const(32), I::LocalTee(chain_cap), I::ArrayNewDefault(TY_I32_ARR), I::LocalSet(chain_buf),
+            I::I32Const(32), I::LocalTee(cst_pend_cap), I::ArrayNewDefault(TY_I32_ARR), I::LocalSet(cst_pend_buf),
+            I::I32Const(0), I::LocalSet(cst_pend_len),
             I::I32Const(64), I::LocalTee(nstk_cap), I::I32Const(3), I::I32Mul, I::ArrayNewDefault(TY_I32_ARR), I::LocalSet(nstk),
             I::I32Const(0), I::LocalSet(nsp),
             I::LocalGet(c.ev_cnt), I::I32Const(16), I::I32Add, I::LocalTee(ch_cap),
@@ -2962,7 +3262,7 @@ impl Emitter<'_> {
         self.par_read_rec_i32(c.ev_buf, i, EV_STRIDE, 0, ek);
         self.par_read_rec_i32(c.ev_buf, i, EV_STRIDE, 1, ep);
 
-        // ek == 0: Start (follow forward_parent chain in reverse)
+        // ek == 0: Start (follow forward_parent chain in reverse, queue non-root via pending_starts)
         self.extend([
             I::LocalGet(ek), I::I32Eqz,
             I::If(BlockType::Empty),
@@ -2985,6 +3285,12 @@ impl Emitter<'_> {
             I::LocalGet(chain_len), I::I32Const(1), I::I32Sub, I::LocalSet(chain_len),
         ]);
         self.par_read_rec_i32(chain_buf, chain_len, 1, 0, nk);
+        self.extend([
+            I::LocalGet(nsp), I::I32Eqz,
+            I::LocalGet(cst_pend_len), I::I32Eqz,
+            I::I32And,
+            I::If(BlockType::Empty),
+        ]);
         self.par_grow_i32(nstk, nstk_cap, nsp, 3);
         self.extend([I::LocalGet(nsp), I::I32Const(3), I::I32Mul, I::LocalSet(c.addr)]);
         self.par_write_base_i32(nstk, c.addr, 0, nk);
@@ -2992,14 +3298,37 @@ impl Emitter<'_> {
         self.par_write_base_i32(nstk, c.addr, 2, ch_top);
         self.extend([
             I::LocalGet(nsp), I::I32Const(1), I::I32Add, I::LocalSet(nsp),
+            I::Else,
+        ]);
+        self.par_grow_i32(cst_pend_buf, cst_pend_cap, cst_pend_len, 1);
+        self.par_write_rec_i32(cst_pend_buf, cst_pend_len, 1, 0, nk);
+        self.extend([
+            I::LocalGet(cst_pend_len), I::I32Const(1), I::I32Add, I::LocalSet(cst_pend_len),
+            I::End,
             I::Br(0), I::End, I::End, I::End,
             I::Else,
         ]);
 
-        // ek == 2: Token(tidx = ep)
+        // ek == 2: Token(tidx = ep) — flush pending_starts before first non-trivia token
         self.extend([
             I::LocalGet(ek), I::I32Const(2), I::I32Eq,
             I::If(BlockType::Empty),
+            I::LocalGet(ep), I::LocalGet(c.tok_cnt), I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+        ]);
+        self.par_read_rec_i32(c.tok_buf, ep, TOK_STRIDE, 0, cst_tk_k);
+        self.par_is_trivia(&c, cst_tk_k, cst_is_tr);
+        self.extend([
+            I::LocalGet(cst_is_tr),
+            I::Else,
+            I::I32Const(0),
+            I::End,
+            I::I32Eqz,
+            I::If(BlockType::Empty),
+        ]);
+        emit_cst_flush_pending(self);
+        self.extend([
+            I::End,
             I::LocalGet(ep), I::I32Const(1), I::I32Shl, I::LocalSet(c.addr),
         ]);
         self.par_read_base_i32(tok_spans, c.addr, 0, tk_start);
@@ -3021,11 +3350,14 @@ impl Emitter<'_> {
         emit_push_child(self, ch_ref, tk_start, tk_end);
         self.extend([I::End, I::Else]);
 
-        // ek == 1: Finish
+        // ek == 1: Finish — flush pending_starts before popping (handles empty nodes)
         self.extend([
             I::LocalGet(ek), I::I32Const(1), I::I32Eq,
+            I::If(BlockType::Empty),
+        ]);
+        emit_cst_flush_pending(self);
+        self.extend([
             I::LocalGet(nsp), I::I32Const(0), I::I32GtU,
-            I::I32And,
             I::If(BlockType::Empty),
             I::LocalGet(nsp), I::I32Const(1), I::I32Sub, I::LocalTee(nsp),
             I::I32Const(3), I::I32Mul, I::LocalSet(c.addr),
@@ -3095,6 +3427,7 @@ impl Emitter<'_> {
         ]);
         emit_push_child(self, ch_ref, ns, ne);
         self.extend([
+            I::End,
             I::End,
             I::End,
             I::End,
