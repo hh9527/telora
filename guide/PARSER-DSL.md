@@ -1,0 +1,203 @@
+# 声明式 Lexer / Parser 与 CST 指南
+
+本文介绍如何用纯 Telora 标准库 [`std/lexer`](../crates/telora-core/modules/std/lexer.telora) 与
+[`std/parser`](../crates/telora-core/modules/std/parser.telora) 编写声明式词法器、语法器与无损
+CST（Concrete Syntax Tree）。标准库地图见 [`LIBSTD.md`](LIBSTD.md)。
+
+## 定位与架构
+
+```text
+source --(std::lexer TLX2 + std::parser TPX1)--> CstTree
+```
+
+- **零回调、零宿主桥接**：纯 Telora 规则在初始化阶段编译为标准化二进制表（词法 DFA 表 `"TLX2"` + 语法 VM 表 `"TPX1"`），运行时不需要在规则表和业务代码之间反复回调。
+- **三端语义一致**：同一份 `"TLX2"` / `"TPX1"` 表可由 WasmGC（原生 `i32` VM 快速路径）、JS（`telora-js`）以及 Rust（`telora_core::lexer_rt` / `parser_rt` / `cst`）以一致的行为执行。
+- **边界说明**：编译器内建前端仍为 `telora-cst`；`std::lexer` 与 `std::parser` 面向通用 DSL、查询语言与自定义语法工具。
+
+## 快速上手
+
+下面示例定义了一个支持字符串字面量、数字、标识符、`let` 绑定、中缀 `+` 与点号字段索引（`x.0`）的迷你语法，并使用 `par::define_grammar` 自动收集 `modes`、`tokens` 与 `nodes`：
+
+```telora
+use std::array as array;
+use std::lexer as lex;
+use std::lexer::{ lit, chars, not_chars, seq as rseq };
+use std::parser as par;
+use std::parser::{
+    n_tok as t, n_expect as exp, n_ref as r,
+    n_seq as seq, n_choice as any_of,
+    n_rule as rule, n_pratt as pratt,
+    n_infix_left as infix_l, n_postfix as postfix,
+};
+
+def re_digits: lex::Re = chars("0-9").plus();
+def re_ident: lex::Re = rseq([chars("A-Za-z_"), chars("A-Za-z0-9_").star()]);
+def re_num: lex::Re = re_digits.or(rseq([re_digits, lit("."), re_digits]));
+
+def code_rules: Fn(String) -> Array(par::NamedLexRule) = fn(mode) {
+    par::lex_concat([
+        # 关键字须排在 Ident 之前
+        par::lex_lits(mode, [
+            ("KwLet", "let"),
+            ("Equal", "="),
+            ("Plus", "+"),
+            ("Dot", "."),
+            ("Comma", ","),
+            ("LParen", "("),
+            ("RParen", ")"),
+            ("Semi", ";"),
+        ]),
+        [par::lex_rule_action(mode, "StrStart", lit("\""), par::act_push("Str"))],
+        par::lex_rules_in(mode, [
+            ("Spaces", lit(" ").plus()),
+            ("Num", re_num),
+            ("Ident", re_ident),
+        ]),
+    ])
+};
+
+def mini_grammar: par::CompiledGrammar = par::define_grammar({
+    name: "mini_dsl",
+    error_token: "Error",
+    trivia: ["Spaces"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        code_rules("Normal"),
+        code_rules("AfterDot"),
+        [par::lex_rule_action("Str", "StrEnd", lit("\""), par::act_pop)],
+        par::lex_rules_in("Str", [("StrText", not_chars("\"").plus())]),
+    ]),
+    parser_rules: [
+        rule("Program", r("Stmt").many_until([])),
+        rule("Stmt", any_of([r("LetStmt").try(), seq([r("Expr"), t("Semi").opt()])])),
+        rule("LetStmt", seq([
+            t("KwLet"), t("Ident").peek(), t("Ident").req(),
+            exp("Equal"), r("Expr").req(), exp("Semi"),
+        ])),
+        rule("Expr", pratt({
+            atom: any_of([
+                t("Num"),
+                t("Ident"),
+                t("StrText").many().delim("StrStart", "StrEnd").node("StrLit"),
+                r("Expr").sep_by_trailing("Comma").delim("LParen", "RParen").node("Tuple"),
+            ]),
+            prefix: [],
+            infix: [infix_l(10, "Plus", "BinExpr")],
+            postfix: [
+                postfix(20, seq([t("Dot"), t("Num").in_mode("AfterDot").node("FieldIdx")]), "DotExpr"),
+                postfix(20, r("Expr").sep_by("Comma").delim("LParen", "RParen").node("Args"), "CallExpr"),
+            ],
+        })),
+    ],
+});
+
+pub def parse_demo: Fn(String) -> (Bool, Int) = fn(src) {
+    let tree = par::parse_grammar(mini_grammar, src);
+    (par::node_text(tree, tree.root) == src, array::length(tree.errors))
+};
+```
+
+> 提示：若需要显式声明并锁定 `modes`、`tokens`、`nodes` 顺序（例如需要与既有枚举 ID 对齐），可改用 `par::compile_grammar(spec)`。
+
+## 词法器（`std::lexer` / `"TLX2"`）
+
+### 字符类与正则构造
+
+- 字符集：`bs_empty`、`bs_single`、`bs_range`、`bs_any`、`bs_union`、`bs_diff`、`bs_chars`、`bs_not_chars`
+- 正则节点：`lit`、`byte`、`range`、`chars`、`not_chars`、`any`、`class_of`、`seq`、`alt`、`opt`、`star`、`plus`
+- 流式方法（`impl Re`）：`.opt()`、`.star()`、`.plus()`、`.or(other)`
+- 批量规则辅助（`std::parser`）：`lex_lits(mode, pairs)`、`lex_rules_in(mode, pairs)`、`lex_concat(groups)`
+
+### 自描述 Token 压缩
+
+编译时会对每个 token kind 自动推导 `TokenRepr`：
+
+- `Fixed(s)`：固定字面量（如 `"let"`、`"->"`、`";"`），重建时不存文本；
+- `Repeat(u)`：单字节重复（如空格 `" "+`、制表符 `"\t"+`），仅需 `(kind_id, len)`；
+- `AffixRepeat((pre, fill, suf))`：固定前后缀加单字节填充（如 `r#`）；
+- `Dynamic`：动态文本（如标识符、数字、字符串内容、错误 token），按顺序存入 `dynamic_texts`。
+
+通过 `par::node_text` 或 `lex::reconstruct` 即可无损还原原始源码；`error_token` 会被强制保留为 `Dynamic`。
+
+### 有限有状态动作
+
+`"TLX2"` 用有限的栈动作枚举替代任意回调，可在纯表驱动下表达嵌套模式：
+
+| 构造函数（`std::parser`） | 语义 | 典型场景 |
+| --- | --- | --- |
+| `act_stay` | 保持当前 mode | 普通 token |
+| `act_switch(mode)` | 替换栈顶 mode | 多行字符串 `AfterOpen -> LineStart -> LineBody` |
+| `act_push(mode)` | 压入新 mode | 进入字符串或块注释 |
+| `act_pop` | 弹出当前 mode | 字符串/块注释结束 |
+| `act_inc_param` | 递增栈顶参数计数 | 字符串插值内嵌套 `{ ... }` |
+| `act_dec_or_pop(alt_tok)` | 参数大于 0 则递减，否则弹出 mode 并产出 `alt_tok` | 插值 `\{ ... }` 闭合 |
+| `act_push_with_len(mode, delta)` | 压入 mode 并记录 `tok_len - delta` 作为参数 | `r#*"..."#*` raw 字符串定界计数 |
+| `act_pop_if_len_ge(delta, alt_tok)` | `tok_len - delta >= param` 时弹出，否则保持并产出 `alt_tok` | 匹配足够 `#` 个数的 raw 字符串结尾 |
+| `act_pop_replay` | 弹出 mode 并重放当前输入 | 多行字符串缺少闭合符时的中段错误恢复 |
+
+需要保留未闭合跨度时（例如 raw 字符串在 EOF 前未关闭），可使用 `lex_rule_keep`。
+
+## 语法器（`std::parser` / `"TPX1"`）
+
+### 组合子与流式 `NamedPat` 方法
+
+基础构造：`n_tok`、`n_expect`、`n_ref`、`n_node`、`n_seq`、`n_choice`、`n_opt`、`n_many`、`n_many_until`、`n_sep_by`、`n_delimited`、`n_pratt`、`n_recover_until`、`n_with_mode`、`n_required`、`n_try`、`n_peek`、`n_tok_any`、`n_rule`。
+
+`impl NamedPat` 提供的流式写法：
+
+- `.opt()` / `.many()` / `.many_until(stop_tokens)`
+- `.sep_by(sep)` / `.sep_by_trailing(sep)`
+- `.delim(open, close)`
+- `.req()`：要求至少匹配成功，否则产生恢复诊断
+- `.try()`：匹配失败时回滚输入与事件，用于显式消歧
+- `.peek()`：前瞻断言，不消费 token
+- `.node(name)`：将匹配片段包裹为具名 CST 节点
+- `.in_mode(mode)`：在该子模式内临时切换词法 mode（如 `.` 后 `AfterDot` 把 `x.0.1` 词法化为 `Int` 而非 `Float`）
+- `.recover(sync_tokens)`：出错时同步跳过至恢复点
+
+### Pratt 表达式优先级
+
+`n_pratt({ atom, prefix, infix, postfix })` 通过 `forward_parent` 在显式栈 VM 上构建左/右结合的表达式树：
+
+- `n_prefix(bp, op_tok, node_name)`
+- `n_infix_left(bp, op_tok, node_name)` / `n_infix_right(bp, op_tok, node_name)`
+- `n_postfix(bp, pat, node_name)`
+
+### Trivia 与错误恢复
+
+- 通过 `trivia: [...]` 声明空白与注释 token；运行时借助 `pending_starts` 将前导 trivia 挂接到正确的 CST 节点边界，保证任意节点与整树无损还原。
+- 未闭合分隔符/字符串采用 `rowan` 风格闭合策略：正常关闭 CST 节点并发出诊断，不插入 `len == 0` 的合成终结符。
+- `define_grammar` 会从 `lex_rules`、`parser_rules` 与 `error_token`/`root_node`/`error_node` 自动收集去重后的 `modes`、`tokens`、`nodes`，但**不会**从 `trivia`、`n_tok` 或 `n_ref` 反向猜测，因此拼写错误仍会静态报错。
+
+## CST 消费与 AOT Rust 绑定
+
+### Telora 侧遍历
+
+- 源码与范围：`node_text`、`node_trimmed_span`、`token_at`、`token_text`
+- 子元素遍历：`node_elements`、`nth_element`、`child_nodes`、`child_nodes_of`、`first_child_node`、`nth_child_node`、`nth_child_node_of`
+- 零分配折叠：`fold_elements`、`fold_child_nodes`、`fold_child_nodes_of`
+- 按名称查询（`CompiledGrammar`）：`child_nodes_named`、`first_child_named`、`first_token_of_named`、`first_token_text_named`
+- 可视化调试：`render_grammar_events`
+
+### 导出 AOT Rust 强类型前端
+
+```telora
+let tlx2_hex = par::grammar_tlx2_hex(g);
+let tpx1_hex = par::grammar_tpx1_hex(g);
+let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1");
+```
+
+生成的代码实现 `telora_core::cst::SyntaxSchema`，可通过 `compiled_frontend()` 直接在 Rust 中构造 `telora_core::cst::CompiledFrontend<MyDsl>`，复用强类型 `TokenKind` / `NodeKind` / `LexMode` 枚举。
+
+### 与 `quote!` / `std::meta` 联动
+
+在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 得到的 `CstTree`，结合 `quote!` 与 `std/meta` 协议将其直接 lowering 为 Telora HIR / `MetaModule`。
+
+## 按任务发现接口
+
+```bash
+telora query exports std/lexer
+telora query exports std/parser
+telora query at std/parser -p define_grammar
+```
