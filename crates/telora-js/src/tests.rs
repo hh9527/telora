@@ -1871,3 +1871,236 @@ pub def answer: (Int, String, String) = {
     let out = eval_js_with_bridge(&[&js_mod], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(out, serde_json::json!([9, "Bob", "box:42"]));
 }
+
+#[test]
+fn sdk_abi_export_and_auto_plugins_match_wasm_gc_in_node() {
+    use telora_core::mir::ModuleKind;
+    use telora_core::module_resolve::{self, ModuleSpec};
+    use telora_core::source::Severity;
+    use telora_core::static_sources::{BUILTINS, native_module};
+    use telora_core::{CompilerOptions, symbol_resolve, type_resolve};
+    use telora_wasm_gc::artifact::{GcDataFormat, GcPublication, PUBLICATION_VERSION};
+    use telora_wasm_gc::auto_impl::runner::PluginResolver;
+    use telora_wasm_gc::sdk_build::{SdkBuildOptions, build_sdk_artifact_with_data_loader};
+    use telora_wasm_gc::type_fn::WasmGcTypeFnEvaluator;
+
+    let plugin_src = r#"
+use std::meta as meta;
+use std::array as array;
+
+pub def expand: Fn(meta::AutoImplInput) -> Result(meta::AutoInherentOutput, meta::Diagnostic) = fn(input) {
+    let table_name = array::fold(input.target.attrs, "default", fn(acc, attr) {
+        if attr.attr.name == "table" {
+            match array::get(attr.args, 0) {
+                Some(meta::AttrArg::String(s)) => s,
+                _ => acc,
+            }
+        } else {
+            acc
+        }
+    });
+    Ok({
+        bounds: [],
+        methods: [
+            {
+                name: "qualified_name",
+                is_pub: True,
+                type_params: [],
+                type_param_bounds: [],
+                signature: meta::TypeRef::Fn(([meta::TypeRef::SelfType], meta::TypeRef::String)),
+                body: meta::Expr::Lambda((
+                    ["self"],
+                    meta::Expr::SymRef((
+                        { module: "acme", name: "qualify_table" },
+                        [meta::Expr::LitString(table_name)],
+                    )),
+                )),
+            },
+        ],
+    })
+};
+"#;
+
+    let sdk_src = r#"
+use std::meta as meta;
+use std::dict as dict;
+use std::value::{ Value };
+
+data cfg = import(json) "./cfg.json";
+
+def bonus: Fn() -> Int = fn() {
+    match cfg {
+        Value::Object(m) => match dict::get(m, "bonus") {
+            Some(Value::Int(n)) => n,
+            _ => 0,
+        },
+        _ => 0,
+    }
+};
+
+pub type Order = struct {
+    id: Int,
+    amount: Int,
+};
+
+@meta::abi_export
+pub def total_with_bonus: Fn(Int) -> Int = fn(base) { base + bonus() };
+
+@meta::abi_export
+pub def qualify_table: Fn(String) -> String = fn(name) { `prod.\{name}` };
+
+@meta::abi_export
+pub def noop: Fn(Unit) -> Unit = fn(_u) { () };
+
+@meta::abi_export
+pub def check_limit: Fn(Int) -> Result(Int, String) = fn(n) {
+    if n >= 0 { Ok(n + bonus()) } else { Err("negative") }
+};
+
+impl Order {
+    @meta::abi_export
+    pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount + bonus() >= 100 };
+
+    @meta::abi_export
+    pub def scale: Fn(Self, Int) -> Self = fn(o, factor) { o <~ { amount: o.amount * factor } };
+};
+
+@meta::auto_inherent("acme_plugin/lib:expand")
+@meta::auto_impl_params(meta::ParamMode::None)
+pub trait Entity {
+    @meta::attr(Type) decl table: Fn(String);
+};
+"#;
+
+    let mut inventory = Vec::new();
+    let mut texts = BTreeMap::new();
+    for &(name, text) in BUILTINS {
+        inventory.push(ModuleSpec {
+            native: native_module(name),
+            name: name.to_owned(),
+            kind: ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        });
+        texts.insert(name.to_owned(), text.to_owned());
+    }
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "acme".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    texts.insert("acme".into(), sdk_src.into());
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "acme/cfg.json".into(),
+        kind: ModuleKind::Data,
+        implicit_imports: vec![],
+    });
+    texts.insert("acme/cfg.json".into(), r#"{"bonus": 15}"#.into());
+
+    let mut mir = module_resolve::resolve(inventory, &["acme".into()], |_, name| {
+        texts.get(name).cloned().ok_or_else(|| format!("missing {name}"))
+    });
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+    symbol_resolve::resolve(&mut mir);
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+    let resolver = PluginResolver::InMemory(BTreeMap::from([("acme_plugin".into(), plugin_src.into())]));
+    let mut evaluator = WasmGcTypeFnEvaluator::new(&resolver);
+    type_resolve::resolve_with_hooks(
+        &mut mir,
+        CompilerOptions::default(),
+        &Default::default(),
+        Some(&mut evaluator),
+    );
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+
+    let sdk_wasm = build_sdk_artifact_with_data_loader(
+        &mir,
+        &resolver,
+        SdkBuildOptions {
+            crate_name: "acme".into(),
+            publication: GcPublication {
+                version: PUBLICATION_VERSION,
+                initialization_fuel: 200_000_000,
+                request_fuel: 200_000_000,
+                memory_limit: 64 << 20,
+            },
+            bundled_data: Vec::new(),
+        },
+        |name| {
+            assert_eq!(name, "acme/cfg.json");
+            Ok((GcDataFormat::Json, r#"{"bonus": 15}"#.as_bytes().to_vec()))
+        },
+    )
+    .expect("build SDK");
+
+    let mut host = SdkHost::load(&sdk_wasm).expect("load SDK");
+    let script = r#"
+use acme::{ Order, Entity, total_with_bonus, noop, check_limit };
+use std::array as array;
+
+@Entity::table("orders")
+type LocalOrder = struct { id: Int, amount: Int };
+
+pub def run: Fn(Int) -> (Int, Array(Bool), Int, Result(Int, String), Result(Int, String), Unit, String) = fn(base) {
+    let o1: Order = { id: 1, amount: 90 };
+    let o2: Order = { id: 2, amount: 10 };
+    let o3 = o2.scale(2);
+    let flags = array::map([o1, o2, o3], Order::is_large);
+    let lo: LocalOrder = { id: 1, amount: 5 };
+    let _u = noop(());
+    (
+        total_with_bonus(base),
+        flags,
+        o3.amount,
+        check_limit(5),
+        check_limit(-1),
+        _u,
+        lo.qualified_name(),
+    )
+};
+"#;
+    let js_mod = host
+        .compile_transient_with("app", script, "run", |exe| compile_export(exe))
+        .expect("compile JS");
+    let js_out = eval_js_with_bridge(
+        &[&js_mod],
+        "const _m = createModule0(ctx); return _m[\"run\"](10);",
+        Some(&host),
+    );
+    let gc_out = host
+        .eval_fn_json("app", script, "run", &serde_json::json!(10))
+        .expect("eval WasmGC");
+    assert!(gc_out.trap.is_none(), "trap: {:?}", gc_out.trap);
+    assert!(gc_out.diagnostics.is_empty(), "diags: {:?}", gc_out.diagnostics);
+    let gc_json = gc_out.json.expect("gc json");
+    // In raw JS runtime representation enums use `{ tag, value }`, while WasmGC JSON uses `{ Variant: value }`.
+    assert_eq!(
+        js_out,
+        serde_json::json!([
+            25,
+            [true, false, false],
+            20,
+            { "tag": "Ok", "value": 20 },
+            { "tag": "Err", "value": "negative" },
+            null,
+            "prod.orders"
+        ])
+    );
+    assert_eq!(
+        gc_json,
+        serde_json::json!([
+            25,
+            [true, false, false],
+            20,
+            { "Ok": 20 },
+            { "Err": "negative" },
+            null,
+            "prod.orders"
+        ])
+    );
+}

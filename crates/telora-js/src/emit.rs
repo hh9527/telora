@@ -314,6 +314,11 @@ impl<'a> Emitter<'a> {
 
         match &self.mir.hir[node.index()].kind {
             HirKind::Binding { kind: BindingKind::Native, .. } => self.emit_native_fn(),
+            HirKind::Binding { kind: BindingKind::Def, .. }
+                if crate::plan::abi_import_spec(self.mir, node).is_some() =>
+            {
+                self.emit_abi_import_fn(node)
+            }
             HirKind::TypeMetadata => {
                 let ty = self.ty(node)?;
                 let shape = &self.mir.types[ty.index()];
@@ -1205,6 +1210,56 @@ impl<'a> Emitter<'a> {
         let out = self.fresh("res");
         self.push(format!("const {out} = ({callee})({});", args.join(", ")));
         Ok(out)
+    }
+
+    fn emit_abi_import_fn(&mut self, node: HirId) -> Result<String, String> {
+        let spec = crate::plan::abi_import_spec(self.mir, node)
+            .ok_or("telora-js: missing abi_import spec")?;
+        let op_lit = serde_json::to_string(&spec.op_name).unwrap();
+        let fn_ty = self.ty(node)?;
+        let (ret_ty, param_tys) = {
+            let (&r, ps) = self.mir.types[fn_ty.index()]
+                .arguments
+                .split_last()
+                .ok_or("telora-js: abi_import binding lacks Function type")?;
+            (r, ps.to_vec())
+        };
+        let params: Vec<String> = (0..param_tys.len()).map(|i| format!("_p{i}")).collect();
+        let saved = std::mem::take(&mut self.stmts);
+        let mut encoded_args = Vec::with_capacity(param_tys.len());
+        for (i, &param_ty) in param_tys.iter().enumerate() {
+            if self.layout.info(param_ty).kind == JsTypeKind::Unit {
+                encoded_args.push("[]".to_owned());
+            } else {
+                encoded_args.push(self.emit_encode_to_json_expr(param_ty, &params[i])?);
+            }
+        }
+        let raw = self.fresh("raw");
+        self.push(format!(
+            "const {raw} = __sdkCall({op_lit}, null, [{}]);",
+            encoded_args.join(", ")
+        ));
+        if self.layout.is_value_type(ret_ty) {
+            self.push(format!("return __jsonToValue({raw});"));
+        } else {
+            let dec = self.emit_decode_from_json_expr(ret_ty, &raw, "\"$\"")?;
+            let dr = self.fresh("dr");
+            self.push(format!(
+                "const {dr} = {dec}; if (!{dr}.ok) __fail({dr}.error); return {dr}.value;"
+            ));
+        }
+        let body_stmts = std::mem::replace(&mut self.stmts, saved);
+        let body = body_stmts
+            .into_iter()
+            .map(|l| format!("  {}", l.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fn_var = self.fresh("abi");
+        self.push(format!(
+            "const {fn_var} = ({}) => {{\n{body}\n}};",
+            params.join(", ")
+        ));
+        Ok(fn_var)
     }
 
     fn emit_staged_call(&mut self, node: HirId) -> Result<String, String> {

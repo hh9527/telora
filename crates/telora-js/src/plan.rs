@@ -55,6 +55,20 @@ impl JsKey {
     }
 }
 
+pub fn abi_import_spec(mir: &Mir, node: HirId) -> Option<&telora_core::mir::AbiImportSpec> {
+    if !matches!(
+        mir.hir[node.index()].kind,
+        HirKind::Binding {
+            kind: BindingKind::Def,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let sym = mir.hir_symbols[node.index()]?;
+    mir.abi_imports.get(&sym)
+}
+
 pub fn native_identity(mir: &Mir, node: HirId) -> Option<(u32, &str)> {
     if !matches!(
         mir.hir[node.index()].kind,
