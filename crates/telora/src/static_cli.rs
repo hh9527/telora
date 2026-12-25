@@ -69,8 +69,13 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
     };
     let catalog_seconds = started.elapsed().as_secs_f64();
     let started = Instant::now();
-    let mut mir = if types_only || roots.is_empty() {
+    let mut mir = if roots.is_empty() {
         inventory.solve_roots(&roots)
+    } else if types_only {
+        let initial = inventory.solve_roots(&roots);
+        crate::wasm_cli::expand_auto_inherents_only(&mut inventory, initial, |inv| {
+            inv.solve_roots(&roots)
+        })?
     } else {
         match crate::wasm_cli::solve_and_expand_modules(&mut inventory, &roots) {
             Ok(mir) => mir,
@@ -364,7 +369,10 @@ pub fn query(context: PathBuf, args: QueryArgs) -> Result<i32, String> {
             return Ok(1);
         }
     };
-    let mir = inventory.solve(&root);
+    let initial = inventory.solve(&root);
+    let mir = crate::wasm_cli::expand_auto_inherents_only(&mut inventory, initial, |inv| {
+        inv.solve(&root)
+    })?;
     for d in &mir.diagnostics {
         emit(diagnostic(&mir, QUERY_SCHEMA, &root, d))?;
     }

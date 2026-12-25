@@ -369,6 +369,60 @@ pub(crate) fn solve_and_expand_modules(
     telora_wasm_gc::auto_impl::expand_auto_impls(&resolver, &mut cache, &mut host)
 }
 
+/// Pre-Seal-only expansion for `check --only-types` and `query`.
+/// Zero-overhead fast path when `initial_mir.auto_inherents` is empty.
+pub(crate) fn expand_auto_inherents_only(
+    inventory: &mut Inventory,
+    initial_mir: telora_core::mir::Mir,
+    solve: impl FnMut(&mut Inventory) -> telora_core::mir::Mir,
+) -> Result<telora_core::mir::Mir, String> {
+    if initial_mir.auto_inherents.is_empty() {
+        return Ok(initial_mir);
+    }
+    struct OnlyHost<'a, F> {
+        inventory: &'a mut Inventory,
+        solve: F,
+    }
+    impl<F: FnMut(&mut Inventory) -> telora_core::mir::Mir>
+        telora_wasm_gc::auto_impl::AutoInherentHost for OnlyHost<'_, F>
+    {
+        fn solve(&mut self) -> Result<telora_core::mir::Mir, ()> {
+            Ok((self.solve)(self.inventory))
+        }
+        fn append_source(&mut self, target_module: &str, snippet: &str) -> Result<(), String> {
+            self.inventory
+                .append_generated_source(target_module, snippet)
+        }
+    }
+
+    let workspace = inventory.workspace();
+    let resolver = match workspace.as_deref() {
+        Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
+        None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
+    };
+    let mut cache = match workspace.as_deref() {
+        Some(ws) => telora_wasm_gc::auto_impl::AutoImplCache::with_disk_dir(
+            ws.root().join(".telora-cache/auto-impl"),
+        ),
+        None => telora_wasm_gc::auto_impl::AutoImplCache::default(),
+    };
+    let mut host = OnlyHost { inventory, solve };
+    match telora_wasm_gc::auto_impl::expand_auto_inherents_from_initial(
+        initial_mir,
+        &resolver,
+        &mut cache,
+        &mut host,
+    ) {
+        Ok(mir) | Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::DiagnosticMir(mir)) => {
+            Ok(mir)
+        }
+        Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::Message(msg)) => Err(msg),
+        Err(telora_wasm_gc::auto_impl::AutoInherentExpandError::Cancelled) => {
+            Err("auto_inherent expansion cancelled".into())
+        }
+    }
+}
+
 pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, String> {
     let timer = PhaseTimer::new("frontend");
     let mut inventory = Inventory::new(&context, module.starts_with("std/"))?;
