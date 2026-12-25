@@ -38,7 +38,8 @@ blame 的 failure，具体契约可通过 `telora query exports` 查看。
 `std/prelude` 已通过私有导入自动暴露 `Array`、`Array(Array(A))`、`Array(String)`、
 `String`、`Option`、`Result` 与 `Map`/`Dict` 的固有方法（如
 `xs.filter(p).map(f)`、`Array(String)::empty()`、`s.split(",").join("-")`、
-`Map(String, Int)::empty()`）；`std/fmt` 也为 `Fmt` 提供 `fmt::Fmt::empty().write_str("...").render()`。
+`Map(String, Int)::empty()`）；`std/fmt` 也为 `Fmt` 提供 `fmt::Fmt::empty().write_str("...").render()`，
+`std/lexer` 与 `std/parser` 分别为 `Re` 与 `NamedPat` 提供流式方法（如 `chars("0-9").plus()`、`r("Expr").sep_by_trailing("Comma").delim("LParen", "RParen")`）。
 原有模块限定函数（`array::*`、`string::*`、`option::*`、`result::*`、`map::*`、`fmt::*`）全部保留。
 
 具名 struct 的局部更新使用语言运算符 `base <~ patch`，结果保持 base 的类型；
@@ -48,7 +49,9 @@ blame 的 failure，具体契约可通过 `telora query exports` 查看。
 
 ## 文本与格式
 
-- `std/string`：String 的拆分、连接、查找、替换、缩进和解析 property。
+- `std/string`：String 的拆分、连接、查找、替换、缩进、字节级读取（`byte_len` / `byte_at` / `slice_bytes`）和解析 property。
+- `std/lexer`：纯 Telora 声明式多模式有状态词法器编译器（`"TLX2"` 二进制 DFA 表、字符类构造、`Re` 流式方法、自描述 token 压缩与无损重建）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
+- `std/parser`：纯 Telora 声明式 CST 语法组合子编译器（`"TPX1"` 显式栈 VM 表、Pratt 优先级、`WithMode` 上下文词法切换、`Try`/`Peek` 消歧、错误恢复、`NamedPat` 流式方法、`define_grammar` 自动收集、零分配 CST 遍历与 AOT Rust 绑定生成）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
 - `std/regex`：正则编译、匹配，以及用于类型字符串解析的 `ParseBy` property。
 - `std/fmt`：`Display` trait、`Fmt` 值、基础格式项和 `@fmt::Display::by` 模板。
 - `std/path`：纯字符串的路径连接、规范化、父路径和文件名操作，不访问文件系统。

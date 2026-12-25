@@ -1,0 +1,1115 @@
+# Declarative multi-mode stateful lexer compiler & self-describing token stream runtime.
+# Compiles pure-Telora `Re` rules into a standardized `"TLX2"` binary DFA jump table
+# (zero callbacks, zero host bridge) consumed identically by `telora-wasm-gc`,
+# `telora-js`, and Rust `telora_core::lexer_rt`.
+
+use std::array as array;
+use std::dict as dict;
+use std::fmt as fmt;
+use std::string as string;
+
+# Native module ID 43
+native byte_to_ascii_str: Fn(Int) -> String;
+# (mode_starts, byte_class, num_classes, num_states, trans, accept, rule_actions[6 * rule_count])
+native pack_dfa_table: Fn(Array(Int), Array(Int), Int, Int, Array(Int), Array(Int), Array(Int)) -> Bytes;
+native dfa_step: Fn(Bytes, String, Int, Int) -> (Int, Int);
+native dfa_lex_all: Fn(Bytes, String, Int, Int) -> (Array((Int, Int)), Array(String));
+
+# ============================================================================
+# Byte Ranges & Sorted Non-Overlapping ByteSet (0..=255)
+# ============================================================================
+
+type ByteRange = struct { lo: Int, hi: Int };
+type ByteSet = Array(ByteRange);
+
+def bs_empty: Fn() -> ByteSet = fn() { [] };
+
+def bs_single: Fn(Int) -> ByteSet = fn(b) {
+    if b < 0 || b > 255 {
+        []
+    } else {
+        [{ lo: b, hi: b }]
+    }
+};
+
+def bs_range: Fn(Int, Int) -> ByteSet = fn(lo, hi) {
+    let a = if lo < 0 { 0 } else { lo };
+    let b = if hi > 255 { 255 } else { hi };
+    if a > b { [] } else { [{ lo: a, hi: b }] }
+};
+
+def bs_any: Fn() -> ByteSet = fn() {
+    [{ lo: 0, hi: 255 }]
+};
+
+def push_range_merged: Fn(ByteSet, ByteRange) -> ByteSet = fn(acc, r) {
+    let n = array::length(acc);
+    if n == 0 {
+        [r]
+    } else {
+        match array::get(acc, n - 1) {
+            None => array::push(acc, r),
+            Some(prev) => if r.lo <= prev.hi + 1 {
+                let hi2 = if r.hi > prev.hi { r.hi } else { prev.hi };
+                let head = array::fold(array::enumerate(acc), [].ty!(ByteSet), fn(out, pair) {
+                    if pair.0 == n - 1 { out } else { array::push(out, pair.1) }
+                });
+                array::push(head, { lo: prev.lo, hi: hi2 })
+            } else {
+                array::push(acc, r)
+            },
+        }
+    }
+};
+
+def bs_union_loop: Fn(ByteSet, Int, ByteSet, Int, ByteSet) -> ByteSet = fn(a, ia, b, ib, acc) {
+    match (array::get(a, ia), array::get(b, ib)) {
+        (None, None) => acc,
+        (Some(ra), None) => bs_union_loop(a, ia + 1, b, ib, push_range_merged(acc, ra)),
+        (None, Some(rb)) => bs_union_loop(a, ia, b, ib + 1, push_range_merged(acc, rb)),
+        (Some(ra), Some(rb)) => if ra.lo <= rb.lo {
+            bs_union_loop(a, ia + 1, b, ib, push_range_merged(acc, ra))
+        } else {
+            bs_union_loop(a, ia, b, ib + 1, push_range_merged(acc, rb))
+        },
+    }
+};
+
+def bs_union: Fn(ByteSet, ByteSet) -> ByteSet = fn(a, b) {
+    bs_union_loop(a, 0, b, 0, [])
+};
+
+def bs_diff_one: Fn(ByteRange, ByteSet, Int, ByteSet) -> ByteSet = fn(cur, sub, j, acc) {
+    match array::get(sub, j) {
+        None => array::push(acc, cur),
+        Some(sr) => {
+            if sr.hi < cur.lo {
+                bs_diff_one(cur, sub, j + 1, acc)
+            } else if sr.lo > cur.hi {
+                array::push(acc, cur)
+            } else {
+                let acc1 = if sr.lo > cur.lo {
+                    array::push(acc, { lo: cur.lo, hi: sr.lo - 1 })
+                } else {
+                    acc
+                };
+                if sr.hi < cur.hi {
+                    bs_diff_one({ lo: sr.hi + 1, hi: cur.hi }, sub, j + 1, acc1)
+                } else {
+                    acc1
+                }
+            }
+        },
+    }
+};
+
+def bs_diff: Fn(ByteSet, ByteSet) -> ByteSet = fn(a, b) {
+    array::fold(a, [].ty!(ByteSet), fn(acc, r) {
+        bs_diff_one(r, b, 0, acc)
+    })
+};
+
+def bs_chars_loop: Fn(String, Int, Int, ByteSet) -> ByteSet = fn(s, i, n, acc) {
+    if i >= n {
+        acc
+    } else if i + 2 < n && string::byte_at(s, i + 1) == 45 {
+        bs_chars_loop(s, i + 3, n, bs_union(acc, bs_range(string::byte_at(s, i), string::byte_at(s, i + 2))))
+    } else {
+        bs_chars_loop(s, i + 1, n, bs_union(acc, bs_single(string::byte_at(s, i))))
+    }
+};
+
+def bs_chars: Fn(String) -> ByteSet = fn(s) {
+    bs_chars_loop(s, 0, string::byte_len(s), bs_empty())
+};
+
+def bs_not_chars: Fn(String) -> ByteSet = fn(s) {
+    bs_diff(bs_any(), bs_chars(s))
+};
+
+def bs_contains: Fn(ByteSet, Int) -> Bool = fn(bs, b) {
+    array::any(bs, fn(r) { b >= r.lo && b <= r.hi })
+};
+
+def bs_single_byte: Fn(ByteSet) -> Option(Int) = fn(bs) {
+    if array::length(bs) == 1 {
+        match array::get(bs, 0) {
+            Some(r) => if r.lo == r.hi { Some(r.lo) } else { None },
+            None => None,
+        }
+    } else {
+        None
+    }
+};
+
+# ============================================================================
+# Declarative Regex AST & Constructors
+# ============================================================================
+
+type Re = enum {
+    Lit(String),
+    Class(ByteSet),
+    Seq(Array(Re)),
+    Alt(Array(Re)),
+    Opt(Re),
+    Star(Re),
+    Plus(Re),
+};
+
+def lit: Fn(String) -> Re = fn(s) { Re::Lit(s) };
+def byte: Fn(Int) -> Re = fn(b) { Re::Class(bs_single(b)) };
+def range: Fn(Int, Int) -> Re = fn(lo, hi) { Re::Class(bs_range(lo, hi)) };
+def chars: Fn(String) -> Re = fn(s) { Re::Class(bs_chars(s)) };
+def not_chars: Fn(String) -> Re = fn(s) { Re::Class(bs_not_chars(s)) };
+def any: Fn() -> Re = fn() { Re::Class(bs_any()) };
+def not_bytes: Fn(ByteSet) -> Re = fn(bs) { Re::Class(bs_diff(bs_any(), bs)) };
+def diff: Fn(ByteSet, ByteSet) -> ByteSet = fn(a, b) { bs_diff(a, b) };
+def class_of: Fn(ByteSet) -> Re = fn(bs) { Re::Class(bs) };
+def seq: Fn(Array(Re)) -> Re = fn(xs) { Re::Seq(xs) };
+def alt: Fn(Array(Re)) -> Re = fn(xs) { Re::Alt(xs) };
+def opt: Fn(Re) -> Re = fn(r) { Re::Opt(r) };
+def star: Fn(Re) -> Re = fn(r) { Re::Star(r) };
+def plus: Fn(Re) -> Re = fn(r) { Re::Plus(r) };
+
+impl Re {
+    pub def opt: Fn(Self) -> Self = fn(r) { opt(r) };
+    pub def star: Fn(Self) -> Self = fn(r) { star(r) };
+    pub def plus: Fn(Self) -> Self = fn(r) { plus(r) };
+    pub def or: Fn(Self, Self) -> Self = fn(a, b) { alt([a, b]) };
+};
+
+# ============================================================================
+# Self-Describing TokenRepr & Automatic Inference
+# ============================================================================
+
+type TokenRepr = enum {
+    Fixed(String),
+    Repeat(String),
+    AffixRepeat((String, String, String)),
+    Dynamic,
+};
+
+def fixed_str_of: Fn(Re) -> Option(String) = fn(r) {
+    match r {
+        Re::Lit(s) => Some(s),
+        Re::Class(bs) => match bs_single_byte(bs) {
+            Some(b) => if b >= 0 && b < 128 { Some(byte_to_ascii_str(b)) } else { None },
+            None => None,
+        },
+        Re::Seq(xs) => array::fold(xs, Some(""), fn(acc, item) {
+            match (acc, fixed_str_of(item)) {
+                (Some(s1), Some(s2)) => Some(fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), s1), s2))),
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
+};
+
+def single_byte_repeat_unit: Fn(Re) -> Option(String) = fn(r) {
+    match r {
+        Re::Star(inner) => match fixed_str_of(inner) {
+            Some(u) => if string::byte_len(u) == 1 { Some(u) } else { None },
+            None => None,
+        },
+        Re::Plus(inner) => match fixed_str_of(inner) {
+            Some(u) => if string::byte_len(u) == 1 { Some(u) } else { None },
+            None => None,
+        },
+        _ => None,
+    }
+};
+
+def infer_re_repr: Fn(Re) -> TokenRepr = fn(r) {
+    match fixed_str_of(r) {
+        Some(s) => TokenRepr::Fixed(s),
+        None => match r {
+            Re::Plus(inner) => match fixed_str_of(inner) {
+                Some(u) => if string::byte_len(u) == 1 {
+                    TokenRepr::Repeat(u)
+                } else {
+                    TokenRepr::Dynamic
+                },
+                None => TokenRepr::Dynamic,
+            },
+            Re::Seq(xs) => {
+                let n = array::length(xs);
+                if n == 3 {
+                    match (array::get(xs, 0), array::get(xs, 1), array::get(xs, 2)) {
+                        (Some(a), Some(b), Some(c)) => match (fixed_str_of(a), single_byte_repeat_unit(b), fixed_str_of(c)) {
+                            (Some(pre), Some(fill), Some(suf)) => TokenRepr::AffixRepeat((pre, fill, suf)),
+                            _ => TokenRepr::Dynamic,
+                        },
+                        _ => TokenRepr::Dynamic,
+                    }
+                } else if n == 2 {
+                    match (array::get(xs, 0), array::get(xs, 1)) {
+                        (Some(a), Some(b)) => match (fixed_str_of(a), single_byte_repeat_unit(b)) {
+                            (Some(pre), Some(fill)) => TokenRepr::AffixRepeat((pre, fill, "")),
+                            _ => match (single_byte_repeat_unit(a), fixed_str_of(b)) {
+                                (Some(fill), Some(suf)) => TokenRepr::AffixRepeat(("", fill, suf)),
+                                _ => TokenRepr::Dynamic,
+                            },
+                        },
+                        _ => TokenRepr::Dynamic,
+                    }
+                } else {
+                    TokenRepr::Dynamic
+                }
+            },
+            _ => TokenRepr::Dynamic,
+        },
+    }
+};
+
+def repr_eq: Fn(TokenRepr, TokenRepr) -> Bool = fn(a, b) {
+    match (a, b) {
+        (TokenRepr::Fixed(x), TokenRepr::Fixed(y)) => x == y,
+        (TokenRepr::Repeat(x), TokenRepr::Repeat(y)) => x == y,
+        (TokenRepr::AffixRepeat((p1, f1, s1)), TokenRepr::AffixRepeat((p2, f2, s2))) =>
+            p1 == p2 && f1 == f2 && s1 == s2,
+        (TokenRepr::Dynamic, TokenRepr::Dynamic) => True,
+        _ => False,
+    }
+};
+
+def is_repr_dynamic: Fn(TokenRepr) -> Bool = fn(r) {
+    match r {
+        TokenRepr::Dynamic => True,
+        _ => False,
+    }
+};
+
+# ============================================================================
+# Sorted Int & Edge Helpers (Merge Sort + Dedup)
+# ============================================================================
+
+def merge_ints: Fn(Array(Int), Int, Array(Int), Int, Array(Int)) -> Array(Int) = fn(a, i, b, j, acc) {
+    match (array::get(a, i), array::get(b, j)) {
+        (None, None) => acc,
+        (Some(va), None) => merge_ints(a, i + 1, b, j, array::push(acc, va)),
+        (None, Some(vb)) => merge_ints(a, i, b, j + 1, array::push(acc, vb)),
+        (Some(va), Some(vb)) => if va < vb {
+            merge_ints(a, i + 1, b, j, array::push(acc, va))
+        } else if vb < va {
+            merge_ints(a, i, b, j + 1, array::push(acc, vb))
+        } else {
+            merge_ints(a, i + 1, b, j + 1, array::push(acc, va))
+        },
+    }
+};
+
+def slice_ints: Fn(Array(Int), Int, Int, Array(Int)) -> Array(Int) = fn(xs, i, end, acc) {
+    if i >= end {
+        acc
+    } else {
+        match array::get(xs, i) {
+            Some(v) => slice_ints(xs, i + 1, end, array::push(acc, v)),
+            None => acc,
+        }
+    }
+};
+
+def sort_dedup_ints: Fn(Array(Int)) -> Array(Int) = fn(xs) {
+    let n = array::length(xs);
+    if n <= 1 {
+        xs
+    } else {
+        let mid = n / 2;
+        let left = sort_dedup_ints(slice_ints(xs, 0, mid, []));
+        let right = sort_dedup_ints(slice_ints(xs, mid, n, []));
+        merge_ints(left, 0, right, 0, [])
+    }
+};
+
+def union_sorted_ints: Fn(Array(Int), Array(Int)) -> Array(Int) = fn(a, b) {
+    merge_ints(a, 0, b, 0, [])
+};
+
+def edge_lt: Fn((Int, Int), (Int, Int)) -> Bool = fn(a, b) {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+};
+
+def edge_eq: Fn((Int, Int), (Int, Int)) -> Bool = fn(a, b) {
+    a.0 == b.0 && a.1 == b.1
+};
+
+def slice_edges: Fn(Array((Int, Int)), Int, Int, Array((Int, Int))) -> Array((Int, Int)) = fn(xs, i, end, acc) {
+    if i >= end {
+        acc
+    } else {
+        match array::get(xs, i) {
+            Some(v) => slice_edges(xs, i + 1, end, array::push(acc, v)),
+            None => acc,
+        }
+    }
+};
+
+def merge_edges: Fn(Array((Int, Int)), Int, Array((Int, Int)), Int, Array((Int, Int))) -> Array((Int, Int)) = fn(a, i, b, j, acc) {
+    match (array::get(a, i), array::get(b, j)) {
+        (None, None) => acc,
+        (Some(va), None) => merge_edges(a, i + 1, b, j, array::push(acc, va)),
+        (None, Some(vb)) => merge_edges(a, i, b, j + 1, array::push(acc, vb)),
+        (Some(va), Some(vb)) => if edge_lt(va, vb) {
+            merge_edges(a, i + 1, b, j, array::push(acc, va))
+        } else if edge_eq(va, vb) {
+            merge_edges(a, i + 1, b, j + 1, array::push(acc, va))
+        } else {
+            merge_edges(a, i, b, j + 1, array::push(acc, vb))
+        },
+    }
+};
+
+def sort_dedup_edges: Fn(Array((Int, Int))) -> Array((Int, Int)) = fn(xs) {
+    let n = array::length(xs);
+    if n <= 1 {
+        xs
+    } else {
+        let mid = n / 2;
+        let left = sort_dedup_edges(slice_edges(xs, 0, mid, []));
+        let right = sort_dedup_edges(slice_edges(xs, mid, n, []));
+        merge_edges(left, 0, right, 0, [])
+    }
+};
+
+def pos_set_key: Fn(Array(Int)) -> String = fn(ps) {
+    let f = array::fold(array::enumerate(ps), fmt::empty(), fn(acc, pair) {
+        let a1 = if pair.0 == 0 { acc } else { fmt::write_str(acc, ",") };
+        fmt::write_int(a1, pair.1)
+    });
+    fmt::render(f)
+};
+
+# ============================================================================
+# Glushkov Position-NFA Construction -> Equivalence Classes -> Subset DFA
+# ============================================================================
+
+type Action = enum {
+    Stay,
+    Switch(Int),
+    Push(Int),
+    Pop,
+    IncParam,
+    DecOrPop(Int),           # (alt_kind_id)
+    PushWithLen((Int, Int)), # (target_mode, fixed_len_delta)
+    PopIfLenGe((Int, Int)),  # (fixed_len_delta, body_alt_kind_id)
+    PopReplay,
+};
+
+type RuleSpec = struct {
+    mode: Int,
+    kind_id: Int,
+    pattern: Re,
+    skip: Bool,
+    keep_span: Bool,
+    action: Action,
+};
+
+type TableStats = struct {
+    mode_count: Int,
+    num_classes: Int,
+    num_states: Int,
+    rule_count: Int,
+    fixed_kinds: Int,
+    repeat_kinds: Int,
+    affix_kinds: Int,
+    dynamic_kinds: Int,
+};
+
+type NfaState = struct {
+    pos_bs: Array(ByteSet),
+    pos_acc: Array(Int),
+    edges: Array((Int, Int)),
+};
+
+type NfaFrag = struct {
+    nfa: NfaState,
+    nullable: Bool,
+    first: Array(Int),
+    last: Array(Int),
+};
+
+def add_edges_cartesian: Fn(Array((Int, Int)), Array(Int), Array(Int)) -> Array((Int, Int)) = fn(edges, froms, tos) {
+    array::fold(froms, edges, fn(acc, fp) {
+        array::fold(tos, acc, fn(acc2, tp) {
+            array::push(acc2, (fp, tp))
+        })
+    })
+};
+
+def add_pos: Fn(NfaState, ByteSet, Int) -> (NfaState, Int) = fn(nfa, bs, acc_rule) {
+    let pid = array::length(nfa.pos_bs);
+    let nfa2 = nfa <~ {
+        pos_bs: array::push(nfa.pos_bs, bs),
+        pos_acc: array::push(nfa.pos_acc, acc_rule),
+    };
+    (nfa2, pid)
+};
+
+def compile_lit_bytes: Fn(NfaState, String, Int, Int) -> NfaFrag = fn(nfa, s, i, slen) {
+    if i >= slen {
+        { nfa: nfa, nullable: True, first: [], last: [] }
+    } else {
+        let b = string::byte_at(s, i);
+        let added = add_pos(nfa, bs_single(b), 0);
+        let p = added.1;
+        if i + 1 >= slen {
+            { nfa: added.0, nullable: False, first: [p], last: [p] }
+        } else {
+            let rest = compile_lit_bytes(added.0, s, i + 1, slen);
+            let edges2 = add_edges_cartesian(rest.nfa.edges, [p], rest.first);
+            {
+                nfa: rest.nfa <~ { edges: edges2 },
+                nullable: False,
+                first: [p],
+                last: rest.last,
+            }
+        }
+    }
+};
+
+def compile_re: Fn(NfaState, Re) -> NfaFrag = fn(nfa, r) {
+    match r {
+        Re::Lit(s) => compile_lit_bytes(nfa, s, 0, string::byte_len(s)),
+        Re::Class(bs) => {
+            if array::length(bs) == 0 {
+                { nfa: nfa, nullable: False, first: [], last: [] }
+            } else {
+                let added = add_pos(nfa, bs, 0);
+                { nfa: added.0, nullable: False, first: [added.1], last: [added.1] }
+            }
+        },
+        Re::Seq(xs) => {
+            array::fold(xs, { nfa: nfa, nullable: True, first: [], last: [] }, fn(acc, item) {
+                let f2 = compile_re(acc.nfa, item);
+                let edges2 = add_edges_cartesian(f2.nfa.edges, acc.last, f2.first);
+                let first2 = if acc.nullable { union_sorted_ints(acc.first, f2.first) } else { acc.first };
+                let last2 = if f2.nullable { union_sorted_ints(acc.last, f2.last) } else { f2.last };
+                {
+                    nfa: f2.nfa <~ { edges: edges2 },
+                    nullable: acc.nullable && f2.nullable,
+                    first: first2,
+                    last: last2,
+                }
+            })
+        },
+        Re::Alt(xs) => {
+            array::fold(xs, { nfa: nfa, nullable: False, first: [], last: [] }, fn(acc, item) {
+                let f2 = compile_re(acc.nfa, item);
+                {
+                    nfa: f2.nfa,
+                    nullable: acc.nullable || f2.nullable,
+                    first: union_sorted_ints(acc.first, f2.first),
+                    last: union_sorted_ints(acc.last, f2.last),
+                }
+            })
+        },
+        Re::Opt(inner) => {
+            let f1 = compile_re(nfa, inner);
+            f1 <~ { nullable: True }
+        },
+        Re::Star(inner) => {
+            let f1 = compile_re(nfa, inner);
+            let edges2 = add_edges_cartesian(f1.nfa.edges, f1.last, f1.first);
+            { nfa: f1.nfa <~ { edges: edges2 }, nullable: True, first: f1.first, last: f1.last }
+        },
+        Re::Plus(inner) => {
+            let f1 = compile_re(nfa, inner);
+            let edges2 = add_edges_cartesian(f1.nfa.edges, f1.last, f1.first);
+            { nfa: f1.nfa <~ { edges: edges2 }, nullable: f1.nullable, first: f1.first, last: f1.last }
+        },
+    }
+};
+
+def build_follow_lists: Fn(Int, Array((Int, Int)), Int, Int, Array(Int), Array(Array(Int))) -> Array(Array(Int)) =
+    fn(num_pos, sorted_edges, ei, cur_p, cur_list, acc) {
+        if cur_p >= num_pos {
+            acc
+        } else {
+            match array::get(sorted_edges, ei) {
+                None => build_follow_lists(num_pos, sorted_edges, ei, cur_p + 1, [], array::push(acc, cur_list)),
+                Some(edge) => {
+                    if edge.0 < cur_p {
+                        build_follow_lists(num_pos, sorted_edges, ei + 1, cur_p, cur_list, acc)
+                    } else if edge.0 == cur_p {
+                        build_follow_lists(num_pos, sorted_edges, ei + 1, cur_p, array::push(cur_list, edge.1), acc)
+                    } else {
+                        build_follow_lists(num_pos, sorted_edges, ei, cur_p + 1, [], array::push(acc, cur_list))
+                    }
+                },
+            }
+        }
+    };
+
+def build_byte_classes_loop: Fn(Array(Int), Int, Int, Array(Int), Array(Int)) -> (Array(Int), Array(Int), Int) =
+    fn(bounds, ci, byte, byte_class, class_rep) {
+        if byte >= 256 {
+            (byte_class, class_rep, ci + 1)
+        } else {
+            let next_bound = match array::get(bounds, ci + 1) {
+                Some(nb) => nb,
+                None => 256,
+            };
+            if byte >= next_bound {
+                let ci2 = ci + 1;
+                build_byte_classes_loop(bounds, ci2, byte, byte_class, array::push(class_rep, byte))
+            } else {
+                build_byte_classes_loop(bounds, ci, byte + 1, array::push(byte_class, ci), class_rep)
+            }
+        }
+    };
+
+def build_byte_classes: Fn(Array(ByteSet)) -> (Array(Int), Array(Int), Int) = fn(all_bs) {
+    let raw_bounds = array::fold(all_bs, [0, 256], fn(acc, bs) {
+        array::fold(bs, acc, fn(acc2, r) {
+            let a1 = array::push(acc2, r.lo);
+            array::push(a1, r.hi + 1)
+        })
+    });
+    let bounds = sort_dedup_ints(raw_bounds);
+    build_byte_classes_loop(bounds, 0, 0, [], [0])
+};
+
+def state_accept_rule: Fn(Array(Int), Array(Int)) -> Int = fn(ps, pos_acc) {
+    array::fold(ps, 0, fn(best, p) {
+        let a = match array::get(pos_acc, p) {
+            Some(v) => v,
+            None => 0,
+        };
+        if a > 0 && (best == 0 || a < best) { a } else { best }
+    })
+};
+
+def active_positions: Fn(Array(Int), Array(Int)) -> Array(Int) = fn(ps, pos_acc) {
+    array::fold(ps, [].ty!(Array(Int)), fn(acc, p) {
+        let a = match array::get(pos_acc, p) {
+            Some(v) => v,
+            None => 0,
+        };
+        if a == 0 { array::push(acc, p) } else { acc }
+    })
+};
+
+def step_class_set: Fn(Array(Int), Array(ByteSet), Array(Array(Int)), Int) -> Array(Int) =
+    fn(active, pos_bs, follow, rep_b) {
+        array::fold(active, [].ty!(Array(Int)), fn(acc, p) {
+            let matches = match array::get(pos_bs, p) {
+                Some(bs) => bs_contains(bs, rep_b),
+                None => False,
+            };
+            if matches {
+                match array::get(follow, p) {
+                    Some(fl) => union_sorted_ints(acc, fl),
+                    None => acc,
+                }
+            } else {
+                acc
+            }
+        })
+    };
+
+type DfaBuild = struct {
+    states: Array(Array(Int)),
+    seen: Dict(Int),
+    trans: Array(Int),
+    accept: Array(Int),
+};
+
+def intern_dfa_state: Fn(DfaBuild, Array(Int), Array(Int)) -> (DfaBuild, Int) = fn(db, ps, pos_acc) {
+    if array::length(ps) == 0 {
+        (db, 0)
+    } else {
+        let key = pos_set_key(ps);
+        match dict::get(db.seen, key) {
+            Some(existing) => (db, existing),
+            None => {
+                let sid = array::length(db.states);
+                let db2 = db <~ {
+                    states: array::push(db.states, ps),
+                    seen: dict::merge(db.seen, dict::from_pairs([(key, sid)])),
+                    accept: array::push(db.accept, state_accept_rule(ps, pos_acc)),
+                };
+                (db2, sid)
+            },
+        }
+    }
+};
+
+def expand_dfa_classes: Fn(DfaBuild, Array(Int), Array(ByteSet), Array(Int), Array(Array(Int)), Array(Int), Int) -> DfaBuild =
+    fn(db, active, pos_bs, pos_acc, follow, class_rep, ci) {
+        match array::get(class_rep, ci) {
+            None => db,
+            Some(rep_b) => {
+                let next_ps = step_class_set(active, pos_bs, follow, rep_b);
+                let res = intern_dfa_state(db, next_ps, pos_acc);
+                let db2 = res.0 <~ { trans: array::push(res.0.trans, res.1) };
+                expand_dfa_classes(db2, active, pos_bs, pos_acc, follow, class_rep, ci + 1)
+            },
+        }
+    };
+
+def expand_dfa_queue: Fn(DfaBuild, Array(ByteSet), Array(Int), Array(Array(Int)), Array(Int), Int) -> DfaBuild =
+    fn(db, pos_bs, pos_acc, follow, class_rep, q_idx) {
+        match array::get(db.states, q_idx) {
+            None => db,
+            Some(ps) => {
+                let active = active_positions(ps, pos_acc);
+                let db2 = expand_dfa_classes(db, active, pos_bs, pos_acc, follow, class_rep, 0);
+                expand_dfa_queue(db2, pos_bs, pos_acc, follow, class_rep, q_idx + 1)
+            },
+        }
+    };
+
+def zeros_array: Fn(Int, Array(Int)) -> Array(Int) = fn(n, acc) {
+    if n <= 0 { acc } else { zeros_array(n - 1, array::push(acc, 0)) }
+};
+
+def update_repr_entry: Fn(Array((Bool, TokenRepr)), Int, TokenRepr) -> Array((Bool, TokenRepr)) =
+    fn(acc, target_kid, inferred) {
+        if target_kid < 0 || target_kid >= array::length(acc) {
+            acc
+        } else {
+            array::fold(array::enumerate(acc), [].ty!(Array((Bool, TokenRepr))), fn(out, pair) {
+                if pair.0 != target_kid {
+                    array::push(out, pair.1)
+                } else {
+                    let prev = pair.1;
+                    let next_r = if !prev.0 {
+                        (True, inferred)
+                    } else if repr_eq(prev.1, inferred) {
+                        prev
+                    } else {
+                        (True, TokenRepr::Dynamic)
+                    };
+                    array::push(out, next_r)
+                }
+            })
+        }
+    };
+
+def merge_kind_reprs: Fn(Int, Array(RuleSpec), Int) -> Array(TokenRepr) = fn(kind_count, rules, error_kind_id) {
+    let init = array::fold(array::enumerate(zeros_array(kind_count, [])), [].ty!(Array((Bool, TokenRepr))), fn(acc, _p) {
+        array::push(acc, (False, TokenRepr::Dynamic))
+    });
+    let merged = array::fold(rules, init, fn(acc, rs) {
+        let inferred = if rs.keep_span { TokenRepr::Dynamic } else { infer_re_repr(rs.pattern) };
+        let acc1 = if rs.skip {
+            acc
+        } else {
+            update_repr_entry(acc, rs.kind_id, inferred)
+        };
+        match rs.action {
+            Action::DecOrPop(alt_kid) => {
+                if rs.skip {
+                    acc1
+                } else {
+                    update_repr_entry(acc1, alt_kid, inferred)
+                }
+            },
+            Action::PopIfLenGe((_, alt_kid)) => {
+                update_repr_entry(acc1, alt_kid, TokenRepr::Dynamic)
+            },
+            _ => acc1,
+        }
+    });
+    let with_err = update_repr_entry(merged, error_kind_id, TokenRepr::Dynamic);
+    array::map(with_err, fn(entry) { entry.1 })
+};
+
+def count_repr_kinds: Fn(Array(TokenRepr)) -> (Int, Int, Int, Int) = fn(reprs) {
+    array::fold(reprs, (0, 0, 0, 0), fn(acc, r) {
+        match r {
+            TokenRepr::Fixed(_) => (acc.0 + 1, acc.1, acc.2, acc.3),
+            TokenRepr::Repeat(_) => (acc.0, acc.1 + 1, acc.2, acc.3),
+            TokenRepr::AffixRepeat(_) => (acc.0, acc.1, acc.2 + 1, acc.3),
+            TokenRepr::Dynamic => (acc.0, acc.1, acc.2, acc.3 + 1),
+        }
+    })
+};
+
+def max_mode_of: Fn(Array(RuleSpec)) -> Int = fn(rules) {
+    let m = array::fold(rules, 0, fn(best, rs) {
+        let b1 = if rs.mode > best { rs.mode } else { best };
+        match rs.action {
+            Action::Switch(tm) => if tm > b1 { tm } else { b1 },
+            Action::Push(tm) => if tm > b1 { tm } else { b1 },
+            Action::PushWithLen((tm, _)) => if tm > b1 { tm } else { b1 },
+            _ => b1,
+        }
+    });
+    m + 1
+};
+
+def build_mode_starts_loop: Fn(DfaBuild, Array(Array(Int)), Array(Int), Int, Array(Int)) -> (DfaBuild, Array(Int)) =
+    fn(db, mode_firsts, pos_acc, m, starts) {
+        match array::get(mode_firsts, m) {
+            None => (db, starts),
+            Some(first_ps) => {
+                let res = intern_dfa_state(db, first_ps, pos_acc);
+                build_mode_starts_loop(res.0, mode_firsts, pos_acc, m + 1, array::push(starts, res.1))
+            },
+        }
+    };
+
+def init_mode_firsts: Fn(Int, Array(Array(Int))) -> Array(Array(Int)) = fn(n, acc) {
+    if n <= 0 { acc } else { init_mode_firsts(n - 1, array::push(acc, [].ty!(Array(Int)))) }
+};
+
+def update_mode_first: Fn(Array(Array(Int)), Int, Array(Int)) -> Array(Array(Int)) = fn(arr, m, add_ps) {
+    array::fold(array::enumerate(arr), [].ty!(Array(Array(Int))), fn(out, pair) {
+        if pair.0 == m {
+            array::push(out, union_sorted_ints(pair.1, add_ps))
+        } else {
+            array::push(out, pair.1)
+        }
+    })
+};
+
+# ============================================================================
+# Type-Safe Lexer, Token Stream, Pull-Based Cursor & Source-Free Reconstruction
+# ============================================================================
+
+type Lexer(K) = struct {
+    table: Bytes,
+    reprs: Array(TokenRepr),
+    kind_from_id: Fn(Int) -> K,
+    error_kind_id: Int,
+    stats: TableStats,
+};
+
+type LexToken(K) = struct {
+    kind: K,
+    kind_id: Int,
+    len: Int,
+    dyn_idx: Int,
+};
+
+type LexStream(K) = struct {
+    tokens: Array(LexToken(K)),
+    dynamic_texts: Array(String),
+};
+
+type Cursor(K) = struct {
+    lexer: Lexer(K),
+    src: String,
+    pos: Int,
+    mode: Int,
+};
+
+def rule: Fn(Int, Re) -> RuleSpec = fn(kind_id, pattern) {
+    { mode: 0, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: Action::Stay }
+};
+
+def rule_in: Fn(Int, Int, Re) -> RuleSpec = fn(mode, kind_id, pattern) {
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: Action::Stay }
+};
+
+def skip_rule: Fn(Int, Re) -> RuleSpec = fn(mode, pattern) {
+    { mode: mode, kind_id: 0, pattern: pattern, skip: True, keep_span: False, action: Action::Stay }
+};
+
+def rule_action: Fn(Int, Int, Re, Action) -> RuleSpec = fn(mode, kind_id, pattern, action) {
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: False, action: action }
+};
+
+def rule_keep: Fn(Int, Int, Re, Action) -> RuleSpec = fn(mode, kind_id, pattern, action) {
+    { mode: mode, kind_id: kind_id, pattern: pattern, skip: False, keep_span: True, action: action }
+};
+
+def skip_action: Fn(Int, Re, Action) -> RuleSpec = fn(mode, pattern, action) {
+    { mode: mode, kind_id: 0, pattern: pattern, skip: True, keep_span: False, action: action }
+};
+
+def repr_dyn_bit: Fn(Array(TokenRepr), Int) -> Int = fn(reprs, kid) {
+    match array::get(reprs, kid) {
+        Some(rp) => if is_repr_dynamic(rp) { 1 } else { 0 },
+        None => 1,
+    }
+};
+
+def encode_rule_action: Fn(Array(TokenRepr), RuleSpec, Int) -> Array(Int) = fn(reprs, rs, err_kid) {
+    let encoded = match rs.action {
+        Action::Stay => (err_kid, 0, 0, 0),
+        Action::Switch(tm) => (err_kid, 1, tm, 0),
+        Action::Push(tm) => (err_kid, 2, tm, 0),
+        Action::Pop => (err_kid, 3, 0, 0),
+        Action::IncParam => (err_kid, 4, 0, 0),
+        Action::DecOrPop(alt_kid) => (alt_kid, 5, 0, 0),
+        Action::PushWithLen((tm, delta)) => (err_kid, 6, tm, delta),
+        Action::PopIfLenGe((delta, alt_kid)) => (alt_kid, 7, 0, delta),
+        Action::PopReplay => (err_kid, 8, 0, 0),
+    };
+    let alt_kid = encoded.0;
+    let op = encoded.1;
+    let arg_mode = encoded.2;
+    let arg_param = encoded.3;
+    let p_dyn = if rs.skip { 0 } else { repr_dyn_bit(reprs, rs.kind_id) };
+    let a_dyn = repr_dyn_bit(reprs, alt_kid);
+    let flags = p_dyn
+        + (if a_dyn != 0 { 2 } else { 0 })
+        + (if rs.skip { 4 } else { 0 })
+        + (if rs.keep_span { 8 } else { 0 });
+    [rs.kind_id, alt_kid, flags, op, arg_mode, arg_param]
+};
+
+def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
+    fn(kind_count, rules, kind_from_id, error_kind_id) {
+        let mode_count = max_mode_of(rules);
+        let reprs = merge_kind_reprs(kind_count, rules, error_kind_id);
+
+        # 1) Compile all rules into Glushkov position-NFA with synthetic accept sentinels
+        let compiled = array::fold(
+            array::enumerate(rules),
+            (
+                { pos_bs: [].ty!(Array(ByteSet)), pos_acc: [].ty!(Array(Int)), edges: [].ty!(Array((Int, Int))) },
+                init_mode_firsts(mode_count, []),
+                [].ty!(Array(Int)),
+            ),
+            fn(acc, pair) {
+                let rule_id = pair.0 + 1;
+                let rs = pair.1;
+                let frag = compile_re(acc.0, rs.pattern);
+                if frag.nullable {
+                    fail!("lexer rule cannot match empty string")
+                } else {
+                    let sentinel = add_pos(frag.nfa, bs_empty(), rule_id);
+                    let edges2 = add_edges_cartesian(sentinel.0.edges, frag.last, [sentinel.1]);
+                    let nfa2 = sentinel.0 <~ { edges: edges2 };
+                    let mf2 = update_mode_first(acc.1, rs.mode, frag.first);
+                    let ra = encode_rule_action(reprs, rs, error_kind_id);
+                    let ra2 = array::fold(ra, acc.2, fn(out, v) { array::push(out, v) });
+                    (nfa2, mf2, ra2)
+                }
+            },
+        );
+
+        let nfa = compiled.0;
+        let mode_firsts = compiled.1;
+        let rule_actions = compiled.2;
+        let num_pos = array::length(nfa.pos_bs);
+        let sorted_edges = sort_dedup_edges(nfa.edges);
+        let follow = build_follow_lists(num_pos, sorted_edges, 0, 0, [], []);
+
+        # 2) Build byte equivalence classes (0..=255 -> 0..num_classes)
+        let cls = build_byte_classes(nfa.pos_bs);
+        let byte_class = cls.0;
+        let class_rep = cls.1;
+        let num_classes = cls.2;
+
+        # 3) Subset construction (state 0 reserved as DEAD)
+        let db0: DfaBuild = {
+            states: [[]],
+            seen: dict::from_pairs([("", 0)]),
+            trans: zeros_array(num_classes, []),
+            accept: [0],
+        };
+        let started = build_mode_starts_loop(db0, mode_firsts, nfa.pos_acc, 0, []);
+        let db_final = expand_dfa_queue(started.0, nfa.pos_bs, nfa.pos_acc, follow, class_rep, 1);
+        let num_states = array::length(db_final.states);
+
+        # 4) Pack into standardized "TLX2" binary jump table
+        let table = pack_dfa_table(
+            started.1,
+            byte_class,
+            num_classes,
+            num_states,
+            db_final.trans,
+            db_final.accept,
+            rule_actions,
+        );
+
+        let rc = count_repr_kinds(reprs);
+        let stats: TableStats = {
+            mode_count: mode_count,
+            num_classes: num_classes,
+            num_states: num_states,
+            rule_count: array::length(rules),
+            fixed_kinds: rc.0,
+            repeat_kinds: rc.1,
+            affix_kinds: rc.2,
+            dynamic_kinds: rc.3,
+        };
+        {
+            table: table,
+            reprs: reprs,
+            kind_from_id: kind_from_id,
+            error_kind_id: error_kind_id,
+            stats: stats,
+        }
+    };
+
+def lex_raw: for(K) Fn(Lexer(K), String) -> (Array((Int, Int)), Array(String)) = fn(lx, src) {
+    dfa_lex_all(lx.table, src, 0, lx.error_kind_id)
+};
+
+def lex_all: for(K) Fn(Lexer(K), String) -> LexStream(K) = fn(lx, src) {
+    let raw = dfa_lex_all(lx.table, src, 0, lx.error_kind_id);
+    let built = array::fold(raw.0, ([].ty!(Array(LexToken(K))), 0), fn(acc, pair) {
+        let kid = pair.0;
+        let tlen = pair.1;
+        let is_dyn = match array::get(lx.reprs, kid) {
+            Some(rp) => is_repr_dynamic(rp),
+            None => True,
+        };
+        let dyn_idx = if is_dyn { acc.1 } else { -1 };
+        let next_dyn = if is_dyn { acc.1 + 1 } else { acc.1 };
+        let tok: LexToken(K) = {
+            kind: (lx.kind_from_id)(kid),
+            kind_id: kid,
+            len: tlen,
+            dyn_idx: dyn_idx,
+        };
+        (array::push(acc.0, tok), next_dyn)
+    });
+    { tokens: built.0, dynamic_texts: raw.1 }
+};
+
+def start: for(K) Fn(Lexer(K), String) -> Cursor(K) = fn(lx, src) {
+    { lexer: lx, src: src, pos: 0, mode: 0 }
+};
+
+def utf8_char_step: Fn(Int, Int) -> Int = fn(lead, rem) {
+    let raw = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 };
+    if raw > rem { rem } else { raw }
+};
+
+def next_in: for(K) Fn(Cursor(K), Int) -> Option((LexToken(K), Option(String), Cursor(K))) = fn(cur, mode) {
+    let total = string::byte_len(cur.src);
+    if cur.pos >= total {
+        None
+    } else {
+        let step = dfa_step(cur.lexer.table, cur.src, cur.pos, mode);
+        let rule_id = step.0;
+        let next_pos = step.1;
+        if rule_id > 0 && next_pos > cur.pos {
+            let tlen = next_pos - cur.pos;
+            # NOTE: Cursor uses the packed table via single-token lex slice fallback only if needed;
+            # extract rule metadata cleanly via lex_raw on the matched span.
+            let slice_opt = string::slice_bytes(cur.src, cur.pos, next_pos);
+            match slice_opt {
+                None => None,
+                Some(seg) => {
+                    let one = dfa_lex_all(cur.lexer.table, seg, mode, cur.lexer.error_kind_id);
+                    match array::get(one.0, 0) {
+                        None => next_in(cur <~ { pos: next_pos }, mode),
+                        Some(pair) => {
+                            let kid = pair.0;
+                            let is_dyn = match array::get(cur.lexer.reprs, kid) {
+                                Some(rp) => is_repr_dynamic(rp),
+                                None => True,
+                            };
+                            let text_opt = if is_dyn { Some(seg) } else { None };
+                            let tok: LexToken(K) = {
+                                kind: (cur.lexer.kind_from_id)(kid),
+                                kind_id: kid,
+                                len: tlen,
+                                dyn_idx: if is_dyn { 0 } else { -1 },
+                            };
+                            Some((tok, text_opt, cur <~ { pos: next_pos }))
+                        },
+                    }
+                },
+            }
+        } else {
+            let lead = string::byte_at(cur.src, cur.pos);
+            let step_len = utf8_char_step(lead, total - cur.pos);
+            let end_pos = cur.pos + step_len;
+            let text_opt = string::slice_bytes(cur.src, cur.pos, end_pos);
+            let kid = cur.lexer.error_kind_id;
+            let tok: LexToken(K) = {
+                kind: (cur.lexer.kind_from_id)(kid),
+                kind_id: kid,
+                len: step_len,
+                dyn_idx: 0,
+            };
+            Some((tok, text_opt, cur <~ { pos: end_pos }))
+        }
+    }
+};
+
+def next: for(K) Fn(Cursor(K)) -> Option((LexToken(K), Option(String), Cursor(K))) = fn(cur) {
+    next_in(cur, cur.mode)
+};
+
+def write_repeat: Fn(fmt::Fmt, String, Int) -> fmt::Fmt = fn(f, unit, count) {
+    if count <= 0 {
+        f
+    } else if count >= 16 {
+        let u2 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), unit), unit));
+        let u4 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), u2), u2));
+        let u8 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), u4), u4));
+        let u16 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), u8), u8));
+        write_repeat(fmt::write_str(f, u16), unit, count - 16)
+    } else if count >= 4 {
+        let u2 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), unit), unit));
+        let u4 = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), u2), u2));
+        write_repeat(fmt::write_str(f, u4), unit, count - 4)
+    } else {
+        write_repeat(fmt::write_str(f, unit), unit, count - 1)
+    }
+};
+
+def reconstruct_token: Fn(Array(TokenRepr), Array(String), Int, Int, Int) -> String =
+    fn(reprs, dynamic_texts, kid, tlen, dyn_idx) {
+        match array::get(reprs, kid) {
+            Some(TokenRepr::Fixed(s)) => s,
+            Some(TokenRepr::Repeat(unit)) => fmt::render(write_repeat(fmt::empty(), unit, tlen)),
+            Some(TokenRepr::AffixRepeat((pre, fill, suf))) => {
+                let fill_n = tlen - string::byte_len(pre) - string::byte_len(suf);
+                let f1 = fmt::write_str(fmt::empty(), pre);
+                let f2 = write_repeat(f1, fill, fill_n);
+                fmt::render(fmt::write_str(f2, suf))
+            },
+            _ => match array::get(dynamic_texts, dyn_idx) {
+                Some(s) => s,
+                None => "",
+            },
+        }
+    };
+
+def reconstruct_raw: for(K) Fn(Lexer(K), Array((Int, Int)), Array(String)) -> String =
+    fn(lx, tokens, dynamic_texts) {
+        let res = array::fold(tokens, (fmt::empty(), 0), fn(acc, pair) {
+            let kid = pair.0;
+            let tlen = pair.1;
+            let f = acc.0;
+            let di = acc.1;
+            match array::get(lx.reprs, kid) {
+                Some(TokenRepr::Fixed(s)) => (fmt::write_str(f, s), di),
+                Some(TokenRepr::Repeat(unit)) => (write_repeat(f, unit, tlen), di),
+                Some(TokenRepr::AffixRepeat((pre, fill, suf))) => {
+                    let fill_n = tlen - string::byte_len(pre) - string::byte_len(suf);
+                    let f1 = fmt::write_str(f, pre);
+                    let f2 = write_repeat(f1, fill, fill_n);
+                    let f3 = fmt::write_str(f2, suf);
+                    (f3, di)
+                },
+                _ => match array::get(dynamic_texts, di) {
+                    Some(s) => (fmt::write_str(f, s), di + 1),
+                    None => (f, di + 1),
+                },
+            }
+        });
+        fmt::render(res.0)
+    };
+
+def reconstruct: for(K) Fn(Lexer(K), LexStream(K)) -> String = fn(lx, stream) {
+    let pairs = array::map(stream.tokens, fn(t) { (t.kind_id, t.len) });
+    reconstruct_raw(lx, pairs, stream.dynamic_texts)
+};
+
+def table_bytes: for(K) Fn(Lexer(K)) -> Bytes = fn(lx) {
+    lx.table
+};
+
+pub use self::{
+    ByteRange, ByteSet, Re, TokenRepr, RuleSpec, TableStats,
+    Lexer, LexToken, LexStream, Cursor,
+    bs_empty, bs_single, bs_range, bs_any, bs_union, bs_diff, bs_contains, bs_chars, bs_not_chars,
+    lit, byte, range, chars, not_chars, any, not_bytes, diff, class_of, seq, alt, opt, star, plus,
+    infer_re_repr, repr_eq, is_repr_dynamic,
+    rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile,
+    lex_raw, lex_all, start, next_in, next,
+    reconstruct_token, reconstruct_raw, reconstruct, table_bytes,
+    dfa_step, dfa_lex_all, pack_dfa_table, byte_to_ascii_str,
+};

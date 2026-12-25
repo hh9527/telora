@@ -1,0 +1,764 @@
+//! Zero-`fs` `rowan`-style type-safe CST consumer for Telora `"TLX2" + "TPX1"` frontends.
+//! Built directly on `crate::lexer_rt::DfaTable` and `crate::parser_rt::ParserTable`:
+//! zero callbacks, zero host bridge, zero runtime table compilation, arena-backed nodes.
+use crate::lexer_rt::DfaTable;
+use crate::parser_rt::{self, EV_FINISH, EV_START, ParserTable};
+use std::fmt::Write;
+use std::marker::PhantomData;
+
+/// Self-describing token representation emitted by `std::parser::emit_rust_bindings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticTokenRepr {
+    Fixed(&'static str),
+    Repeat(&'static str),
+    AffixRepeat(&'static str, &'static str, &'static str),
+    Dynamic,
+}
+
+impl StaticTokenRepr {
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, StaticTokenRepr::Dynamic)
+    }
+}
+
+/// Source-free reconstruction of a single token from its inferred representation, byte length,
+/// and optional dynamic slice text.
+pub fn reconstruct_token_text(repr: StaticTokenRepr, byte_len: usize, dyn_text: Option<&str>) -> String {
+    match repr {
+        StaticTokenRepr::Fixed(s) => s.to_owned(),
+        StaticTokenRepr::Repeat(unit) => {
+            if unit.is_empty() || byte_len == 0 {
+                return String::new();
+            }
+            let count = byte_len / unit.len();
+            unit.repeat(count)
+        }
+        StaticTokenRepr::AffixRepeat(pre, fill, suf) => {
+            let mut out = String::with_capacity(byte_len);
+            out.push_str(pre);
+            let fill_bytes = byte_len.saturating_sub(pre.len() + suf.len());
+            if !fill.is_empty() && fill_bytes > 0 {
+                for _ in 0..(fill_bytes / fill.len()) {
+                    out.push_str(fill);
+                }
+            }
+            out.push_str(suf);
+            out
+        }
+        StaticTokenRepr::Dynamic => dyn_text.unwrap_or("").to_owned(),
+    }
+}
+
+/// Generated (or hand-written) schema mapping compact `"TLX2"` / `"TPX1"` numeric IDs to strong
+/// Rust enum types.
+pub trait SyntaxSchema: Copy + 'static {
+    type Token: Copy + Eq + std::fmt::Debug + std::hash::Hash + 'static;
+    type Node: Copy + Eq + std::fmt::Debug + std::hash::Hash + 'static;
+    type Mode: Copy + Eq + std::fmt::Debug + 'static;
+
+    fn token_from_u16(id: u16) -> Option<Self::Token>;
+    fn token_to_u16(tok: Self::Token) -> u16;
+    fn token_name(tok: Self::Token) -> &'static str;
+    fn token_repr(tok: Self::Token) -> StaticTokenRepr;
+    fn error_token() -> Self::Token;
+
+    fn node_from_u16(id: u16) -> Option<Self::Node>;
+    fn node_to_u16(node: Self::Node) -> u16;
+    fn node_name(node: Self::Node) -> &'static str;
+
+    fn mode_to_u8(mode: Self::Mode) -> u8;
+}
+
+/// Zero-overhead typed view over a `CstNodeRef`.
+pub trait AstNode<'a, S: SyntaxSchema>: Sized {
+    fn can_cast(kind: S::Node) -> bool;
+    fn cast(node: CstNodeRef<'a, S>) -> Option<Self>;
+    fn syntax(&self) -> CstNodeRef<'a, S>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedToken<S: SyntaxSchema> {
+    pub kind: S::Token,
+    pub len: u32,
+    pub dyn_idx: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedLexStream<S: SyntaxSchema> {
+    pub tokens: Vec<TypedToken<S>>,
+    pub dynamic_texts: Vec<String>,
+}
+
+impl<S: SyntaxSchema> TypedLexStream<S> {
+    pub fn reconstruct(&self) -> String {
+        let mut out = String::new();
+        for tok in &self.tokens {
+            let repr = S::token_repr(tok.kind);
+            let dyn_text = if tok.dyn_idx >= 0 {
+                self.dynamic_texts.get(tok.dyn_idx as usize).map(String::as_str)
+            } else {
+                None
+            };
+            out.push_str(&reconstruct_token_text(repr, tok.len as usize, dyn_text));
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokenData<S: SyntaxSchema> {
+    kind: S::Token,
+    kind_id: u16,
+    start: u32,
+    end: u32,
+    dyn_idx: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElementData {
+    Node(u32),
+    Token(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NodeData<S: SyntaxSchema> {
+    kind: S::Node,
+    parent: Option<u32>,
+    start: u32,
+    end: u32,
+    children_start: u32,
+    children_end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError<S: SyntaxSchema> {
+    pub tok_pos: u32,
+    pub byte_offset: u32,
+    pub expected: Option<S::Token>,
+    pub raw_expected: i32,
+    pub actual: Option<S::Token>,
+    pub raw_actual: i32,
+}
+
+/// Arena-backed, lossless, source-free Concrete Syntax Tree parameterized by `S: SyntaxSchema`.
+#[derive(Clone, Debug)]
+pub struct CstTree<S: SyntaxSchema> {
+    root: u32,
+    nodes: Vec<NodeData<S>>,
+    children: Vec<ElementData>,
+    tokens: Vec<TokenData<S>>,
+    dynamic_texts: Vec<String>,
+    trivia_flags: Vec<u8>,
+    errors: Vec<ParseError<S>>,
+    _schema: PhantomData<S>,
+}
+
+impl<S: SyntaxSchema> CstTree<S> {
+    pub fn from_parse_output(
+        out: parser_rt::ParseRunOutput,
+        trivia_flags: &[u8],
+        root_fallback: u32,
+    ) -> Result<Self, String> {
+        let mut tokens = Vec::with_capacity(out.tokens.len());
+        let mut byte_off = 0u32;
+        let mut dyn_i = 0i32;
+        for (kid, len) in out.tokens {
+            let kind = S::token_from_u16(kid)
+                .ok_or_else(|| format!("CST: unknown token kind id {kid}"))?;
+            let is_dyn = S::token_repr(kind).is_dynamic();
+            let dyn_idx = if is_dyn {
+                let cur = dyn_i;
+                dyn_i += 1;
+                cur
+            } else {
+                -1
+            };
+            let end = byte_off.saturating_add(len);
+            tokens.push(TokenData {
+                kind,
+                kind_id: kid,
+                start: byte_off,
+                end,
+                dyn_idx,
+            });
+            byte_off = end;
+        }
+
+        let mut nodes: Vec<NodeData<S>> = Vec::new();
+        let mut node_children: Vec<Vec<ElementData>> = Vec::new();
+        let mut stack: Vec<u32> = Vec::new();
+        let mut cur_off = 0u32;
+        let mut root_opt: Option<u32> = None;
+
+        for (ek, payload) in out.events {
+            if ek == EV_START {
+                let nid_u16 = u16::try_from(payload)
+                    .map_err(|_| format!("CST: node kind id overflow {payload}"))?;
+                let kind = S::node_from_u16(nid_u16)
+                    .ok_or_else(|| format!("CST: unknown node kind id {nid_u16}"))?;
+                let parent = stack.last().copied();
+                let idx = nodes.len() as u32;
+                nodes.push(NodeData {
+                    kind,
+                    parent,
+                    start: cur_off,
+                    end: cur_off,
+                    children_start: 0,
+                    children_end: 0,
+                });
+                node_children.push(Vec::new());
+                if let Some(p) = parent {
+                    node_children[p as usize].push(ElementData::Node(idx));
+                } else if root_opt.is_none() {
+                    root_opt = Some(idx);
+                }
+                stack.push(idx);
+            } else if ek == EV_FINISH {
+                if let Some(idx) = stack.pop() {
+                    let cs = &node_children[idx as usize];
+                    let start = cs
+                        .first()
+                        .map(|el| match *el {
+                            ElementData::Node(ni) => nodes[ni as usize].start,
+                            ElementData::Token(ti) => tokens[ti as usize].start,
+                        })
+                        .unwrap_or(nodes[idx as usize].start);
+                    let end = cs
+                        .last()
+                        .map(|el| match *el {
+                            ElementData::Node(ni) => nodes[ni as usize].end,
+                            ElementData::Token(ti) => tokens[ti as usize].end,
+                        })
+                        .unwrap_or(cur_off);
+                    nodes[idx as usize].start = start;
+                    nodes[idx as usize].end = end;
+                }
+            } else {
+                let tidx = payload;
+                if let Some(tk) = tokens.get(tidx as usize) {
+                    cur_off = tk.end;
+                }
+                if let Some(&top) = stack.last() {
+                    node_children[top as usize].push(ElementData::Token(tidx));
+                }
+            }
+        }
+
+        let root = match root_opt {
+            Some(r) => r,
+            None => {
+                let kind = S::node_from_u16(root_fallback as u16)
+                    .ok_or_else(|| format!("CST: unknown fallback root node id {root_fallback}"))?;
+                nodes.push(NodeData {
+                    kind,
+                    parent: None,
+                    start: 0,
+                    end: 0,
+                    children_start: 0,
+                    children_end: 0,
+                });
+                node_children.push(Vec::new());
+                0
+            }
+        };
+
+        // Flatten per-node children vectors into one contiguous arena slice.
+        let total_children: usize = node_children.iter().map(Vec::len).sum();
+        let mut children = Vec::with_capacity(total_children);
+        for (idx, list) in node_children.into_iter().enumerate() {
+            let start = children.len() as u32;
+            children.extend(list);
+            let end = children.len() as u32;
+            nodes[idx].children_start = start;
+            nodes[idx].children_end = end;
+        }
+
+        let errors = out
+            .errors
+            .into_iter()
+            .map(|(tok_pos, raw_expected, raw_actual)| {
+                let byte_offset = tokens
+                    .get(tok_pos as usize)
+                    .map(|t| t.start)
+                    .unwrap_or(byte_off);
+                let expected = if raw_expected >= 0 {
+                    S::token_from_u16(raw_expected as u16)
+                } else {
+                    None
+                };
+                let actual = if raw_actual >= 0 {
+                    S::token_from_u16(raw_actual as u16)
+                } else {
+                    None
+                };
+                ParseError {
+                    tok_pos,
+                    byte_offset,
+                    expected,
+                    raw_expected,
+                    actual,
+                    raw_actual,
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            root,
+            nodes,
+            children,
+            tokens,
+            dynamic_texts: out.dynamic_texts,
+            trivia_flags: trivia_flags.to_vec(),
+            errors,
+            _schema: PhantomData,
+        })
+    }
+
+    pub fn root(&self) -> CstNodeRef<'_, S> {
+        CstNodeRef {
+            tree: self,
+            idx: self.root,
+        }
+    }
+
+    pub fn tokens(&self) -> impl Iterator<Item = CstTokenRef<'_, S>> + '_ {
+        (0..self.tokens.len() as u32).map(|idx| CstTokenRef { tree: self, idx })
+    }
+
+    pub fn errors(&self) -> &[ParseError<S>] {
+        &self.errors
+    }
+
+    pub fn reconstruct(&self) -> String {
+        self.root().text()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        self.render_node(self.root, 0, &mut out);
+        out
+    }
+
+    fn is_trivia_id(&self, kind_id: u16) -> bool {
+        self.trivia_flags
+            .get(kind_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
+    }
+
+    fn render_indent(depth: usize, out: &mut String) {
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    }
+
+    fn render_node(&self, idx: u32, depth: usize, out: &mut String) {
+        let nd = &self.nodes[idx as usize];
+        Self::render_indent(depth, out);
+        let _ = writeln!(out, "{}", S::node_name(nd.kind));
+        let slice = &self.children[nd.children_start as usize..nd.children_end as usize];
+        for el in slice {
+            match *el {
+                ElementData::Node(sub) => self.render_node(sub, depth + 1, out),
+                ElementData::Token(ti) => {
+                    let tk = &self.tokens[ti as usize];
+                    Self::render_indent(depth + 1, out);
+                    let name = S::token_name(tk.kind);
+                    let len = (tk.end - tk.start) as usize;
+                    match S::token_repr(tk.kind) {
+                        StaticTokenRepr::Fixed(_) => {
+                            let _ = writeln!(out, "{name}");
+                        }
+                        StaticTokenRepr::Repeat(_) | StaticTokenRepr::AffixRepeat(_, _, _) => {
+                            let _ = writeln!(out, "{name}({len})");
+                        }
+                        StaticTokenRepr::Dynamic => {
+                            let txt = if tk.dyn_idx >= 0 {
+                                self.dynamic_texts
+                                    .get(tk.dyn_idx as usize)
+                                    .map(String::as_str)
+                                    .unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            let _ = writeln!(out, "{name}(\"{txt}\")");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn token_text(&self, idx: u32) -> String {
+        let tk = &self.tokens[idx as usize];
+        let dyn_text = if tk.dyn_idx >= 0 {
+            self.dynamic_texts
+                .get(tk.dyn_idx as usize)
+                .map(String::as_str)
+        } else {
+            None
+        };
+        reconstruct_token_text(S::token_repr(tk.kind), (tk.end - tk.start) as usize, dyn_text)
+    }
+}
+
+pub struct CstNodeRef<'a, S: SyntaxSchema> {
+    tree: &'a CstTree<S>,
+    idx: u32,
+}
+
+impl<S: SyntaxSchema> Copy for CstNodeRef<'_, S> {}
+impl<S: SyntaxSchema> Clone for CstNodeRef<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, S: SyntaxSchema> CstNodeRef<'a, S> {
+    fn data(self) -> &'a NodeData<S> {
+        &self.tree.nodes[self.idx as usize]
+    }
+
+    pub fn kind(self) -> S::Node {
+        self.data().kind
+    }
+
+    pub fn parent(self) -> Option<CstNodeRef<'a, S>> {
+        self.data().parent.map(|idx| CstNodeRef {
+            tree: self.tree,
+            idx,
+        })
+    }
+
+    pub fn text_range(self) -> (u32, u32) {
+        let d = self.data();
+        (d.start, d.end)
+    }
+
+    pub fn trimmed_range(self) -> (u32, u32) {
+        let mut first: Option<u32> = None;
+        let mut last: Option<u32> = None;
+        for tk in self.all_tokens() {
+            if !tk.is_trivia() {
+                let (s, e) = tk.text_range();
+                if first.is_none() {
+                    first = Some(s);
+                }
+                last = Some(e);
+            }
+        }
+        match (first, last) {
+            (Some(s), Some(e)) => (s, e),
+            _ => self.text_range(),
+        }
+    }
+
+    pub fn text(self) -> String {
+        let mut out = String::new();
+        for tk in self.all_tokens() {
+            out.push_str(&tk.text());
+        }
+        out
+    }
+
+    pub fn children_with_tokens(self) -> impl Iterator<Item = CstElementRef<'a, S>> + 'a {
+        let d = self.data();
+        let slice = &self.tree.children[d.children_start as usize..d.children_end as usize];
+        let tree = self.tree;
+        slice.iter().map(move |el| match *el {
+            ElementData::Node(idx) => CstElementRef::Node(CstNodeRef { tree, idx }),
+            ElementData::Token(idx) => CstElementRef::Token(CstTokenRef { tree, idx }),
+        })
+    }
+
+    pub fn children(self) -> impl Iterator<Item = CstNodeRef<'a, S>> + 'a {
+        self.children_with_tokens().filter_map(|el| match el {
+            CstElementRef::Node(n) => Some(n),
+            CstElementRef::Token(_) => None,
+        })
+    }
+
+    pub fn children_of(self, kind: S::Node) -> impl Iterator<Item = CstNodeRef<'a, S>> + 'a {
+        self.children().filter(move |n| n.kind() == kind)
+    }
+
+    pub fn first_child(self, kind: S::Node) -> Option<CstNodeRef<'a, S>> {
+        self.children_of(kind).next()
+    }
+
+    pub fn tokens(self) -> impl Iterator<Item = CstTokenRef<'a, S>> + 'a {
+        self.children_with_tokens().filter_map(|el| match el {
+            CstElementRef::Token(t) if !t.is_trivia() => Some(t),
+            _ => None,
+        })
+    }
+
+    pub fn first_token(self, kind: S::Token) -> Option<CstTokenRef<'a, S>> {
+        self.tokens().find(|t| t.kind() == kind)
+    }
+
+    pub fn all_tokens(self) -> Vec<CstTokenRef<'a, S>> {
+        let mut out = Vec::new();
+        self.collect_all_tokens(&mut out);
+        out
+    }
+
+    fn collect_all_tokens(self, out: &mut Vec<CstTokenRef<'a, S>>) {
+        for el in self.children_with_tokens() {
+            match el {
+                CstElementRef::Token(t) => out.push(t),
+                CstElementRef::Node(n) => n.collect_all_tokens(out),
+            }
+        }
+    }
+
+    pub fn cast<A: AstNode<'a, S>>(self) -> Option<A> {
+        A::cast(self)
+    }
+
+    pub fn children_as<A: AstNode<'a, S> + 'a>(self) -> impl Iterator<Item = A> + 'a {
+        self.children().filter_map(A::cast)
+    }
+
+    pub fn first_child_as<A: AstNode<'a, S> + 'a>(self) -> Option<A> {
+        self.children_as::<A>().next()
+    }
+}
+
+pub struct CstTokenRef<'a, S: SyntaxSchema> {
+    tree: &'a CstTree<S>,
+    idx: u32,
+}
+
+impl<S: SyntaxSchema> Copy for CstTokenRef<'_, S> {}
+impl<S: SyntaxSchema> Clone for CstTokenRef<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, S: SyntaxSchema> CstTokenRef<'a, S> {
+    fn data(self) -> &'a TokenData<S> {
+        &self.tree.tokens[self.idx as usize]
+    }
+
+    pub fn kind(self) -> S::Token {
+        self.data().kind
+    }
+
+    pub fn is_trivia(self) -> bool {
+        self.tree.is_trivia_id(self.data().kind_id)
+    }
+
+    pub fn text_range(self) -> (u32, u32) {
+        let d = self.data();
+        (d.start, d.end)
+    }
+
+    pub fn text(self) -> String {
+        self.tree.token_text(self.idx)
+    }
+}
+
+pub enum CstElementRef<'a, S: SyntaxSchema> {
+    Node(CstNodeRef<'a, S>),
+    Token(CstTokenRef<'a, S>),
+}
+
+/// Precompiled zero-runtime-compilation frontend holding parsed `"TLX2"` + `"TPX1"` tables.
+#[derive(Clone, Debug)]
+pub struct CompiledFrontend<S: SyntaxSchema> {
+    lexer: DfaTable,
+    parser: ParserTable,
+    _schema: PhantomData<S>,
+}
+
+impl<S: SyntaxSchema> CompiledFrontend<S> {
+    pub fn from_bytes(tlx2: &[u8], tpx1: &[u8]) -> Result<Self, String> {
+        let lexer = DfaTable::parse(tlx2)?;
+        let parser = ParserTable::parse(tpx1)?;
+        Ok(Self {
+            lexer,
+            parser,
+            _schema: PhantomData,
+        })
+    }
+
+    pub fn lexer_table(&self) -> &DfaTable {
+        &self.lexer
+    }
+
+    pub fn parser_table(&self) -> &ParserTable {
+        &self.parser
+    }
+
+    pub fn lex(&self, src: &str, init_mode: S::Mode) -> Result<TypedLexStream<S>, String> {
+        let err_kid = S::token_to_u16(S::error_token());
+        let (raw_toks, dynamic_texts) =
+            self.lexer
+                .lex_all(src, S::mode_to_u8(init_mode) as usize, err_kid);
+        let mut tokens = Vec::with_capacity(raw_toks.len());
+        let mut dyn_i = 0i32;
+        for (kid, len) in raw_toks {
+            let kind = S::token_from_u16(kid)
+                .ok_or_else(|| format!("CST lex: unknown token kind id {kid}"))?;
+            let dyn_idx = if S::token_repr(kind).is_dynamic() {
+                let cur = dyn_i;
+                dyn_i += 1;
+                cur
+            } else {
+                -1
+            };
+            tokens.push(TypedToken { kind, len, dyn_idx });
+        }
+        Ok(TypedLexStream {
+            tokens,
+            dynamic_texts,
+        })
+    }
+
+    pub fn parse(&self, src: &str, init_mode: S::Mode) -> Result<CstTree<S>, String> {
+        let err_kid = S::token_to_u16(S::error_token());
+        let out = parser_rt::parse_source(
+            &self.lexer,
+            &self.parser,
+            src,
+            S::mode_to_u8(init_mode) as usize,
+            err_kid,
+        );
+        CstTree::from_parse_output(out, &self.parser.trivia_flags, self.parser.root_rule)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(u16)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Tok {
+        Let = 0,
+        Ident = 1,
+        Spaces = 2,
+        Error = 3,
+    }
+
+    #[repr(u16)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Nd {
+        Root = 0,
+        Binding = 1,
+    }
+
+    #[repr(u8)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    enum Mode {
+        Normal = 0,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestSchema;
+
+    impl SyntaxSchema for TestSchema {
+        type Token = Tok;
+        type Node = Nd;
+        type Mode = Mode;
+
+        fn token_from_u16(id: u16) -> Option<Tok> {
+            match id {
+                0 => Some(Tok::Let),
+                1 => Some(Tok::Ident),
+                2 => Some(Tok::Spaces),
+                3 => Some(Tok::Error),
+                _ => None,
+            }
+        }
+        fn token_to_u16(tok: Tok) -> u16 {
+            tok as u16
+        }
+        fn token_name(tok: Tok) -> &'static str {
+            match tok {
+                Tok::Let => "Let",
+                Tok::Ident => "Ident",
+                Tok::Spaces => "Spaces",
+                Tok::Error => "Error",
+            }
+        }
+        fn token_repr(tok: Tok) -> StaticTokenRepr {
+            match tok {
+                Tok::Let => StaticTokenRepr::Fixed("let"),
+                Tok::Ident => StaticTokenRepr::Dynamic,
+                Tok::Spaces => StaticTokenRepr::Repeat(" "),
+                Tok::Error => StaticTokenRepr::Dynamic,
+            }
+        }
+        fn error_token() -> Tok {
+            Tok::Error
+        }
+        fn node_from_u16(id: u16) -> Option<Nd> {
+            match id {
+                0 => Some(Nd::Root),
+                1 => Some(Nd::Binding),
+                _ => None,
+            }
+        }
+        fn node_to_u16(node: Nd) -> u16 {
+            node as u16
+        }
+        fn node_name(node: Nd) -> &'static str {
+            match node {
+                Nd::Root => "Root",
+                Nd::Binding => "Binding",
+            }
+        }
+        fn mode_to_u8(mode: Mode) -> u8 {
+            mode as u8
+        }
+    }
+
+    struct BindingNode<'a>(CstNodeRef<'a, TestSchema>);
+    impl<'a> AstNode<'a, TestSchema> for BindingNode<'a> {
+        fn can_cast(kind: Nd) -> bool {
+            kind == Nd::Binding
+        }
+        fn cast(node: CstNodeRef<'a, TestSchema>) -> Option<Self> {
+            Self::can_cast(node.kind()).then_some(Self(node))
+        }
+        fn syntax(&self) -> CstNodeRef<'a, TestSchema> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn arena_cst_tree_roundtrip_and_typed_cast() {
+        let out = parser_rt::ParseRunOutput {
+            events: vec![
+                (0, 0), // Start Root
+                (2, 0), // "  "
+                (0, 1), // Start Binding
+                (2, 1), // "let"
+                (2, 2), // " "
+                (2, 3), // "foo"
+                (1, 0), // Finish Binding
+                (2, 4), // " "
+                (1, 0), // Finish Root
+            ],
+            tokens: vec![(2, 2), (0, 3), (2, 1), (1, 3), (2, 1)],
+            dynamic_texts: vec!["foo".into()],
+            errors: vec![],
+        };
+        let tree = CstTree::<TestSchema>::from_parse_output(out, &[0, 0, 1, 0], 0).unwrap();
+        assert_eq!(tree.reconstruct(), "  let foo ");
+        assert_eq!(tree.root().text_range(), (0, 10));
+        assert_eq!(tree.root().trimmed_range(), (2, 9));
+        let b = tree.root().first_child_as::<BindingNode>().unwrap();
+        assert_eq!(b.syntax().parent().unwrap().kind(), Nd::Root);
+        assert_eq!(b.syntax().first_token(Tok::Ident).unwrap().text(), "foo");
+        assert_eq!(
+            tree.render(),
+            "Root\n  Spaces(2)\n  Binding\n    Let\n    Spaces(1)\n    Ident(\"foo\")\n  Spaces(1)\n"
+        );
+    }
+}

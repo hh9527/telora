@@ -15,6 +15,7 @@ serde_json = "1"
 sha2 = "0.10"
 
 [features]
-default = []
+default = ["fs"]
+fs = []
 # Unsafe experimental surface for handwritten mutable performance oracles only.
 experimental-mut-oracle = []

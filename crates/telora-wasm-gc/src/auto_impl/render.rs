@@ -31,6 +31,11 @@ pub enum MetaExpr {
     DictLit(Vec<(String, MetaExpr)>),
     RecordLit((MetaSym, Vec<(String, MetaExpr)>)),
     RawExprRef(String),
+    Spanned((MetaLoc, Box<MetaExpr>)),
+    Unary((String, Box<MetaExpr>)),
+    Fail((String, Vec<MetaExpr>)),
+    Index((Box<MetaExpr>, Box<MetaExpr>)),
+    TupleProj((Box<MetaExpr>, i64)),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -246,6 +251,18 @@ impl<'a> AliasEnv<'a> {
                 for (_, val) in fields {
                     Self::collect_expr(val, modules, syms);
                 }
+            }
+            MetaExpr::Spanned((_, inner)) | MetaExpr::Unary((_, inner)) | MetaExpr::TupleProj((inner, _)) => {
+                Self::collect_expr(inner, modules, syms);
+            }
+            MetaExpr::Fail((_, subjects)) => {
+                for s in subjects {
+                    Self::collect_expr(s, modules, syms);
+                }
+            }
+            MetaExpr::Index((recv, idx)) => {
+                Self::collect_expr(recv, modules, syms);
+                Self::collect_expr(idx, modules, syms);
             }
         }
     }
@@ -670,6 +687,21 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
             }
         }
         MetaExpr::RawExprRef(raw) => format!("({raw})"),
+        MetaExpr::Spanned((_, inner)) => render_expr(env, inner)?,
+        MetaExpr::Unary((op, inner)) => format!("({op}{})", render_expr(env, inner)?),
+        MetaExpr::Fail((msg, subjects)) => {
+            let mut args = vec![escape_telora_string(msg)];
+            for s in subjects {
+                args.push(render_expr(env, s)?);
+            }
+            format!("fail!({})", args.join(", "))
+        }
+        MetaExpr::Index((recv, idx)) => {
+            format!("({})[{}]", render_expr(env, recv)?, render_expr(env, idx)?)
+        }
+        MetaExpr::TupleProj((recv, idx)) => {
+            format!("({}).{idx}", render_expr(env, recv)?)
+        }
     })
 }
 

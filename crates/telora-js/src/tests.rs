@@ -2104,3 +2104,96 @@ pub def run: Fn(Int) -> (Int, Array(Bool), Int, Result(Int, String), Result(Int,
         ])
     );
 }
+
+#[test]
+fn quote_expressions_and_json_encode_work_in_js() {
+    let source = r#"
+use std::fmt as fmt;
+use std::json as json;
+use std::meta as meta;
+use std::value as value;
+
+pub def answer: String = {
+    let s = "hi";
+    let n = 7;
+    let flag = True;
+    let fld = "amount";
+    let sym: meta::Sym = { module: "std/fmt", name: "Display" };
+    let extra: Array(meta::Expr) = [quote!(100), quote!(200)];
+    let inner = quote!(x);
+    let e_all = quote!({
+        let a = $(inner);
+        let b = $(s);
+        let c = $(n);
+        let d = $(flag);
+        let empty = fmt::empty();
+        let arr = [1, $(...extra)];
+        let neg = -a;
+        let not_d = !d;
+        let elem = arr[0];
+        let tp = (1, 2).0;
+        let fv = a.$(fld);
+        let tm = $(sym)::fmt(a, empty);
+        let mp = { k: 42 };
+        let res = match a {
+            value::Value::Int(i) => i,
+            Some(v) => v,
+            None => 0,
+            _ => fail!("boom", a),
+        };
+        if not_d { neg + elem + tp + fv.x + res } else { 0 }
+    });
+    json::encode(e_all)
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    let encoded = got.as_str().expect("json string");
+    let parsed: serde_json::Value = serde_json::from_str(encoded).expect("valid meta::Expr JSON");
+    assert!(encoded.contains("\"Call\":[{\"SymRef\":[{\"module\":\"std/fmt\",\"name\":\"empty\"},[]]},[]]"), "missing 0-arg fmt::empty() call: {encoded}");
+    assert!(encoded.contains("\"std/value::Value::Int\""), "missing qualified Value::Int ctor: {encoded}");
+    assert!(encoded.contains("\"Some\""), "missing prelude Some ctor: {encoded}");
+    assert!(encoded.contains("\"None\""), "missing prelude None ctor: {encoded}");
+    assert!(encoded.contains("\"Fail\":[\"boom\""), "missing Fail node: {encoded}");
+    assert!(encoded.contains("\"Unary\":[\"-\""), "missing Unary negate: {encoded}");
+    assert!(encoded.contains("\"Unary\":[\"!\""), "missing Unary not: {encoded}");
+    assert!(encoded.contains("\"Index\""), "missing Index: {encoded}");
+    assert!(encoded.contains("\"TupleProj\""), "missing TupleProj: {encoded}");
+    assert!(encoded.contains("\"TraitMethod\""), "missing TraitMethod: {encoded}");
+    assert!(encoded.contains("\"LitInt\":100") && encoded.contains("\"LitInt\":200"), "missing spread items: {encoded}");
+    assert!(parsed.get("Block").is_some(), "expected Block root: {parsed}");
+}
+
+#[test]
+fn self_tail_recursion_runs_in_constant_stack_in_node() {
+    let source = r#"
+use std::array as array;
+
+def sum_down: Fn(Int, Int) -> Int = fn(n, acc) {
+    if n <= 0 { acc } else { sum_down(n - 1, acc + n) }
+};
+
+def gcd: Fn(Int, Int) -> Int = fn(a, b) {
+    if b == 0 { a } else { gcd(b, a % b) }
+};
+
+def build_adders: Fn(Int, Array(Fn(Int) -> Int)) -> Array(Fn(Int) -> Int) = fn(n, acc) {
+    if n <= 0 { acc } else { build_adders(n - 1, array::push(acc, fn(y) { n + y })) }
+};
+
+pub def answer: (Int, Int, Array(Int)) = {
+    let adders = build_adders(5, []);
+    (
+        sum_down(50000, 0),
+        gcd(1071, 462),
+        array::map(adders, fn(f) { f(10) }),
+    )
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(
+        got,
+        serde_json::json!([1250025000, 21, [15, 14, 13, 12, 11]])
+    );
+}

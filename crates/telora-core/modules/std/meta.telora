@@ -137,6 +137,11 @@ type Expr = enum {
     DictLit(Array((String, Expr))),
     RecordLit((Sym, Array((String, Expr)))),
     RawExprRef(String),
+    Spanned((Loc, Expr)),
+    Unary((String, Expr)),
+    Fail((String, Array(Expr))),
+    Index((Expr, Expr)),
+    TupleProj((Expr, Int)),
 };
 
 type ImplMethod = struct {
@@ -269,6 +274,39 @@ type StagedCallOutput = struct {
     plan: Value,
 };
 
+type DefDecl = struct {
+    name: String,
+    is_pub: Bool,
+    type_params: Array(String),
+    ty: Option(TypeRef),
+    body: Expr,
+    loc: Option(Loc),
+};
+
+type InherentImplDecl = struct {
+    target: TypeRef,
+    type_params: Array(String),
+    bounds: Array(ImplBound),
+    methods: Array(InherentMethod),
+    loc: Option(Loc),
+};
+
+type TraitImplDecl = struct {
+    trait_sym: Sym,
+    target: TypeRef,
+    type_params: Array(String),
+    bounds: Array(ImplBound),
+    methods: Array(ImplMethod),
+    loc: Option(Loc),
+};
+
+type Module = struct {
+    types: Array(TypeDecl),
+    defs: Array(DefDecl),
+    inherent_impls: Array(InherentImplDecl),
+    trait_impls: Array(TraitImplDecl),
+};
+
 def auto_impl: Fn(String) -> Unit = fn(_entry) { () };
 def auto_inherent: Fn(String) -> Unit = fn(_entry) { () };
 def auto_impl_params: Fn(ParamMode) -> Unit = fn(_mode) { () };
@@ -317,6 +355,10 @@ pub use self::{
     StagedCallArg,
     StagedCallInput,
     StagedCallOutput,
+    DefDecl,
+    InherentImplDecl,
+    TraitImplDecl,
+    Module,
     auto_impl,
     auto_inherent,
     auto_impl_params,

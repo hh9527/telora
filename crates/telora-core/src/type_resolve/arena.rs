@@ -419,8 +419,12 @@ impl Solver<'_> {
                 }
             }
         }
-        for &slot in &self.mir.symbol_types {
+        for (sym_idx, &slot) in self.mir.symbol_types.iter().enumerate() {
             if self.mir.ty_slots[slot.index()] == TypeState::Unknown {
+                let decls = &self.mir.symbols[sym_idx].declarations;
+                if !decls.is_empty() && decls.iter().all(|d| self.administrative[d.index()]) {
+                    continue;
+                }
                 self.mir.type_unknowns.push(slot);
             }
         }

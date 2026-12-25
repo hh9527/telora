@@ -2044,6 +2044,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "telora-compiler-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "telora-core",
+ "telora-js",
+ "telora-sha256",
+ "telora-wasm-gc",
+]
+
+[[package]]
 name = "telora-core"
 version = "0.1.0"
 dependencies = [
