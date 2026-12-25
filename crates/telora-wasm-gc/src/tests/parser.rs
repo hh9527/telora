@@ -1235,3 +1235,183 @@ pub def answer: (
     assert_eq!(f[4], GcValue::Int(2), "sibling `def after = 42;` should survive");
     assert_eq!(js_arr[4], 2);
 }
+
+#[test]
+fn try_and_peek_disambiguation_parity() {
+    // Exercises POP_TRY (op 15) and POP_PEEK (op 16) + WithMode("AfterDot"):
+    //   1) { a: 1 } -> DictExpr vs { a + 1 } -> Block
+    //   2) use std::x; -> UseBinding vs use + 1 -> ExprStmt
+    //   3) x.0.1 + 1.5 -> tuple projections lex 0 and 1 as Int while 1.5 stays Float
+    let s1 = "{ a: 1 }";
+    let s2 = "{ a + 1 }";
+    let s3 = "use std::x;";
+    let s4 = "use + 1";
+    let s5 = "x.0.1 + 1.5";
+    let s6 = "x.foo(1.5)";
+
+    let source = format!(
+        r##"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+def bs_alpha: lex::ByteSet = lex::bs_union(
+    lex::bs_union(lex::bs_range(65, 90), lex::bs_range(97, 122)),
+    lex::bs_single(95),
+);
+def bs_digit: lex::ByteSet = lex::bs_range(48, 57);
+def bs_alnum: lex::ByteSet = lex::bs_union(bs_alpha, bs_digit);
+
+def g: par::CompiledGrammar = par::compile_grammar({{
+    name: "try_peek_test",
+    modes: ["Normal", "AfterDot"],
+    tokens: [
+        "Space", "KwUse", "ColonColon", "Colon", "Semi", "Comma", "Dot", "Plus",
+        "LParen", "RParen", "LBrace", "RBrace", "Ident", "Int", "Float", "Error",
+    ],
+    error_token: "Error",
+    trivia: ["Space"],
+    nodes: [
+        "Root", "ErrorNode", "UseBinding", "Expr", "BinExpr", "DotExpr",
+        "CallExpr", "DictExpr", "Block", "StaticPath",
+    ],
+    root_node: "Root",
+    error_node: "ErrorNode",
+    lex_rules: [
+        par::lex_rule_in("Normal", "Space", lex::plus(lex::byte(32))),
+        par::lex_rule_in("Normal", "KwUse", lex::lit("use")),
+        par::lex_rule_in("Normal", "ColonColon", lex::lit("::")),
+        par::lex_rule_in("Normal", "Colon", lex::lit(":")),
+        par::lex_rule_in("Normal", "Semi", lex::lit(";")),
+        par::lex_rule_in("Normal", "Comma", lex::lit(",")),
+        par::lex_rule_in("Normal", "Dot", lex::lit(".")),
+        par::lex_rule_in("Normal", "Plus", lex::lit("+")),
+        par::lex_rule_in("Normal", "LParen", lex::lit("(")),
+        par::lex_rule_in("Normal", "RParen", lex::lit(")")),
+        par::lex_rule_in("Normal", "LBrace", lex::lit("{{")),
+        par::lex_rule_in("Normal", "RBrace", lex::lit("}}")),
+        par::lex_rule_in("Normal", "Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
+        par::lex_rule_in("Normal", "Float", lex::seq([lex::plus(lex::class_of(bs_digit)), lex::lit("."), lex::plus(lex::class_of(bs_digit))])),
+        par::lex_rule_in("Normal", "Int", lex::plus(lex::class_of(bs_digit))),
+
+        # AfterDot suppresses Float so `x.0.1` lexes `0` and `1` as Int!
+        par::lex_rule_in("AfterDot", "Space", lex::plus(lex::byte(32))),
+        par::lex_rule_in("AfterDot", "KwUse", lex::lit("use")),
+        par::lex_rule_in("AfterDot", "Dot", lex::lit(".")),
+        par::lex_rule_in("AfterDot", "Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
+        par::lex_rule_in("AfterDot", "Int", lex::plus(lex::class_of(bs_digit))),
+    ],
+    parser_rules: [
+        par::n_rule("Root", par::n_many_until(par::n_choice([
+            par::n_try(par::n_ref("UseBinding")),
+            par::n_ref("Expr"),
+        ]), [])),
+        par::n_rule("UseBinding", par::n_seq([
+            par::n_tok("KwUse"),
+            par::n_node("StaticPath", par::n_sep_by(par::n_choice([par::n_tok("Ident"), par::n_tok("KwUse")]), "ColonColon", False)),
+            par::n_tok("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({{
+            atom: par::n_choice([
+                par::n_try(par::n_ref("DictExpr")),
+                par::n_ref("Block"),
+                par::n_tok("Float"),
+                par::n_tok("Int"),
+                par::n_tok("Ident"),
+                par::n_tok("KwUse"),
+            ]),
+            prefix: [],
+            infix: [par::n_infix_left(10, "Plus", "BinExpr")],
+            postfix: [
+                par::n_postfix(28, par::n_delimited("LParen", par::n_sep_by(par::n_ref("Expr"), "Comma", True), "RParen"), "CallExpr"),
+                par::n_postfix(20, par::n_seq([
+                    par::n_tok("Dot"),
+                    par::n_with_mode("AfterDot", par::n_choice([par::n_tok("Int"), par::n_tok("Ident"), par::n_tok("KwUse")])),
+                ]), "DotExpr"),
+            ],
+        }})),
+        par::n_rule("DictExpr", par::n_seq([
+            par::n_peek(par::n_seq([par::n_tok("LBrace"), par::n_tok("Ident"), par::n_tok("Colon")])),
+            par::n_delimited("LBrace", par::n_sep_by(par::n_seq([par::n_tok("Ident"), par::n_expect("Colon"), par::n_ref("Expr")]), "Comma", True), "RBrace"),
+        ])),
+        par::n_rule("Block", par::n_delimited("LBrace", par::n_ref("Expr"), "RBrace")),
+    ],
+}});
+
+def first_kind: Fn(String) -> String = fn(s) {{
+    let t = par::parse_grammar(g, s);
+    match par::nth_child_node(t.root, 0) {{
+        Some(n) => par::node_name(g, n.kind),
+        None => "NONE",
+    }}
+}};
+
+pub def answer: (
+    Bytes,
+    Bytes,
+    Array((Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)))),
+    Array(String),
+    Array(String),
+) = {{
+    let samples = [{s1:?}, {s2:?}, {s3:?}, {s4:?}, {s5:?}, {s6:?}];
+    let outs = array::map(samples, fn(s) {{
+        let o = par::parse_grammar_output(g, s);
+        (o.events, o.tokens, o.dynamic_texts, o.errors)
+    }});
+    let kinds = array::map(samples, fn(s) {{ first_kind(s) }});
+    let recs = array::map(samples, fn(s) {{
+        let t = par::parse_grammar(g, s);
+        par::node_text(t, t.root)
+    }});
+    (par::grammar_tlx2(g), par::grammar_tpx1(g), outs, kinds, recs)
+}};
+"##
+    );
+
+    let samples = [s1, s2, s3, s4, s5, s6];
+    let res = eval_val(&source);
+    let GcValue::Tuple(f) = &res else { panic!("expected tuple, got {res:?}"); };
+    let GcValue::Bytes(lt_bytes) = &f[0] else { panic!("expected TLX2"); };
+    let GcValue::Bytes(pt_bytes) = &f[1] else { panic!("expected TPX1"); };
+    let GcValue::Array(w_outs_raw) = &f[2] else { panic!("expected outs"); };
+    let GcValue::Array(w_kinds) = &f[3] else { panic!("expected kinds"); };
+    let GcValue::Array(w_recs) = &f[4] else { panic!("expected recs"); };
+
+    let rust_lt = DfaTable::parse(lt_bytes).expect("parse TLX2");
+    let rust_pt = ParserTable::parse(pt_bytes).expect("parse TPX1");
+    let js_val = run_js_answer(&source);
+    let js_arr = js_val.as_array().expect("js tuple");
+    let js_outs = js_arr[2].as_array().expect("js outs");
+
+    for (idx, &sample) in samples.iter().enumerate() {
+        let w_out = decode_gc_parse_output(&w_outs_raw[idx]);
+        assert!(w_out.3.is_empty(), "unexpected errors on {sample:?}: {:?}", w_out.3);
+        let r = telora_core::parser_rt::parse_source(&rust_lt, &rust_pt, sample, 0, 15);
+        let r_out = (r.events, r.tokens, r.dynamic_texts, r.errors);
+        let j_out = decode_js_parse_output(&js_outs[idx]);
+        assert_eq!(w_out, r_out, "WasmGC vs Rust mismatch on {sample:?}");
+        assert_eq!(j_out, r_out, "JS vs Rust mismatch on {sample:?}");
+        assert_eq!(w_recs[idx], GcValue::String(sample.into()));
+    }
+
+    // Verify exact disambiguation:
+    //   { a: 1 } -> Expr containing DictExpr
+    //   { a + 1 } -> Expr containing Block
+    //   use std::x; -> UseBinding
+    //   use + 1 -> Expr
+    let k0: Vec<u8> = decode_gc_parse_output(&w_outs_raw[0]).0.iter().filter(|e| e.0 == 0).map(|e| e.1 as u8).collect();
+    let k1: Vec<u8> = decode_gc_parse_output(&w_outs_raw[1]).0.iter().filter(|e| e.0 == 0).map(|e| e.1 as u8).collect();
+    assert!(k0.contains(&7), "expected DictExpr(7) in {k0:?}");
+    assert!(!k0.contains(&8), "unexpected Block(8) in {k0:?}");
+    assert!(k1.contains(&8), "expected Block(8) in {k1:?}");
+    assert!(!k1.contains(&7), "unexpected DictExpr(7) in {k1:?}");
+    assert_eq!(w_kinds[2], GcValue::String("UseBinding".into()));
+    assert_eq!(w_kinds[3], GcValue::String("Expr".into()));
+
+    // Verify x.0.1 lexes 0 and 1 as Int(13) while 1.5 in both s5 and s6 lexes as Float(14)!
+    let t5: Vec<u16> = decode_gc_parse_output(&w_outs_raw[4]).1.iter().map(|t| t.0).collect();
+    assert_eq!(t5.iter().filter(|&&k| k == 13).count(), 2, "expected two Int tokens in x.0.1 + 1.5: {t5:?}");
+    assert_eq!(t5.iter().filter(|&&k| k == 14).count(), 1, "expected one Float token in x.0.1 + 1.5: {t5:?}");
+    let t6: Vec<u16> = decode_gc_parse_output(&w_outs_raw[5]).1.iter().map(|t| t.0).collect();
+    assert_eq!(t6.iter().filter(|&&k| k == 14).count(), 1, "expected Float(14) in x.foo(1.5): {t6:?}");
+}

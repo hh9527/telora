@@ -1176,6 +1176,16 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
           frames.push([15, nd[3], stopOff, stopLen, ci]);
           frames.push([0, nd[3]]);
         }
+      } else if (op === 15) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        frames.push([16, ci]);
+        frames.push([0, nd[3]]);
+      } else if (op === 16) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        frames.push([17, ci]);
+        frames.push([0, nd[3]]);
       } else {
         resOk = false; resComm = false;
       }
@@ -1381,6 +1391,18 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
           else { frames.push([15, childN, stopOff, stopLen, ci]); frames.push([0, childN]); }
         }
       }
+    } else if (tag === 16) {
+      const ci = fr[1]; const cp = cps[ci];
+      if (!resOk) {
+        tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; peekTokPos = -1;
+        resComm = false;
+      }
+      cps.length = ci;
+    } else if (tag === 17) {
+      const ci = fr[1]; const cp = cps[ci];
+      tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; peekTokPos = -1;
+      cps.length = ci;
+      resComm = false;
     }
   }
 

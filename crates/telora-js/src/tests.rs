@@ -2163,3 +2163,37 @@ pub def answer: String = {
     assert!(encoded.contains("\"LitInt\":100") && encoded.contains("\"LitInt\":200"), "missing spread items: {encoded}");
     assert!(parsed.get("Block").is_some(), "expected Block root: {parsed}");
 }
+
+#[test]
+fn self_tail_recursion_runs_in_constant_stack_in_node() {
+    let source = r#"
+use std::array as array;
+
+def sum_down: Fn(Int, Int) -> Int = fn(n, acc) {
+    if n <= 0 { acc } else { sum_down(n - 1, acc + n) }
+};
+
+def gcd: Fn(Int, Int) -> Int = fn(a, b) {
+    if b == 0 { a } else { gcd(b, a % b) }
+};
+
+def build_adders: Fn(Int, Array(Fn(Int) -> Int)) -> Array(Fn(Int) -> Int) = fn(n, acc) {
+    if n <= 0 { acc } else { build_adders(n - 1, array::push(acc, fn(y) { n + y })) }
+};
+
+pub def answer: (Int, Int, Array(Int)) = {
+    let adders = build_adders(5, []);
+    (
+        sum_down(50000, 0),
+        gcd(1071, 462),
+        array::map(adders, fn(f) { f(10) }),
+    )
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(
+        got,
+        serde_json::json!([1250025000, 21, [15, 14, 13, 12, 11]])
+    );
+}

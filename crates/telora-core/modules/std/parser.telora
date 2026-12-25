@@ -47,6 +47,8 @@ type Pat = enum {
     WithMode((Int, Pat)),
     Required(Pat),
     ManyUntil((Pat, Array(Int))),
+    Try(Pat),
+    Peek(Pat),
 };
 
 type RuleDef = struct { rule_id: Int, pat: Pat };
@@ -89,6 +91,8 @@ def recover_until: Fn(Pat, Array(Int)) -> Pat = fn(p, sync) { Pat::RecoverUntil(
 def with_mode: Fn(Int, Pat) -> Pat = fn(mode, p) { Pat::WithMode((mode, p)) };
 def required: Fn(Pat) -> Pat = fn(p) { Pat::Required(p) };
 def many_until: Fn(Pat, Array(Int)) -> Pat = fn(p, stop) { Pat::ManyUntil((p, stop)) };
+def try_pat: Fn(Pat) -> Pat = fn(p) { Pat::Try(p) };
+def peek: Fn(Pat) -> Pat = fn(p) { Pat::Peek(p) };
 def prefix: Fn(Int, Int, Int) -> PrefixRule = fn(bp, op_tok, node_rule) {
     { bp: bp, op_tok: op_tok, node_rule: node_rule }
 };
@@ -144,6 +148,8 @@ def check_pat_refs: Fn(Array(RuleDef), Pat, Array(String)) -> Array(String) = fn
         Pat::WithMode((_, inner)) => check_pat_refs(rules, inner, errs),
         Pat::Required(inner) => check_pat_refs(rules, inner, errs),
         Pat::ManyUntil((inner, _)) => check_pat_refs(rules, inner, errs),
+        Pat::Try(inner) => check_pat_refs(rules, inner, errs),
+        Pat::Peek(inner) => check_pat_refs(rules, inner, errs),
     }
 };
 
@@ -163,6 +169,8 @@ def first_ref_is: Fn(Pat, Int) -> Bool = fn(pat, rid) {
         Pat::WithMode((_, inner)) => first_ref_is(inner, rid),
         Pat::Required(inner) => first_ref_is(inner, rid),
         Pat::ManyUntil((inner, _)) => first_ref_is(inner, rid),
+        Pat::Try(inner) => first_ref_is(inner, rid),
+        Pat::Peek(inner) => first_ref_is(inner, rid),
         _ => False,
     }
 };
@@ -307,6 +315,14 @@ def lower_pat: Fn(BuildBuf, Pat) -> (BuildBuf, Int) = fn(bb, pat) {
             let pool2 = append_ints(sub.0.pool, stop);
             push_node(sub.0 <~ { pool: pool2 }, 14, 0, array::length(stop), sub.1, off)
         },
+        Pat::Try(inner) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 15, 0, 0, sub.1, 0)
+        },
+        Pat::Peek(inner) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 16, 0, 0, sub.1, 0)
+        },
     }
 };
 
@@ -431,6 +447,8 @@ def compute_first_node: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo),
         } else if op == 13 || op == 14 {
             let fi = first_at(firsts, b);
             { toks: fi.toks, nullable: True, opaque: True }
+        } else if op == 15 || op == 16 {
+            first_at(firsts, b)
         } else {
             # op == 12 (WithMode) or unknown: outer lexer mode may differ, never skip
             { toks: [].ty!(Array(Int)), nullable: False, opaque: True }
@@ -1373,6 +1391,8 @@ type NamedPat = enum {
     WithMode((String, NamedPat)),
     Required(NamedPat),
     ManyUntil((NamedPat, Array(String))),
+    Try(NamedPat),
+    Peek(NamedPat),
 };
 
 type NamedRuleDef = struct { name: String, pat: NamedPat };
@@ -1454,6 +1474,8 @@ def n_recover_until: Fn(NamedPat, Array(String)) -> NamedPat = fn(p, sync) { Nam
 def n_with_mode: Fn(String, NamedPat) -> NamedPat = fn(mode, p) { NamedPat::WithMode((mode, p)) };
 def n_required: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Required(p) };
 def n_many_until: Fn(NamedPat, Array(String)) -> NamedPat = fn(p, stop) { NamedPat::ManyUntil((p, stop)) };
+def n_try: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Try(p) };
+def n_peek: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Peek(p) };
 def n_prefix: Fn(Int, String, String) -> NamedPrefixRule = fn(bp, op_tok, node_name) {
     { bp: bp, op_tok: op_tok, node_name: node_name }
 };
@@ -1562,6 +1584,12 @@ def lower_named_pat: Fn(Array(String), Array(String), Array(String), NamedPat) -
             NamedPat::ManyUntil((inner, stop)) => many_until(
                 lower_named_pat(modes, tokens, nodes, inner),
                 array::map(stop, fn(t) { require_name_idx("token", tokens, t) }),
+            ),
+            NamedPat::Try(inner) => try_pat(
+                lower_named_pat(modes, tokens, nodes, inner),
+            ),
+            NamedPat::Peek(inner) => peek(
+                lower_named_pat(modes, tokens, nodes, inner),
             ),
         }
     };
@@ -1800,7 +1828,7 @@ pub use self::{
     NamedAction, NamedLexRule, NamedPrefixRule, NamedInfixRule, NamedPostfixRule,
     NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, CompiledGrammar,
     tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
-    pratt, recover_until, with_mode, required, many_until, prefix, infix_left, infix_right, postfix,
+    pratt, recover_until, with_mode, required, many_until, try_pat, peek, prefix, infix_left, infix_right, postfix,
     define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
     build_tree, parse_tree, is_trivia_kind, token_at, token_text,
     all_token_indices_raw, all_token_indices, node_text, node_trimmed_span,
@@ -1812,7 +1840,7 @@ pub use self::{
     act_push_with_len, act_pop_if_len_ge, act_pop_replay,
     lex_rule, lex_rule_in, lex_rule_action, lex_rule_keep, lex_skip, lex_skip_action,
     n_tok, n_expect, n_ref, n_node, n_seq, n_choice, n_opt, n_many, n_sep_by,
-    n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_prefix, n_infix_left,
+    n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_try, n_peek, n_prefix, n_infix_left,
     n_infix_right, n_postfix, n_rule, compile_grammar,
     try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id,
     token_name, node_name, node_kind_name, tok_kind_name,

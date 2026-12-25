@@ -35,6 +35,19 @@ pub fn format_js_float(f: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct SelfTailTarget {
+    pub sym: SymbolId,
+    pub inst: Option<GenericInstanceId>,
+}
+
+#[derive(Clone)]
+pub struct TcoContext {
+    pub label: String,
+    pub param_vars: Vec<String>,
+    pub calls: BTreeSet<HirId>,
+}
+
 pub struct Emitter<'a> {
     pub mir: &'a Mir,
     pub plan: &'a JsPlan,
@@ -59,6 +72,8 @@ pub struct Emitter<'a> {
     pub next_tmp: u32,
     pub cur_loc: Option<Location>,
     pub pending_fn_name: Option<String>,
+    pub pending_fn_target: Option<SelfTailTarget>,
+    pub tco_ctx: Option<TcoContext>,
 }
 
 fn push_indented(dst: &mut Vec<EmittedLine>, lines: Vec<EmittedLine>) {
@@ -123,6 +138,8 @@ impl<'a> Emitter<'a> {
             next_tmp: 0,
             cur_loc: None,
             pending_fn_name: None,
+            pending_fn_target: None,
+            tco_ctx: None,
         }
     }
 
@@ -168,6 +185,8 @@ impl<'a> Emitter<'a> {
         let saved_local = self.local_instances.clone();
         let saved_loc = self.cur_loc;
         let saved_fn_name = self.pending_fn_name.take();
+        let saved_fn_target = self.pending_fn_target.take();
+        let saved_tco = self.tco_ctx.take();
         self.key = key;
 
         let val_expr = self.emit_expr(key.node)?;
@@ -180,6 +199,8 @@ impl<'a> Emitter<'a> {
         self.local_instances = saved_local;
         self.cur_loc = saved_loc;
         self.pending_fn_name = saved_fn_name;
+        self.pending_fn_target = saved_fn_target;
+        self.tco_ctx = saved_tco;
 
         for line in [
             format!("let {name}_s = 0, {name}_v;"),
@@ -834,11 +855,27 @@ impl<'a> Emitter<'a> {
                     continue;
                 }
                 let body = child(self.mir, bnode, Role::Value)?;
+                let mut is_closure_rhs = body;
+                while matches!(self.mir.hir[is_closure_rhs.index()].kind, HirKind::TypeAscription) {
+                    is_closure_rhs = child(self.mir, is_closure_rhs, Role::Value)?;
+                }
+                let is_closure = matches!(self.mir.hir[is_closure_rhs.index()].kind, HirKind::Closure);
                 for inst in self.selected_local_instances(sym) {
                     let prev_key = self.key;
+                    let saved_fn_name = self.pending_fn_name.take();
+                    let saved_fn_target = self.pending_fn_target.take();
+                    if is_closure {
+                        self.pending_fn_name = Some(self.mir.symbols[sym.index()].name.clone());
+                        self.pending_fn_target = Some(SelfTailTarget {
+                            sym: self.canonical_symbol(sym),
+                            inst: Some(inst),
+                        });
+                    }
                     self.key.instance = Some(inst);
                     let val_res = self.emit_expr(body);
                     self.key = prev_key;
+                    self.pending_fn_name = saved_fn_name;
+                    self.pending_fn_target = saved_fn_target;
                     let val = val_res?;
                     let target = self.local_instances[&inst].clone();
                     self.push(format!("{target} = {val};"));
@@ -887,13 +924,19 @@ impl<'a> Emitter<'a> {
             is_closure_rhs = child(self.mir, is_closure_rhs, Role::Value)?;
         }
         let saved_fn_name = self.pending_fn_name.take();
+        let saved_fn_target = self.pending_fn_target.take();
         if matches!(self.mir.hir[is_closure_rhs.index()].kind, HirKind::Closure)
             && let Some(sym) = self.mir.hir_symbols[node.index()]
         {
             self.pending_fn_name = Some(self.mir.symbols[sym.index()].name.clone());
+            self.pending_fn_target = Some(SelfTailTarget {
+                sym: self.canonical_symbol(sym),
+                inst: self.key.instance,
+            });
         }
         let val_res = self.emit_expr(val_node);
         self.pending_fn_name = saved_fn_name;
+        self.pending_fn_target = saved_fn_target;
         let val = val_res?;
         if let Some(sym) = self.mir.hir_symbols[node.index()] {
             if predeclared.contains(&sym) {
@@ -950,28 +993,151 @@ impl<'a> Emitter<'a> {
         Ok(out)
     }
 
+    fn collect_self_tail_calls(
+        &self,
+        body: HirId,
+        target: SelfTailTarget,
+        arity: usize,
+        output: TypeId,
+    ) -> Result<BTreeSet<HirId>, String> {
+        let mut calls = BTreeSet::new();
+        let mut roots = vec![body];
+        let mut walk = vec![body];
+        while let Some(n) = walk.pop() {
+            if matches!(self.mir.hir[n.index()].kind, HirKind::Closure) {
+                continue;
+            }
+            if matches!(self.mir.hir[n.index()].kind, HirKind::Return) {
+                roots.push(child(self.mir, n, Role::Value)?);
+            }
+            walk.extend(self.mir.hir[n.index()].children.iter().map(|e| e.node));
+        }
+
+        let mut pending = roots;
+        while let Some(n) = pending.pop() {
+            if matches!(self.mir.hir[n.index()].kind, HirKind::Return) {
+                pending.push(child(self.mir, n, Role::Value)?);
+                continue;
+            }
+            if self.mir.value_adjustments[n.index()].is_some() || self.ty(n)? != output {
+                continue;
+            }
+            let roles: &[Role] = match self.mir.hir[n.index()].kind {
+                HirKind::Call => {
+                    if !self.mir.staged_calls.contains_key(&n) {
+                        let callee = child(self.mir, n, Role::Callee)?;
+                        let mut raw_callee = callee;
+                        while matches!(self.mir.hir[raw_callee.index()].kind, HirKind::TypeApply) {
+                            raw_callee = child(self.mir, raw_callee, Role::Callee)?;
+                        }
+                        if self.mir.member_selections[raw_callee.index()].is_none()
+                            && children_with_role(self.mir, n, Role::Argument).len() == arity
+                        {
+                            let is_self = if let Some(ref_inst) = self.key.reference(self.mir, raw_callee) {
+                                target.inst == Some(ref_inst)
+                            } else if matches!(self.mir.hir[raw_callee.index()].kind, HirKind::Variable(_)) {
+                                target.inst.is_none()
+                                    && symbol(self.mir, raw_callee)
+                                        .ok()
+                                        .map(|s| self.canonical_symbol(s))
+                                        == Some(target.sym)
+                            } else {
+                                false
+                            };
+                            if is_self {
+                                calls.insert(n);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                HirKind::Block => &[Role::Result],
+                HirKind::If | HirKind::IfLet => &[Role::Then, Role::Else],
+                HirKind::LetElse => &[Role::Body, Role::Else],
+                HirKind::TypeAscription => &[Role::Value],
+                HirKind::Match => {
+                    let bodies = self.mir.hir[n.index()]
+                        .children
+                        .iter()
+                        .filter(|e| e.role == Role::Arm)
+                        .map(|e| child(self.mir, e.node, Role::Value))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    pending.extend(bodies.into_iter().rev());
+                    continue;
+                }
+                _ => continue,
+            };
+            for role in roles.iter().rev() {
+                pending.push(child(self.mir, n, *role)?);
+            }
+        }
+        Ok(calls)
+    }
+
     fn emit_closure(&mut self, node: HirId) -> Result<String, String> {
         let fn_hint = self.pending_fn_name.take();
+        let fn_target = self.pending_fn_target.take();
         let params = children_with_role(self.mir, node, Role::Parameter);
+        let body = child(self.mir, node, Role::Body)?;
+
+        let tco_calls = if let Some(target) = fn_target
+            && let Ok(sig) = self.effective_ty(node)
+            && let Some(&output) = self.mir.types[sig.index()].arguments.last()
+        {
+            self.collect_self_tail_calls(body, target, params.len(), output)?
+        } else {
+            BTreeSet::new()
+        };
+
         let saved_stmts = std::mem::take(&mut self.stmts);
         let saved_bindings = self.bindings.clone();
         let saved_fn_name = self.pending_fn_name.take();
+        let saved_fn_target = self.pending_fn_target.take();
+        let saved_tco = self.tco_ctx.take();
 
         let mut pnames = Vec::with_capacity(params.len());
+        let mut param_syms = Vec::with_capacity(params.len());
         for pnode in params {
             let sym = self.mir.hir_symbols[pnode.index()]
                 .ok_or("telora-js: closure parameter missing symbol")?;
             let pname = self.fresh("arg");
-            self.bindings.insert(sym, pname.clone());
+            param_syms.push(sym);
             pnames.push(pname);
         }
 
-        let body = child(self.mir, node, Role::Body)?;
+        let use_tco = !tco_calls.is_empty();
+        let tco_lbl = if use_tco {
+            let lbl = self.fresh("tco");
+            self.push(format!("{lbl}: while (true) {{"));
+            // Per-iteration immutable snapshot so nested closures capture the iteration's values.
+            for (sym, pname) in param_syms.iter().zip(pnames.iter()) {
+                let snap = self.fresh("p");
+                self.push(format!("const {snap} = {pname};"));
+                self.bindings.insert(*sym, snap);
+            }
+            self.tco_ctx = Some(TcoContext {
+                label: lbl.clone(),
+                param_vars: pnames.clone(),
+                calls: tco_calls,
+            });
+            Some(lbl)
+        } else {
+            for (sym, pname) in param_syms.iter().zip(pnames.iter()) {
+                self.bindings.insert(*sym, pname.clone());
+            }
+            None
+        };
+
         let ret = self.emit_expr(body)?;
         self.push(format!("return {ret};"));
+        if tco_lbl.is_some() {
+            self.push("}".into());
+        }
         let body_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
         self.bindings = saved_bindings;
         self.pending_fn_name = saved_fn_name;
+        self.pending_fn_target = saved_fn_target;
+        self.tco_ctx = saved_tco;
 
         let fn_var = self.fresh("fn");
         let params_str = pnames.join(", ");
@@ -1181,6 +1347,26 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
+        if let Some((label, param_vars)) = self
+            .tco_ctx
+            .as_ref()
+            .filter(|ctx| ctx.calls.contains(&node))
+            .map(|ctx| (ctx.label.clone(), ctx.param_vars.clone()))
+        {
+            let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+            let mut tmps = Vec::with_capacity(arg_nodes.len());
+            for anode in arg_nodes {
+                let val = self.emit_expr(anode)?;
+                let ta = self.fresh("ta");
+                self.push(format!("const {ta} = {val};"));
+                tmps.push(ta);
+            }
+            for (pvar, ta) in param_vars.iter().zip(tmps.iter()) {
+                self.push(format!("{pvar} = {ta};"));
+            }
+            self.push(format!("continue {label};"));
+            return Ok("undefined".into());
+        }
         let callee_node = child(self.mir, node, Role::Callee)?;
         let mut target = callee_node;
         while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {

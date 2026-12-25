@@ -26,6 +26,8 @@ pub const POP_RECOVER_UNTIL: u8 = 11;
 pub const POP_WITH_MODE: u8 = 12;
 pub const POP_REQUIRED: u8 = 13;
 pub const POP_MANY_UNTIL: u8 = 14;
+pub const POP_TRY: u8 = 15;
+pub const POP_PEEK: u8 = 16;
 
 pub const EV_START: u8 = 0;
 pub const EV_FINISH: u8 = 1;
@@ -643,6 +645,12 @@ enum Frame {
         child_node: u32,
         stop_off: usize,
         stop_len: usize,
+        cp_idx: usize,
+    },
+    Try {
+        cp_idx: usize,
+    },
+    Peek {
         cp_idx: usize,
     },
 }
@@ -1345,6 +1353,30 @@ pub fn parse_source(
                             frames.push(Frame::Enter { node_id: node.b });
                         }
                     }
+                    POP_TRY => {
+                        let cp_idx = cps.len();
+                        cps.push(Cp {
+                            tok_pos,
+                            ev_len: raw_events.len(),
+                            err_len: errors.len(),
+                            committed: false,
+                            extra: 0,
+                        });
+                        frames.push(Frame::Try { cp_idx });
+                        frames.push(Frame::Enter { node_id: node.b });
+                    }
+                    POP_PEEK => {
+                        let cp_idx = cps.len();
+                        cps.push(Cp {
+                            tok_pos,
+                            ev_len: raw_events.len(),
+                            err_len: errors.len(),
+                            committed: false,
+                            extra: 0,
+                        });
+                        frames.push(Frame::Peek { cp_idx });
+                        frames.push(Frame::Enter { node_id: node.b });
+                    }
                     _ => {
                         res_ok = false;
                         res_committed = false;
@@ -1833,6 +1865,26 @@ pub fn parse_source(
                         }
                     }
                 }
+            }
+            Frame::Try { cp_idx } => {
+                if !res_ok {
+                    let cp = cps[cp_idx];
+                    tok_pos = cp.tok_pos;
+                    raw_events.truncate(cp.ev_len);
+                    errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
+                    res_committed = false;
+                }
+                cps.truncate(cp_idx);
+            }
+            Frame::Peek { cp_idx } => {
+                let cp = cps[cp_idx];
+                tok_pos = cp.tok_pos;
+                raw_events.truncate(cp.ev_len);
+                errors.truncate(cp.err_len);
+                peek_tok_pos = usize::MAX;
+                cps.truncate(cp_idx);
+                res_committed = false;
             }
         }
     }

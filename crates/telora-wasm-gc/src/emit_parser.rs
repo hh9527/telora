@@ -1779,8 +1779,8 @@ impl Emitter<'_> {
         ]);
         self.par_read_node(&c, nid, nop, nfl, na, nb, nc);
 
-        // br_table over op 0..=14 (15 cases + default)
-        let n_ops: u32 = 15;
+        // br_table over op 0..=16 (17 cases + default)
+        let n_ops: u32 = 17;
         for _ in 0..(n_ops + 2) {
             self.emit(I::Block(BlockType::Empty));
         }
@@ -2138,14 +2138,26 @@ impl Emitter<'_> {
         self.par_push_cp(&c, c.tok_pos, aux);
         self.par_push_fr(&c, 15, &[nb, nc, na, aux]);
         self.extend([I::LocalGet(nb), I::LocalSet(c.cur_enter), I::End]);
-        self.extend([I::Br(n_ops - 14), I::End]); // exit -> default
+        self.extend([I::Br(n_ops - 14), I::End]); // exit -> op 15
+
+        // op 15: Try
+        self.par_push_cp(&c, zero_l, aux);
+        self.par_push_fr(&c, 16, &[aux]);
+        self.extend([I::LocalGet(nb), I::LocalSet(c.cur_enter)]);
+        self.extend([I::Br(n_ops - 15), I::End]); // exit -> op 16
+
+        // op 16: Peek
+        self.par_push_cp(&c, zero_l, aux);
+        self.par_push_fr(&c, 17, &[aux]);
+        self.extend([I::LocalGet(nb), I::LocalSet(c.cur_enter)]);
+        self.extend([I::Br(n_ops - 16), I::End]); // exit -> default
 
         // default op
         self.extend([
             I::I32Const(0), I::LocalSet(c.res_ok),
             I::I32Const(0), I::LocalSet(c.res_comm),
             I::End, // exit op br_table
-            I::Else, // cur_enter < 0: pop frame and dispatch tags 1..=15 via br_table
+            I::Else, // cur_enter < 0: pop frame and dispatch tags 1..=17 via br_table
             I::LocalGet(c.fr_cnt), I::I32Eqz, I::BrIf(2),
             I::LocalGet(c.fr_cnt), I::I32Const(1), I::I32Sub,
             I::LocalTee(c.fr_cnt),
@@ -2153,7 +2165,7 @@ impl Emitter<'_> {
         ]);
         self.par_read_base_i32(c.fr_buf, fr_base, 0, tag);
 
-        let n_tags: u32 = 15;
+        let n_tags: u32 = 17;
         for _ in 0..(n_tags + 2) {
             self.emit(I::Block(BlockType::Empty));
         }
@@ -2703,7 +2715,30 @@ impl Emitter<'_> {
             I::LocalGet(f1), I::LocalSet(c.cur_enter),
             I::End, I::End, I::End,
         ]);
-        self.extend([I::Br(n_tags - 14), I::End]); // -> default
+        self.extend([I::Br(n_tags - 14), I::End]); // -> tag 16
+
+        // tag 16: Try(cp_idx=f1)
+        self.par_read_base_i32(c.fr_buf, fr_base, 1, f1);
+        self.extend([
+            I::LocalGet(c.res_ok), I::I32Eqz,
+            I::If(BlockType::Empty),
+        ]);
+        self.par_restore_cp(&c, f1);
+        self.extend([
+            I::I32Const(0), I::LocalSet(c.res_comm),
+            I::End,
+            I::LocalGet(f1), I::LocalSet(c.cp_cnt),
+        ]);
+        self.extend([I::Br(n_tags - 15), I::End]); // -> tag 17
+
+        // tag 17: Peek(cp_idx=f1)
+        self.par_read_base_i32(c.fr_buf, fr_base, 1, f1);
+        self.par_restore_cp(&c, f1);
+        self.extend([
+            I::LocalGet(f1), I::LocalSet(c.cp_cnt),
+            I::I32Const(0), I::LocalSet(c.res_comm),
+        ]);
+        self.extend([I::Br(n_tags - 16), I::End]); // -> default
 
         // default tag (no-op)
         self.extend([
