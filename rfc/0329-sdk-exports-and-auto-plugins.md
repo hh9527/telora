@@ -1,6 +1,6 @@
 # RFC 0329：预构建 SDK（`sdk.wasm`）导出固有方法、显式 ABI 函数（`@meta::abi_export`）与 Stage 0 自动派生插件
 
-- 状态：Proposed（待检视确认后实施）
+- 状态：Implemented（2026-12-25）
 - 日期：2026-12-25
 - 分支：`feat/rfc-0329-sdk-exports-and-auto-plugins`
 - 依赖：RFC 0323（`@meta::auto_impl` / `@meta::attr`）、RFC 0326（预构建 `sdk.wasm` 与内存 `SdkHost`）、RFC 0327（固有 `impl` 与统一 `trait` 语法）、RFC 0328（`@meta::auto_inherent`）

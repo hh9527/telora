@@ -96,7 +96,7 @@ JSON 文本（跳过中间 `Value` 构造；`json::stringify(codec::encode(value
 
 ## 编译期元编程与相等性
 
-- `std/meta`：Stage 0 编译期元编程协议（`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn`、`@meta::indexed`）；包含 `InherentMethod`、`AutoInherentOutput`，以及扩展的 `TypeRef`（`SelfType`/`Result`/`Map`/`Dict`/`Record`/`Fn`/`Never`/`Value`）与 `Expr`（`MethodCallGeneric`/`AssocCall`/`RecordUpdate`）。
+- `std/meta`：Stage 0 编译期元编程与预构建 SDK ABI 协议（`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn`、`@meta::indexed`、`@meta::abi_export`、`@meta::abi_import`）；包含 `InherentMethod`、`AutoInherentOutput`，以及扩展的 `TypeRef`（`SelfType`/`Result`/`Map`/`Dict`/`Record`/`Fn`/`Never`/`Value`）与 `Expr`（`MethodCallGeneric`/`AssocCall`/`RecordUpdate`）。
 - `std/build`：封闭构建期计算接口（当前 WasmGC 运行时 `--staged` 暂缓）。
 - `std/eq`：提供相等比较能力；普通代码使用 `==`，两侧须具有同一静态类型。
 

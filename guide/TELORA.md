@@ -811,9 +811,20 @@ trait Entity {
 ```
 - `@meta::type_fn("crate/mod:fn"[, vocab])`：在编译期接收 `TypeData` 与常量值并返回结果类型（可包含内核匿名 `Record`）。
 - `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：在编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（支持本地函数与预构建 `sdk.wasm` 的外部 `sdk_staged_call`）。
+- `@meta::abi_export`：显式标记需跨预构建 `sdk.wasm` RPC 边界导出的顶层 `pub def` 或公开非泛型名义类型的固有 `impl` 成员 `pub def`。参数与返回值需满足可 `codec` 序列化（允许标量、`Bytes`、`Unit`/`Tuple`、`Array`、`Option`、`Result`、`Dict(V)`、`Value` 与递归名义类型，拒绝 `Fn`、类型元数据、`Never` 与非 `String` 键 `Map`）。公开的 `@meta::auto_inherent` / `@meta::auto_impl` trait 宿主也会随 `telora build --sdk` 一并导出并将插件打包到 `telora.sdk.stage0`，供下游脚本与 `telora compile-js` 直接使用：
+
+```telora
+@meta::abi_export
+pub def add_fee: Fn(Int) -> Int = fn(amount) { amount + 15 };
+
+impl Order {
+    @meta::abi_export
+    pub def is_large: Fn(Self) -> Bool = fn(o) { o.amount >= 100 };
+};
+```
 - `@meta::indexed`：允许为名义类型附加零运行期开销的规范化数据索引。
 
-Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325`、`RFC 0326` 和 `RFC 0328`。
+Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325`、`RFC 0326`、`RFC 0328` 和 `RFC 0329`。
 
 JSON/TOML/YAML 文件可以由 `data` 声明挂载。静态阶段只建立 `Value` 接口；类型闭合后、
 初始化前才读取并解析内容。它们不授予程序文件 IO 能力：

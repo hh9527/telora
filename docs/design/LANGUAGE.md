@@ -750,8 +750,8 @@ Type       任意有效 TypeMetadata 值的静态类型
 TypeOf(A)  精确证明某个元数据描述 A
 ```
 
-编译期类型观察与代码生成由 Stage 0 `std/meta` 协议承担：
-`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn` 和 `@meta::indexed`。
+编译期类型观察、代码生成与跨制品 ABI 契约由 `std/meta` 协议承担：
+`@meta::auto_impl`、`@meta::auto_inherent`、`@meta::type_fn`、`@meta::staged_fn`、`@meta::indexed`、`@meta::abi_export` 和 `@meta::abi_import`。
 
 类型构造及其显式元数据投影：
 
@@ -872,6 +872,8 @@ variant 完全相同，也不是同一个类型；alias、`use` 和 `pub use` �
 - `@meta::auto_inherent("crate/mod:fn")`：复用 `trait` 作为 `@meta::attr` 词表宿主（可单独使用或与 `@meta::auto_impl` 共存），根据目标类型结构与元数据在 Pre-Seal 阶段动态生成目标类型自身的固有 `impl[(P: Bound, ...)] Target[(P...)]`；生成结果严格服从 RFC 0327 静态边界（显式 `: TypeScheme`、E0207、package 孤儿原则、重叠一致性、`enum` variant 互斥、无静默劫持歧义、禁止 `native` 成员）。`std::meta` 对应扩展了 `auto_inherent`、`InherentMethod`、`AutoInherentOutput`、`TypeRef`（新增 `SelfType`/`Result`/`Map`/`Dict`/`Record`/`Fn`/`Never`/`Value`）与 `Expr`（新增 `MethodCallGeneric`/`AssocCall`/`RecordUpdate`）。
 - `@meta::type_fn("crate/mod:fn"[, vocab])`：把静态类型与常量数据交给 Stage 0，返回结果类型（支持内核匿名 `Record`）。
 - `@meta::staged_fn("crate/mod:fn", runtime_fn[, vocab])`：编译期计算结果类型并冻结 `plan: Value`，运行期调用 `runtime_fn`（本地函数或预构建 `sdk.wasm` 外部 `sdk_staged_call`）。
+- `@meta::abi_export`：在顶层 `pub def` 或公开非泛型名义类型的固有 `impl` 成员 `pub def` 上显式声明可跨预构建 SDK 边界导出的运行期 ABI 契约；要求非泛型函数且参数与返回值均传递式满足 RPC-safe `codec` 序列化（允许基础标量、`Bytes`、`Unit`/`Tuple`、`Array`、`Option`、`Result`、`Dict(V)`、`Value` 及递归满足条件的名义类型，拒绝 `Fn`、`Type`/`TypeOf`、`Parameter`、`Never`、不透明 `Native` 及非 `String` 键 `Map`）。
+- `@meta::abi_import("sdk:<op_name>")`：由 `telora build --sdk` 在 `telora.sdk.meta` 纯接口头中生成的零源码绑定存根，将下游调用（含方法接收者调用 `x.m(...)` 与一等函数引用 `T::m`）路由到 `sdk.wasm` 对应运行期操作。
 - `@meta::indexed`：允许名义类型携带零运行期开销的规范化数据索引。
 
 ### 7.2 参数化类型族
@@ -1544,7 +1546,8 @@ property 等其他需求根用 node/module 标识且 symbol/name 为 null。ID �
 
 `telora run MODULE` 与 `telora-run app.wasm` 当前执行单次 stdin JSON 请求，使用 WasmGC + Wasmtime（Cranelift JIT + `Collector::Copying`）。
 `telora build MODULE -o FILE` 在输入端归一化源码与静态数据的 EOL 为 LF，编译并原子发布携带 `telora.gc.manifest`、`telora.gc.data`、`telora.gc.build` 自定义段的 WasmGC 制品，不执行初始化。
-`telora build --sdk MODULE -o sdk.wasm` 构建自包含预构建 SDK 制品（额外携带 `telora.sdk.meta` 与 `telora.sdk.stage0`，不包含上游 `.telora` 源码或函数体）。
+`telora build --sdk MODULE -o sdk.wasm` 构建自包含预构建 SDK 制品（额外携带 `telora.sdk.meta` 与 `telora.sdk.stage0`，不包含上游 `.telora` 源码或函数体）：导出公开类型、`@meta::type_fn`、`@meta::staged_fn`、显式标注 `@meta::abi_export` 的顶层函数与固有方法（生成为 `@meta::abi_import` 纯接口存根），以及公开的 `@meta::auto_inherent` / `@meta::auto_impl` trait 宿主（并将其外部 Stage 0 插件编译打包进 `telora.sdk.stage0`）。纯 Stage 0 插件 SDK 也支持在零运行期操作下构建与分发。
+`SdkHost` 与 `telora compile-js` 在加载瞬态脚本时自动使用 `telora.sdk.stage0` 展开 `@meta::auto_inherent` / `@meta::auto_impl`，并保持 SDK 接口模块只读。
 常驻 stdio JSONL 托管由 `telora service-host --artifact app.wasm` 与 `telora sdk-host --sdk sdk.wasm` 提供。
 `--snapshot`、`--staged`、`--serve` 和 `--located-input` 在当前 WasmGC 运行时中暂缓支持。制品格式为实验版本。
 
