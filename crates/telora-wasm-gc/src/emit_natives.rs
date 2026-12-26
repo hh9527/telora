@@ -5,8 +5,10 @@ use crate::{
     host_abi::*,
     plan::{Key, Special},
     types::{
-        TY_ANY_ARR, TY_BOOL, TY_BYTES, TY_FLOAT, TY_FMT, TY_HANDLE, TY_INT, TY_STR, TY_TEST,
-        ref_abstract, ref_concrete,
+        FMT_KIND_CONCAT_HEAD, FMT_KIND_CONCAT_ITEM, FMT_KIND_CONCAT_STR, FMT_KIND_EMPTY,
+        FMT_KIND_FLOAT, FMT_KIND_FMT, FMT_KIND_INT, FMT_KIND_JSON_FLOAT, FMT_KIND_JSON_STR,
+        FMT_KIND_STR, TY_ANY_ARR, TY_BOOL, TY_BYTES, TY_FLOAT, TY_FMT, TY_HANDLE, TY_INT, TY_STR,
+        TY_TEST, ref_abstract, ref_concrete,
     },
 };
 use telora_core::mir::{HirId, TypeConstructor as T, TypeId};
@@ -758,13 +760,20 @@ impl Emitter<'_> {
             I::I32Const(0),
             I::I32Const(0),
             I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::I32Const(FMT_KIND_EMPTY),
             I::StructNew(TY_FMT),
             I::LocalSet(out),
         ]);
         Ok(out)
     }
 
-    pub(crate) fn emit_fmt_append_str(&mut self, node: HirId, prev: u32, s_val: u32) -> Result<u32, String> {
+    pub(crate) fn emit_fmt_append_str(
+        &mut self,
+        node: HirId,
+        prev: u32,
+        s_val: u32,
+        kind: i32,
+    ) -> Result<u32, String> {
         let prev_len = self.local(ValType::I32);
         let b_arr = self.local(ref_concrete(true, TY_BYTES));
         let start = self.local(ValType::I32);
@@ -791,13 +800,20 @@ impl Emitter<'_> {
             I::LocalGet(start),
             I::LocalGet(slen),
             I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::I32Const(kind),
             I::StructNew(TY_FMT),
             I::LocalSet(out),
         ]);
         Ok(out)
     }
 
-    pub(crate) fn emit_fmt_append_bytes(&mut self, node: HirId, prev: u32, bytes_local: u32) -> Result<u32, String> {
+    pub(crate) fn emit_fmt_append_bytes(
+        &mut self,
+        node: HirId,
+        prev: u32,
+        bytes_local: u32,
+        kind: i32,
+    ) -> Result<u32, String> {
         let prev_len = self.local(ValType::I32);
         let blen = self.local(ValType::I32);
         let out = self.local(ref_concrete(true, TY_FMT));
@@ -813,13 +829,20 @@ impl Emitter<'_> {
             I::I32Const(0),
             I::LocalGet(blen),
             I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::I32Const(kind),
             I::StructNew(TY_FMT),
             I::LocalSet(out),
         ]);
         Ok(out)
     }
 
-    pub(crate) fn emit_fmt_append_fmt(&mut self, node: HirId, prev: u32, other: u32) -> Result<u32, String> {
+    pub(crate) fn emit_fmt_append_fmt(
+        &mut self,
+        node: HirId,
+        prev: u32,
+        other: u32,
+        kind: i32,
+    ) -> Result<u32, String> {
         let prev_len = self.local(ValType::I32);
         let other_len = self.local(ValType::I32);
         let out = self.local(ref_concrete(true, TY_FMT));
@@ -836,7 +859,7 @@ impl Emitter<'_> {
             I::I32Const(0),
         ]);
         self.push_local_raw(other);
-        self.extend([I::StructNew(TY_FMT), I::LocalSet(out)]);
+        self.extend([I::I32Const(kind), I::StructNew(TY_FMT), I::LocalSet(out)]);
         Ok(out)
     }
 
@@ -846,7 +869,7 @@ impl Emitter<'_> {
         let output = *args.last().unwrap();
         match name {
             "make_empty" => self.emit_fmt_empty(node),
-            "write_str" => self.emit_fmt_append_str(node, self.param(0), self.param(1)),
+            "write_str" => self.emit_fmt_append_str(node, self.param(0), self.param(1), FMT_KIND_STR),
             "write_int" => {
                 let bytes_l = self.local(ref_concrete(true, TY_BYTES));
                 self.push_local(self.param(1));
@@ -855,10 +878,12 @@ impl Emitter<'_> {
                     I::Call(self.plan.fn_int_to_bytes),
                     I::LocalSet(bytes_l),
                 ]);
-                self.emit_fmt_append_bytes(node, self.param(0), bytes_l)
+                self.emit_fmt_append_bytes(node, self.param(0), bytes_l, FMT_KIND_INT)
             }
             "write_float" | "encode_json_float" => {
-                let json_mode = i32::from(name == "encode_json_float");
+                let is_json = name == "encode_json_float";
+                let json_mode = i32::from(is_json);
+                let kind = if is_json { FMT_KIND_JSON_FLOAT } else { FMT_KIND_FLOAT };
                 let h = self.local(ValType::I32);
                 self.emit(I::Call(IMP_FMT_EMPTY));
                 self.push_local(self.param(1));
@@ -877,15 +902,15 @@ impl Emitter<'_> {
                 self.push_call_loc();
                 self.emit(I::Call(IMP_FMT_RENDER));
                 let fs = self.make_str_from_cast();
-                self.emit_fmt_append_str(node, self.param(0), fs)
+                self.emit_fmt_append_str(node, self.param(0), fs, kind)
             }
             "encode_json_string" => {
                 let bytes_l = self.local(ref_concrete(true, TY_BYTES));
                 self.push_str_slice(self.param(1));
                 self.extend([I::Call(self.plan.fn_fmt_json_escape), I::LocalSet(bytes_l)]);
-                self.emit_fmt_append_bytes(node, self.param(0), bytes_l)
+                self.emit_fmt_append_bytes(node, self.param(0), bytes_l, FMT_KIND_JSON_STR)
             }
-            "write_fmt" => self.emit_fmt_append_fmt(node, self.param(0), self.param(1)),
+            "write_fmt" => self.emit_fmt_append_fmt(node, self.param(0), self.param(1), FMT_KIND_FMT),
             "render" => {
                 let out = self.local(ref_concrete(true, TY_STR));
                 self.push_local_raw(self.param(0));
@@ -895,7 +920,7 @@ impl Emitter<'_> {
             }
             "from_string" => {
                 let empty = self.emit_fmt_empty(node)?;
-                self.emit_fmt_append_str(node, empty, self.param(0))
+                self.emit_fmt_append_str(node, empty, self.param(0), FMT_KIND_STR)
             }
             "from_int" => {
                 let empty = self.emit_fmt_empty(node)?;
@@ -906,7 +931,7 @@ impl Emitter<'_> {
                     I::Call(self.plan.fn_int_to_bytes),
                     I::LocalSet(bytes_l),
                 ]);
-                self.emit_fmt_append_bytes(node, empty, bytes_l)
+                self.emit_fmt_append_bytes(node, empty, bytes_l, FMT_KIND_INT)
             }
             "from_float" => {
                 let empty = self.emit_fmt_empty(node)?;
@@ -922,7 +947,7 @@ impl Emitter<'_> {
                 self.push_call_loc();
                 self.emit(I::Call(IMP_FMT_RENDER));
                 let fs = self.make_str_from_cast();
-                self.emit_fmt_append_str(node, empty, fs)
+                self.emit_fmt_append_str(node, empty, fs, FMT_KIND_FLOAT)
             }
             "concat" => {
                 // Pure-WasmGC concat(strings: Array(String), items: Array(Fmt)) -> Fmt
@@ -986,7 +1011,7 @@ impl Emitter<'_> {
                     I::LocalSet(s0),
                 ]);
                 let empty = self.emit_fmt_empty(node)?;
-                let acc = self.emit_fmt_append_str(node, empty, s0)?;
+                let acc = self.emit_fmt_append_str(node, empty, s0, FMT_KIND_CONCAT_HEAD)?;
 
                 let ci = self.local(ValType::I32);
                 let fi_v = self.local(ref_concrete(true, TY_FMT));
@@ -1009,7 +1034,7 @@ impl Emitter<'_> {
                     I::ArrayGet(f_arr_w),
                     I::LocalSet(fi_v),
                 ]);
-                let acc1 = self.emit_fmt_append_fmt(node, acc, fi_v)?;
+                let acc1 = self.emit_fmt_append_fmt(node, acc, fi_v, FMT_KIND_CONCAT_ITEM)?;
                 self.push_local(s_back);
                 self.extend([
                     I::LocalGet(s_start),
@@ -1020,7 +1045,7 @@ impl Emitter<'_> {
                     I::ArrayGet(s_arr_w),
                     I::LocalSet(si_v),
                 ]);
-                let acc2 = self.emit_fmt_append_str(node, acc1, si_v)?;
+                let acc2 = self.emit_fmt_append_str(node, acc1, si_v, FMT_KIND_CONCAT_STR)?;
                 self.push_local_raw(acc2);
                 self.extend([
                     I::LocalSet(acc),

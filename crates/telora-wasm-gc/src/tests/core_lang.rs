@@ -651,9 +651,10 @@ pub def answer: Bool = {
     let rendered = fmt::render(f1);
     let r7 = string::starts_with(rendered, "5000,4999,") && string::ends_with(rendered, ",2,1,");
     let fa = fmt::write_fmt(fmt::write_str(fmt::empty(), "a="), fmt::from_int(42));
+    let fa2 = fmt::write_fmt(fmt::write_str(fmt::empty(), "a="), fmt::from_int(42));
     let fb = fmt::write_str(fmt::empty(), "a=42");
     let fc = fmt::write_str(fmt::empty(), "a=43");
-    let r8 = (fa == fb) && (fa != fc);
+    let r8 = (fa == fa2) && (fa != fb) && (fmt::render(fa) == fmt::render(fb)) && (fa != fc);
     let esc = fmt::render(fmt::encode_json_string(fmt::empty(), "hi\"\\\n\t\x01"));
     let r9 = esc == "\"hi\\\"\\\\\\n\\t\\u0001\"";
     let cc = fmt::render(fmt::concat(["[", ",", "]"], [fmt::from_int(1), fmt::from_string("x")]));

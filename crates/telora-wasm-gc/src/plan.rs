@@ -219,6 +219,7 @@ pub struct Plan {
     pub fn_fmt_fill: u32,
     pub fn_fmt_render: u32,
     pub fn_fmt_json_escape: u32,
+    pub fn_fmt_eq: u32,
     pub fn_json_parse_val: Option<u32>,
     pub fn_json_parse: Option<u32>,
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
@@ -304,6 +305,7 @@ impl Plan {
             fn_fmt_fill: 0,
             fn_fmt_render: 0,
             fn_fmt_json_escape: 0,
+            fn_fmt_eq: 0,
             fn_json_parse_val: None,
             fn_json_parse: None,
             regex_dfas: Vec::new(),
@@ -1081,7 +1083,8 @@ impl Plan {
         plan.fn_fmt_fill = helper_base + 6;
         plan.fn_fmt_render = helper_base + 7;
         plan.fn_fmt_json_escape = helper_base + 8;
-        let mut next_helper = helper_base + 9;
+        plan.fn_fmt_eq = helper_base + 9;
+        let mut next_helper = helper_base + 10;
 
         let mut has_json_parse = false;
         let mut has_json_stringify = false;

@@ -24,7 +24,17 @@ pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
 pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
 pub const TY_JSON_BUF: u32 = 11; // (struct (mut (ref $Bytes)) (mut i32))
 pub const TY_I32_ARR: u32 = 12; // (array (mut i32))
-pub const TY_FMT: u32 = 13; // (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
+pub const TY_FMT: u32 = 13; // (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt) i32))
+pub const FMT_KIND_EMPTY: i32 = 0;
+pub const FMT_KIND_STR: i32 = 1;
+pub const FMT_KIND_INT: i32 = 2;
+pub const FMT_KIND_FLOAT: i32 = 3;
+pub const FMT_KIND_JSON_FLOAT: i32 = 4;
+pub const FMT_KIND_JSON_STR: i32 = 5;
+pub const FMT_KIND_FMT: i32 = 6;
+pub const FMT_KIND_CONCAT_HEAD: i32 = 7;
+pub const FMT_KIND_CONCAT_ITEM: i32 = 8;
+pub const FMT_KIND_CONCAT_STR: i32 = 9;
 pub const TY_PAR_LEX: u32 = 14; // parser pull-lexer & growable buffer state struct
 pub const REC_BASE: u32 = 15;
 
@@ -1071,7 +1081,7 @@ impl TypeRegistry {
         ]);
         // 12: $I32Arr = (array (mut i32))
         types.ty().array(&StorageType::Val(ValType::I32), true);
-        // 13: $Fmt = (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
+        // 13: $Fmt = (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt) i32))
         types.ty().rec([final_struct(vec![
             f_const(ValType::I64),
             f_const(ValType::I32),
@@ -1080,6 +1090,7 @@ impl TypeRegistry {
             f_const(ValType::I32),
             f_const(ValType::I32),
             f_const(ref_concrete(true, TY_FMT)),
+            f_const(ValType::I32),
         ])]);
         // 14: $ParLex = pull-lexer & token/snap/dyn buffer state (32 fields, indices 0..=31)
         types.ty().struct_([

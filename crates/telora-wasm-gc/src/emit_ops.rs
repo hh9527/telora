@@ -444,31 +444,12 @@ impl Emitter<'_> {
                 return Ok(());
             }
             T::Native(id) if (id.module, id.slot) == (20, 1) => {
-                // Fast length check, then pure-WasmGC render & byte compare.
-                let sa = self.local(crate::types::ref_concrete(true, crate::types::TY_STR));
-                let sb = self.local(crate::types::ref_concrete(true, crate::types::TY_STR));
+                // Structural equality on pure-WasmGC TY_FMT ropes (zero allocation, zero host crossing).
                 self.extend([
                     I::LocalGet(0),
-                    I::StructGet { struct_type_index: crate::types::TY_FMT, field_index: 1 },
                     I::LocalGet(1),
-                    I::StructGet { struct_type_index: crate::types::TY_FMT, field_index: 1 },
-                    I::I32Ne,
-                    I::If(BlockType::Empty),
-                    I::I32Const(0),
-                    I::Return,
-                    I::End,
-                    I::LocalGet(0),
-                    I::I64Const(0),
-                    I::Call(self.plan.fn_fmt_render),
-                    I::LocalSet(sa),
-                    I::LocalGet(1),
-                    I::I64Const(0),
-                    I::Call(self.plan.fn_fmt_render),
-                    I::LocalSet(sb),
+                    I::Call(self.plan.fn_fmt_eq),
                 ]);
-                self.push_str_slice(sa);
-                self.push_str_slice(sb);
-                self.emit(I::Call(self.plan.fn_bytes_eq));
                 return Ok(());
             }
             T::Native(NativeTypeId::BLAME_ERROR) => {
