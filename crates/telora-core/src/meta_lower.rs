@@ -268,7 +268,8 @@ fn record_sym(
 ) {
     if !sym.module.is_empty() && sym.module != current_module {
         modules.insert(sym.module.clone());
-        syms.insert((sym.module.clone(), sym.name.clone()));
+        let head = sym.name.split("::").next().unwrap_or(&sym.name);
+        syms.insert((sym.module.clone(), head.to_owned()));
     }
 }
 
@@ -592,20 +593,20 @@ impl<'a> MetaLower<'a> {
     }
 
     fn sym_path_node(&mut self, loc: Location, sym: &MetaSym) -> HirId {
-        if sym.module.is_empty() || sym.module == self.current_module_name {
-            return self.node(loc, HirKind::Variable(sym.name.clone()), vec![]);
-        }
-        if let Some(alias) = self
+        let mut parts = sym.name.split("::");
+        let head_name = parts.next().unwrap_or(&sym.name);
+        let mut acc = if sym.module.is_empty() || sym.module == self.current_module_name {
+            self.node(loc, HirKind::Variable(head_name.to_owned()), vec![])
+        } else if let Some(alias) = self
             .sym_aliases
-            .get(&(sym.module.clone(), sym.name.clone()))
+            .get(&(sym.module.clone(), head_name.to_owned()))
             .cloned()
         {
-            return self.node(loc, HirKind::Variable(alias), vec![]);
-        }
-        if let Some(mod_alias) = self.mod_aliases.get(&sym.module).cloned() {
+            self.node(loc, HirKind::Variable(alias), vec![])
+        } else if let Some(mod_alias) = self.mod_aliases.get(&sym.module).cloned() {
             let recv = self.node(loc, HirKind::Variable(mod_alias), vec![]);
-            let name = self.node(loc, HirKind::Name(sym.name.clone()), vec![]);
-            return self.node(
+            let name = self.node(loc, HirKind::Name(head_name.to_owned()), vec![]);
+            self.node(
                 loc,
                 HirKind::Field,
                 vec![
@@ -618,9 +619,28 @@ impl<'a> MetaLower<'a> {
                         node: name,
                     },
                 ],
+            )
+        } else {
+            self.node(loc, HirKind::Variable(head_name.to_owned()), vec![])
+        };
+        for field in parts {
+            let name = self.node(loc, HirKind::Name(field.to_owned()), vec![]);
+            acc = self.node(
+                loc,
+                HirKind::Field,
+                vec![
+                    Edge {
+                        role: Role::Receiver,
+                        node: acc,
+                    },
+                    Edge {
+                        role: Role::Name,
+                        node: name,
+                    },
+                ],
             );
         }
-        self.node(loc, HirKind::Variable(sym.name.clone()), vec![])
+        acc
     }
 
     fn lower_type_term(&mut self, ty: &MetaTypeRef, loc: Location) -> HirId {
@@ -1002,7 +1022,7 @@ impl<'a> MetaLower<'a> {
         let loc = self.resolve_loc(imp.loc.as_ref(), self.zero_loc());
         let name_node = self.node(
             loc,
-            HirKind::Name(format!("\0inherent_impl_{}", loc.start)),
+            HirKind::Name(format!("\0inherent_impl_{}_{}", loc.start, self.mir.hir.len())),
             vec![],
         );
         let mut children = vec![Edge {
@@ -1094,7 +1114,7 @@ impl<'a> MetaLower<'a> {
         let loc = self.resolve_loc(imp.loc.as_ref(), self.zero_loc());
         let name_node = self.node(
             loc,
-            HirKind::Name(format!("\0trait_impl_{}", loc.start)),
+            HirKind::Name(format!("\0trait_impl_{}_{}", loc.start, self.mir.hir.len())),
             vec![],
         );
         let mut children = vec![Edge {
@@ -1830,6 +1850,9 @@ impl<'a> MetaLower<'a> {
     fn lower_match_pattern(&mut self, ctor: &str, bindings: &[String], loc: Location) -> HirId {
         if ctor == "_" && bindings.is_empty() {
             return self.node(loc, HirKind::Wildcard, vec![]);
+        }
+        if bindings.is_empty() && let Ok(v) = ctor.parse::<i64>() {
+            return self.node(loc, HirKind::Int(v), vec![]);
         }
         let parts: Vec<&str> = ctor.split("::").collect();
         let (mut acc, rest_parts) = if parts.len() >= 2 && parts[0].contains('/') {

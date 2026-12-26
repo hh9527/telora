@@ -2611,17 +2611,78 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
     fmt::render(fmt::write_str(ex1, "};\n"))
 };
 
-# Direct JSON-safe MetaModule emitter embedding precompiled TLX2/TPX1 tables via LitBytes.
+# Direct JSON-safe MetaModule emitter embedding precompiled TLX2/TPX1 tables via LitBytes
+# AND the full typed CST frontend (TokenKind, NodeKind, LexMode, *Node wrappers, and accessors).
 def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
     let no_tp = [].ty!(Array(String));
+    let no_strs = [].ty!(Array(String));
+    let no_exprs = [].ty!(Array(meta::Expr));
+    let no_trefs = [].ty!(Array(meta::TypeRef));
+    let no_attrs = [].ty!(Array(meta::AttrInstance));
+    let no_bounds = [].ty!(Array(meta::ImplBound));
+    let no_fields = [].ty!(Array(meta::FieldDecl));
+    let no_variants = [].ty!(Array(meta::VariantDecl));
+    let zero_loc: meta::Loc = { source: "", start: 0, end: 0 };
     let sym_empty: Fn(String, String) -> meta::Sym = fn(m, n) { { module: m, name: n } };
+    let local_ty: Fn(String) -> meta::TypeRef = fn(n) { meta::TypeRef::Named((sym_empty("", n), no_trefs)) };
+    let local_var_expr: Fn(String) -> meta::Expr = fn(n) { meta::Expr::Var(n) };
+    let enum_ctor_expr: Fn(String, String) -> meta::Expr = fn(enum_nm, var_nm) {
+        meta::Expr::FieldAccess((meta::Expr::Var(enum_nm), var_nm))
+    };
+    let int_pat: Fn(Int) -> String = fn(idx) { fmt::render(fmt::write_int(fmt::empty(), idx)) };
+    let join_ns: Fn(String, String) -> String = fn(a, b) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), a), "::"), b))
+    };
+    let node_struct_name: Fn(String) -> String = fn(nm) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), nm), "Node"))
+    };
+
     let t_bytes = meta::TypeRef::Bytes;
     let t_str = meta::TypeRef::String;
     let t_int = meta::TypeRef::Int;
-    let t_str_arr = meta::TypeRef::Array(t_str);
-    let t_grammar = meta::TypeRef::Named((sym_empty("std/parser", "CompiledGrammar"), [].ty!(Array(meta::TypeRef))));
-    let t_tree = meta::TypeRef::Named((sym_empty("std/parser", "CstTree"), [].ty!(Array(meta::TypeRef))));
-    let t_sn = meta::TypeRef::Named((sym_empty("std/parser", "SyntaxNode"), [].ty!(Array(meta::TypeRef))));
+    let t_bool = meta::TypeRef::Bool;
+    let t_span = meta::TypeRef::Tuple([t_int, t_int]);
+    let t_grammar = meta::TypeRef::Named((sym_empty("std/parser", "CompiledGrammar"), no_trefs));
+    let t_tree = meta::TypeRef::Named((sym_empty("std/parser", "CstTree"), no_trefs));
+    let t_sn = meta::TypeRef::Named((sym_empty("std/parser", "SyntaxNode"), no_trefs));
+    let t_st = meta::TypeRef::Named((sym_empty("std/parser", "SyntaxToken"), no_trefs));
+    let t_tok_kind = local_ty("TokenKind");
+    let t_node_kind = local_ty("NodeKind");
+    let t_lex_mode = local_ty("LexMode");
+
+    let mk_unit_enum: Fn(String, Array(String)) -> meta::TypeDecl = fn(en_name, names) {
+        {
+            sym: sym_empty("", en_name),
+            kind: meta::TypeKind::Enum,
+            type_params: no_tp,
+            fields: no_fields,
+            variants: array::map(names, fn(nm) {
+                { name: nm, payload: None, attrs: no_attrs, loc: zero_loc }
+            }),
+            attrs: no_attrs,
+            loc: zero_loc,
+        }
+    };
+    let mk_node_struct: Fn(String) -> meta::TypeDecl = fn(nm) {
+        {
+            sym: sym_empty("", node_struct_name(nm)),
+            kind: meta::TypeKind::Struct,
+            type_params: no_tp,
+            fields: [{ name: "syntax", ty: t_sn, attrs: no_attrs, loc: zero_loc }],
+            variants: no_variants,
+            attrs: no_attrs,
+            loc: zero_loc,
+        }
+    };
+    let base_types = [
+        mk_unit_enum("TokenKind", g.tokens),
+        mk_unit_enum("NodeKind", g.nodes),
+        mk_unit_enum("LexMode", g.modes),
+    ];
+    let all_types = array::fold(g.nodes, base_types, fn(acc, nm) {
+        array::push(acc, mk_node_struct(nm))
+    });
+
     let repr_exprs = array::map(array::enumerate(g.tokens), fn(p) {
         let rp = match array::get(g.lexer.reprs, p.0) {
             Some(r) => r,
@@ -2634,7 +2695,7 @@ def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
                 sym_empty("std/lexer", "TokenRepr::AffixRepeat"),
                 [meta::Expr::TupleLit([meta::Expr::LitString(pre), meta::Expr::LitString(fill), meta::Expr::LitString(suf)])],
             )),
-            lex::TokenRepr::Dynamic => meta::Expr::SymRef((sym_empty("std/lexer", "TokenRepr::Dynamic"), [].ty!(Array(meta::Expr)))),
+            lex::TokenRepr::Dynamic => meta::Expr::SymRef((sym_empty("std/lexer", "TokenRepr::Dynamic"), no_exprs)),
         }
     });
     let str_arr = fn(xs) { meta::Expr::ArrayLit(array::map(xs, fn(s) { meta::Expr::LitString(s) })) };
@@ -2650,43 +2711,310 @@ def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
             ("error_node", meta::Expr::LitString(g.error_node)),
             ("error_token", meta::Expr::LitString(g.error_token)),
             ("reprs", meta::Expr::ArrayLit(repr_exprs)),
-            ("tlx2_table", meta::Expr::Var("TLX2_TABLE")),
-            ("tpx1_table", meta::Expr::Var("TPX1_TABLE")),
+            ("tlx2_table", local_var_expr("TLX2_TABLE")),
+            ("tpx1_table", local_var_expr("TPX1_TABLE")),
         ],
     ));
-    let _ = t_int;
-    let _ = t_str_arr;
+
+    let tk_from_arms = array::push(
+        array::map(array::enumerate(g.tokens), fn(p) {
+            (int_pat(p.0), no_strs, meta::Expr::Call((local_var_expr("Some"), [enum_ctor_expr("TokenKind", p.1)])))
+        }),
+        ("_", no_strs, local_var_expr("None")),
+    );
+    let tk_to_arms = array::map(array::enumerate(g.tokens), fn(p) {
+        (join_ns("TokenKind", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+    let nk_from_arms = array::push(
+        array::map(array::enumerate(g.nodes), fn(p) {
+            (int_pat(p.0), no_strs, meta::Expr::Call((local_var_expr("Some"), [enum_ctor_expr("NodeKind", p.1)])))
+        }),
+        ("_", no_strs, local_var_expr("None")),
+    );
+    let nk_to_arms = array::map(array::enumerate(g.nodes), fn(p) {
+        (join_ns("NodeKind", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+    let lm_to_arms = array::map(array::enumerate(g.modes), fn(p) {
+        (join_ns("LexMode", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+
+    let root_st = node_struct_name(g.root_node);
+    let t_root_st = local_ty(root_st);
+
+    let defs = [
+        { name: "TLX2_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tlx2_hex(g)), loc: None },
+        { name: "TPX1_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tpx1_hex(g)), loc: None },
+        {
+            name: "token_from_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_int], meta::TypeRef::Option(t_tok_kind)))),
+            body: meta::Expr::Lambda((["id"], meta::Expr::Match((local_var_expr("id"), tk_from_arms)))),
+            loc: None,
+        },
+        {
+            name: "token_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_tok_kind], t_int))),
+            body: meta::Expr::Lambda((["k"], meta::Expr::Match((local_var_expr("k"), tk_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "token_kind_of",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_st], meta::TypeRef::Option(t_tok_kind)))),
+            body: meta::Expr::Lambda((["tok"], meta::Expr::Call((local_var_expr("token_from_id"), [meta::Expr::MethodCall((local_var_expr("tok"), "kind", no_exprs))])))),
+            loc: None,
+        },
+        {
+            name: "node_from_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_int], meta::TypeRef::Option(t_node_kind)))),
+            body: meta::Expr::Lambda((["id"], meta::Expr::Match((local_var_expr("id"), nk_from_arms)))),
+            loc: None,
+        },
+        {
+            name: "node_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_node_kind], t_int))),
+            body: meta::Expr::Lambda((["k"], meta::Expr::Match((local_var_expr("k"), nk_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "node_kind_of",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_sn], meta::TypeRef::Option(t_node_kind)))),
+            body: meta::Expr::Lambda((["sn"], meta::Expr::Call((local_var_expr("node_from_id"), [meta::Expr::MethodCall((local_var_expr("sn"), "kind", no_exprs))])))),
+            loc: None,
+        },
+        {
+            name: "mode_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_lex_mode], t_int))),
+            body: meta::Expr::Lambda((["m"], meta::Expr::Match((local_var_expr("m"), lm_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "grammar",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(t_grammar),
+            body: meta::Expr::SymRef((sym_empty("std/parser", "load_grammar"), [spec_expr])),
+            loc: None,
+        },
+        {
+            name: "parse",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], t_tree))),
+            body: meta::Expr::Lambda((["src"], meta::Expr::SymRef((sym_empty("std/parser", "parse_grammar"), [local_var_expr("grammar"), local_var_expr("src")])))),
+            loc: None,
+        },
+        {
+            name: "parse_view",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], t_sn))),
+            body: meta::Expr::Lambda((["src"], meta::Expr::MethodCall((meta::Expr::Call((local_var_expr("parse"), [local_var_expr("src")])), "root_view", no_exprs)))),
+            loc: None,
+        },
+        {
+            name: "parse_root",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], meta::TypeRef::Tuple([t_root_st, t_tree])))),
+            body: meta::Expr::Lambda((
+                ["src"],
+                meta::Expr::Block((
+                    [("t", meta::Expr::Call((local_var_expr("parse"), [local_var_expr("src")])))],
+                    meta::Expr::TupleLit([
+                        meta::Expr::RecordLit((
+                            sym_empty("", root_st),
+                            [("syntax", meta::Expr::MethodCall((local_var_expr("t"), "root_view", no_exprs)))],
+                        )),
+                        local_var_expr("t"),
+                    ]),
+                )),
+            )),
+            loc: None,
+        },
+    ];
+
+    let self_syn = meta::Expr::FieldAccess((local_var_expr("self"), "syntax"));
+    let mk_method: Fn(String, meta::TypeRef, meta::Expr) -> meta::InherentMethod = fn(nm, sig, body) {
+        { name: nm, is_pub: True, type_params: no_tp, type_param_bounds: no_bounds, signature: sig, body: body }
+    };
+    let inherent_impls = array::map(array::enumerate(g.nodes), fn(np) {
+        let nid = np.0;
+        let nm = np.1;
+        let st_name = node_struct_name(nm);
+        let t_self = meta::TypeRef::SelfType;
+        let base_methods = [
+            mk_method(
+                "can_cast",
+                meta::TypeRef::Fn(([t_node_kind], t_bool)),
+                meta::Expr::Lambda((
+                    ["k"],
+                    meta::Expr::Binary(("==", meta::Expr::Call((local_var_expr("node_to_id"), [local_var_expr("k")])), meta::Expr::LitInt(nid))),
+                )),
+            ),
+            mk_method(
+                "cast",
+                meta::TypeRef::Fn(([t_sn], meta::TypeRef::Option(t_self))),
+                meta::Expr::Lambda((
+                    ["sn"],
+                    meta::Expr::If((
+                        meta::Expr::Binary(("==", meta::Expr::MethodCall((local_var_expr("sn"), "kind", no_exprs)), meta::Expr::LitInt(nid))),
+                        meta::Expr::Call((
+                            local_var_expr("Some"),
+                            [meta::Expr::RecordLit((sym_empty("", st_name), [("syntax", local_var_expr("sn"))]))],
+                        )),
+                        local_var_expr("None"),
+                    )),
+                )),
+            ),
+            mk_method("syntax", meta::TypeRef::Fn(([t_self], t_sn)), meta::Expr::Lambda((["self"], self_syn))),
+            mk_method(
+                "text",
+                meta::TypeRef::Fn(([t_self], t_str)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "text", no_exprs)))),
+            ),
+            mk_method(
+                "span",
+                meta::TypeRef::Fn(([t_self], t_span)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "span", no_exprs)))),
+            ),
+        ];
+        let slots = find_rule_shape(g.rule_shapes, nm);
+        let init_used = ["can_cast", "cast", "syntax", "text", "span"];
+        let sl_res = array::fold(slots, (base_methods, init_used), fn(sa, sl) {
+            let ms = sa.0;
+            let used = sa.1;
+            if sl.is_token {
+                match find_name_idx(g.tokens, sl.name) {
+                    None => sa,
+                    Some(tid) => {
+                        let base = to_snake_ident(sl.name);
+                        if sl.repeated {
+                            let mn = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_toks"));
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_st))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "tokens_of", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        } else {
+                            let mn_tok = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_tok"));
+                            let mn_txt = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_text"));
+                            let r1 = if array::any(used, fn(u) { u == mn_tok }) {
+                                (ms, used)
+                            } else {
+                                let m = mk_method(
+                                    mn_tok,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_st))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_token", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(ms, m), array::push(used, mn_tok))
+                            };
+                            if array::any(r1.1, fn(u) { u == mn_txt }) {
+                                r1
+                            } else {
+                                let m = mk_method(
+                                    mn_txt,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_str))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_token_text", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(r1.0, m), array::push(r1.1, mn_txt))
+                            }
+                        }
+                    },
+                }
+            } else {
+                match find_name_idx(g.nodes, sl.name) {
+                    None => sa,
+                    Some(cid) => {
+                        let cst = node_struct_name(sl.name);
+                        let t_cst = local_ty(cst);
+                        if sl.repeated {
+                            let mn = plural_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_cst))),
+                                    meta::Expr::Lambda((
+                                        ["self"],
+                                        meta::Expr::SymRef((
+                                            sym_empty("std/array", "map"),
+                                            [
+                                                meta::Expr::MethodCall((self_syn, "children_of", [meta::Expr::LitInt(cid)])),
+                                                meta::Expr::Lambda((
+                                                    ["sub"],
+                                                    meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))])),
+                                                )),
+                                            ],
+                                        )),
+                                    )),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        } else {
+                            let mn = sanitize_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_cst))),
+                                    meta::Expr::Lambda((
+                                        ["self"],
+                                        meta::Expr::Match((
+                                            meta::Expr::MethodCall((self_syn, "child", [meta::Expr::LitInt(cid)])),
+                                            [
+                                                (
+                                                    "Some",
+                                                    ["sub"],
+                                                    meta::Expr::Call((
+                                                        local_var_expr("Some"),
+                                                        [meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))]))],
+                                                    )),
+                                                ),
+                                                ("None", no_strs, local_var_expr("None")),
+                                            ],
+                                        )),
+                                    )),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        }
+                    },
+                }
+            }
+        });
+        {
+            target: local_ty(st_name),
+            type_params: no_tp,
+            bounds: no_bounds,
+            methods: sl_res.0,
+            loc: None,
+        }
+    });
+
     {
-        types: [].ty!(Array(meta::TypeDecl)),
-        defs: [
-            { name: "TLX2_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tlx2_hex(g)), loc: None },
-            { name: "TPX1_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tpx1_hex(g)), loc: None },
-            {
-                name: "grammar",
-                is_pub: True,
-                type_params: no_tp,
-                ty: Some(t_grammar),
-                body: meta::Expr::SymRef((sym_empty("std/parser", "load_grammar"), [spec_expr])),
-                loc: None,
-            },
-            {
-                name: "parse",
-                is_pub: True,
-                type_params: no_tp,
-                ty: Some(meta::TypeRef::Fn(([t_str], t_tree))),
-                body: meta::Expr::Lambda((["src"], meta::Expr::SymRef((sym_empty("std/parser", "parse_grammar"), [meta::Expr::Var("grammar"), meta::Expr::Var("src")])))),
-                loc: None,
-            },
-            {
-                name: "parse_view",
-                is_pub: True,
-                type_params: no_tp,
-                ty: Some(meta::TypeRef::Fn(([t_str], t_sn))),
-                body: meta::Expr::Lambda((["src"], meta::Expr::MethodCall((meta::Expr::Call((meta::Expr::Var("parse"), [meta::Expr::Var("src")])), "root_view", [].ty!(Array(meta::Expr)))))),
-                loc: None,
-            },
-        ],
-        inherent_impls: [].ty!(Array(meta::InherentImplDecl)),
+        types: all_types,
+        defs: defs,
+        inherent_impls: inherent_impls,
         trait_impls: [].ty!(Array(meta::TraitImplDecl)),
     }
 };

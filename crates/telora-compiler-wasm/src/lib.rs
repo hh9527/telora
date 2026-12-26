@@ -177,6 +177,8 @@ struct CompileTeloraReq {
     source: String,
     #[serde(default)]
     export: Option<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +192,8 @@ struct CompileMetaModuleReq {
     meta_module: MetaModule,
     #[serde(default)]
     export: Option<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
 }
 
 fn default_root_module() -> String {
@@ -237,6 +241,7 @@ struct BundledDataMeta {
 fn build_inventory_and_texts(
     sdk: Option<&LoadedSdk>,
     root_module: &str,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> (Vec<ModuleSpec>, BTreeMap<String, String>) {
     let mut inventory = Vec::new();
     let mut texts = BTreeMap::new();
@@ -262,6 +267,16 @@ fn build_inventory_and_texts(
                 implicit_imports: vec!["std/prelude".into()],
             });
             texts.insert(iface.name.clone(), iface.source.clone());
+        }
+    }
+    for name in extra_meta_modules.keys() {
+        if name != root_module && !inventory.iter().any(|m| m.name == *name) {
+            inventory.push(ModuleSpec {
+                native: None,
+                name: name.clone(),
+                kind: ModuleKind::Source,
+                implicit_imports: vec!["std/prelude".into()],
+            });
         }
     }
     inventory.push(ModuleSpec {
@@ -335,6 +350,7 @@ fn resolve_root_mir(
     stage0_cache: &mut Stage0Cache,
     root_module: &str,
     root_input: RootInput<'_>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> Result<(Mir, Stage0Stats), ErrorResponse> {
     if let Err(msg) = check_module_conflict(sdk, root_module) {
         return Err(error_json(msg, vec![]));
@@ -348,6 +364,7 @@ fn resolve_root_mir(
         root_module: String,
         root_source: Option<String>,
         meta_spec: Option<(String, String, &'a MetaModule)>,
+        extra_meta_modules: &'a BTreeMap<String, MetaModule>,
         meta_snippets: Vec<String>,
     }
 
@@ -357,14 +374,28 @@ fn resolve_root_mir(
             expanded: &BTreeSet<(String, String)>,
             cache: &mut Stage0Cache,
         ) -> Mir {
-            let (inventory, mut texts) = build_inventory_and_texts(self.sdk, &self.root_module);
-            let mut mir = if let Some((ref dsl_name, ref dsl_text, meta_mod)) = self.meta_spec {
-                let mut m = module_resolve::resolve_with_meta_root(
+            let (inventory, mut texts) =
+                build_inventory_and_texts(self.sdk, &self.root_module, self.extra_meta_modules);
+            let mut mir = if self.meta_spec.is_some() || !self.extra_meta_modules.is_empty() {
+                let mut meta_map: BTreeMap<String, (String, String, &MetaModule)> = BTreeMap::new();
+                for (name, mm) in self.extra_meta_modules {
+                    meta_map.insert(name.clone(), (format!("{name} (meta)"), String::new(), mm));
+                }
+                if let Some((ref dsl_name, ref dsl_text, meta_mod)) = self.meta_spec {
+                    meta_map.insert(
+                        self.root_module.clone(),
+                        (dsl_name.clone(), dsl_text.clone(), meta_mod),
+                    );
+                } else {
+                    texts.insert(
+                        self.root_module.clone(),
+                        self.root_source.clone().unwrap_or_default(),
+                    );
+                }
+                let mut m = module_resolve::resolve_with_meta_modules(
                     inventory,
-                    &self.root_module,
-                    dsl_name,
-                    dsl_text.clone(),
-                    meta_mod,
+                    &[self.root_module.clone()],
+                    meta_map,
                     |_, name| {
                         texts
                             .get(name)
@@ -372,7 +403,9 @@ fn resolve_root_mir(
                             .ok_or_else(|| format!("missing module {name:?}"))
                     },
                 );
-                if let ModuleTarget::Bound(root_id) = m.roots[0] {
+                if self.meta_spec.is_some()
+                    && let ModuleTarget::Bound(root_id) = m.roots[0]
+                {
                     append_stage0_snippets_to_meta_root(&mut m, root_id, &self.meta_snippets);
                 }
                 m
@@ -446,6 +479,7 @@ fn resolve_root_mir(
             root_module: root_module.to_owned(),
             root_source: Some(source),
             meta_spec: None,
+            extra_meta_modules,
             meta_snippets: Vec::new(),
         },
         RootInput::Meta {
@@ -458,6 +492,7 @@ fn resolve_root_mir(
             root_module: root_module.to_owned(),
             root_source: None,
             meta_spec: Some((dsl_source_name, dsl_source, meta_module)),
+            extra_meta_modules,
             meta_snippets: Vec::new(),
         },
     };
@@ -549,6 +584,7 @@ fn compile_to_js_inner(
     root_module: &str,
     root_input: RootInput<'_>,
     export: Option<&str>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
@@ -556,6 +592,7 @@ fn compile_to_js_inner(
         &mut state.stage0_cache,
         root_module,
         root_input,
+        extra_meta_modules,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -605,6 +642,7 @@ fn compile_to_wasm_inner(
     root_module: &str,
     root_input: RootInput<'_>,
     export: Option<&str>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
@@ -612,6 +650,7 @@ fn compile_to_wasm_inner(
         &mut state.stage0_cache,
         root_module,
         root_input,
+        extra_meta_modules,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -834,6 +873,7 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             &req.root_module,
             RootInput::Telora { source: req.source },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }
@@ -858,6 +898,7 @@ pub extern "C" fn compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
             &req.root_module,
             RootInput::Telora { source: req.source },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }
@@ -886,6 +927,7 @@ pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
                 meta_module: &req.meta_module,
             },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }
@@ -914,6 +956,7 @@ pub extern "C" fn compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32
                 meta_module: &req.meta_module,
             },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }

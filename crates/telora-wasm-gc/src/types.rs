@@ -52,19 +52,86 @@ pub struct GlobalInfo {
     pub ty: u32,
 }
 
+mod compact_types {
+    use super::{TypeInfo, TypeKind};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn placeholder() -> TypeInfo {
+        TypeInfo {
+            kind: TypeKind::CompileTime,
+            wasm_type: None,
+            backing_type: None,
+            backing_val_type: None,
+            fields: Vec::new(),
+            variants: Vec::new(),
+            elem: None,
+            key: None,
+            fn_params: Vec::new(),
+            fn_ret: None,
+        }
+    }
+
+    #[derive(Serialize)]
+    struct SparseTypesRef<'a> {
+        len: usize,
+        items: Vec<(usize, &'a TypeInfo)>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawTypes {
+        Array(Vec<TypeInfo>),
+        Sparse {
+            len: usize,
+            items: Vec<(usize, TypeInfo)>,
+        },
+    }
+
+    pub fn serialize<S: Serializer>(types: &[TypeInfo], ser: S) -> Result<S::Ok, S::Error> {
+        let items: Vec<(usize, &TypeInfo)> = types
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| info.kind != TypeKind::CompileTime || info.wasm_type.is_some())
+            .collect();
+        SparseTypesRef {
+            len: types.len(),
+            items,
+        }
+        .serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<TypeInfo>, D::Error> {
+        match RawTypes::deserialize(de)? {
+            RawTypes::Array(vec) => Ok(vec),
+            RawTypes::Sparse { len, items } => {
+                let mut out = vec![placeholder(); len];
+                for (idx, info) in items {
+                    let slot = out
+                        .get_mut(idx)
+                        .ok_or_else(|| serde::de::Error::custom(format!("manifest type index {idx} out of bounds ({len})")))?;
+                    *slot = info;
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub root_type: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_type: Option<u32>,
+    #[serde(with = "compact_types")]
     pub types: Vec<TypeInfo>,
     pub sources: Vec<SourceInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_modules: Vec<DataModuleInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub globals: Vec<GlobalInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_witness_types: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_handler_global: Option<u32>,
 }
 
@@ -117,16 +184,23 @@ pub struct VariantInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypeInfo {
     pub kind: TypeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_val_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<VariantInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elem: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_params: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_ret: Option<u32>,
 }
 
@@ -1007,7 +1081,7 @@ impl TypeRegistry {
             f_const(ValType::I32),
             f_const(ref_concrete(true, TY_FMT)),
         ])]);
-        // 14: $ParLex = pull-lexer & token/snap/dyn buffer state (30 fields, indices 0..=29)
+        // 14: $ParLex = pull-lexer & token/snap/dyn buffer state (32 fields, indices 0..=31)
         types.ty().struct_([
             f_const(ref_concrete(false, TY_BYTES)), // 0: t_buf
             f_const(ValType::I32),                  // 1: t_off
@@ -1039,6 +1113,8 @@ impl TypeRegistry {
             f_mut(ValType::I32),                    // 27: dyn_cap
             f_mut(ValType::I32),                    // 28: dyn_cnt
             f_mut(ValType::I32),                    // 29: peek_nt_idx
+            f_const(ValType::I32),                  // 30: l_row_dedup
+            f_const(ValType::I32),                  // 31: l_off_rows
         ]);
 
         if !self.rec_types.is_empty() {

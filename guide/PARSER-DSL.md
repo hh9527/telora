@@ -212,7 +212,11 @@ let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1")
 
 生成的代码实现 `telora_core::cst::SyntaxSchema`，可通过 `compiled_frontend()` 直接在 Rust 中构造 `telora_core::cst::CompiledFrontend<MyDsl>`，复用强类型 `TokenKind` / `NodeKind` / `LexMode` 枚举。
 
-### 与 `quote!` / `std::meta` 联动
+### 与 `quote!` / `std::meta` 联动（零源码前端）
+
+`par::emit_precompiled_meta_module(g)` 会直接产出包含完整强类型前端（`TLX2_TABLE` / `TPX1_TABLE` 经 `meta::Expr::LitBytes` 嵌入、`TokenKind` / `NodeKind` / `LexMode` 枚举、`*Node` 包装 struct 及 `inherent_impls`、`parse` / `parse_view` / `parse_root`）的 JSON 安全 `std::meta::Module`。在 `telora-compiler-wasm` 中可通过 `extra_meta_modules` 直接挂载并被用户脚本 `use my_fe as fe;` 导入，无需携带生成源码。
+
+`TLX2` 转移表在 `num_states <= 65535` 时默认启用行去重 `u16` 压缩（header offset `36` 置位 `TLX2_FLAG_ROW_DEDUP_U16 = 1 | (num_unique_rows << 8)`），同时向后兼容旧版扁平 `u32` 格式（offset `36` 为 `0`）；`telora.gc.manifest` 中的 `types` 使用稀疏压缩格式并兼容旧版 JSON 数组。
 
 在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 或 `parse_root` 得到的 `CstTree` / 强类型节点视图，结合 `quote!` 与 `std/meta` 协议（含 `meta::Expr::LitBytes(hex)`）将其直接 lowering 为 Telora HIR / `MetaModule`。
 

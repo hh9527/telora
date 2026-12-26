@@ -54,14 +54,28 @@ pub fn resolve_with_meta_root(
     meta_module: &crate::meta_lower::MetaModule,
     read: impl FnMut(ModuleId, &str) -> Result<String, String>,
 ) -> Mir {
+    let mut meta_modules = BTreeMap::new();
+    meta_modules.insert(
+        root_name.to_owned(),
+        (dsl_source_name.to_owned(), dsl_source_text, meta_module),
+    );
+    resolve_with_meta_modules(inventory, &[root_name.to_owned()], meta_modules, read)
+}
+
+pub fn resolve_with_meta_modules(
+    inventory: Vec<ModuleSpec>,
+    roots: &[String],
+    meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
+    read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+) -> Mir {
     resolve_inner(
         inventory,
-        &[root_name.to_owned()],
+        roots,
         read,
         canonical_request,
         |_, _| None,
         &mut || false,
-        Some((root_name, dsl_source_name, dsl_source_text, meta_module)),
+        meta_modules,
     )
     .expect("uncancelled module graph")
 }
@@ -74,7 +88,15 @@ pub fn resolve_with_discovery_cancellable(
     discover: impl FnMut(&str, &str) -> Option<ModuleSpec>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Option<Mir> {
-    resolve_inner(inventory, roots, read, request_name, discover, cancelled, None)
+    resolve_inner(
+        inventory,
+        roots,
+        read,
+        request_name,
+        discover,
+        cancelled,
+        BTreeMap::new(),
+    )
 }
 
 fn resolve_inner(
@@ -84,7 +106,7 @@ fn resolve_inner(
     mut request_name: impl FnMut(&str, &str) -> Option<String>,
     mut discover: impl FnMut(&str, &str) -> Option<ModuleSpec>,
     cancelled: &mut dyn FnMut() -> bool,
-    mut meta_root: Option<(&str, &str, String, &crate::meta_lower::MetaModule)>,
+    mut meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
 ) -> Option<Mir> {
     if cancelled() {
         return None;
@@ -142,12 +164,13 @@ fn resolve_inner(
         let implicit_imports = inventory[id.index()].implicit_imports.clone();
         let hir_start = mir.hir.len();
         let mut meta_extra_modules = BTreeSet::<String>::new();
-        let body = if meta_root.as_ref().is_some_and(|(r, ..)| *r == spec_name) {
-            let (_, dsl_source_name, dsl_source_text, meta_module) = meta_root.take().unwrap();
-            let source = match mir.sources.try_add(dsl_source_name.to_owned(), dsl_source_text) {
+        let body = if let Some((dsl_source_name, dsl_source_text, meta_module)) =
+            meta_modules.remove(&spec_name)
+        {
+            let source = match mir.sources.try_add(dsl_source_name, dsl_source_text) {
                 Ok(source) => source,
                 Err(error) => {
-                    let message = format!("cannot register meta root {spec_name}: {error}");
+                    let message = format!("cannot register meta module {spec_name}: {error}");
                     mir.diagnostics.push(crate::source::Diagnostic {
                         severity: crate::source::Severity::Error,
                         message: message.clone(),

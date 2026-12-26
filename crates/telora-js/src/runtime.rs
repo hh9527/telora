@@ -548,7 +548,34 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
   const ruleCount = (ruleActions.length / 6) | 0;
   const offModeStarts = 296;
   const offTrans = offModeStarts + 4 * modeCount;
-  const offAccept = offTrans + 4 * numStates * numClasses;
+  const useDedup = numStates <= 65535;
+  let flags = 0;
+  let rowMap = null;
+  let uniqStates = null;
+  let offAccept = 0;
+  if (useDedup) {
+    rowMap = new Uint16Array(numStates);
+    uniqStates = [];
+    const seen = new Map();
+    for (let st = 0; st < numStates; st++) {
+      const base = st * numClasses;
+      let key = "";
+      for (let cl = 0; cl < numClasses; cl++) {
+        key += (cl > 0 ? "," : "") + (trans[base + cl] >>> 0);
+      }
+      let rid = seen.get(key);
+      if (rid === undefined) {
+        rid = uniqStates.length;
+        seen.set(key, rid);
+        uniqStates.push(st);
+      }
+      rowMap[st] = rid;
+    }
+    flags = 1 | (uniqStates.length << 8);
+    offAccept = offTrans + 2 * numStates + 2 * uniqStates.length * numClasses;
+  } else {
+    offAccept = offTrans + 4 * numStates * numClasses;
+  }
   const offRuleActions = offAccept + 2 * numStates;
   const totalLen = offRuleActions + 8 * ruleCount;
   const out = new Uint8Array(totalLen);
@@ -562,10 +589,22 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
   dv.setUint32(24, offTrans, true);
   dv.setUint32(28, offAccept, true);
   dv.setUint32(32, offRuleActions, true);
-  dv.setUint32(36, 0, true);
+  dv.setUint32(36, flags >>> 0, true);
   for (let i = 0; i < byteClass.length; i++) out[40 + i] = byteClass[i] & 0xFF;
   for (let i = 0; i < modeCount; i++) dv.setUint32(offModeStarts + i * 4, modeStarts[i] >>> 0, true);
-  for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
+  if (useDedup) {
+    for (let st = 0; st < numStates; st++) dv.setUint16(offTrans + st * 2, rowMap[st], true);
+    const offRows = offTrans + 2 * numStates;
+    for (let rid = 0; rid < uniqStates.length; rid++) {
+      const srcBase = uniqStates[rid] * numClasses;
+      const dstBase = offRows + rid * numClasses * 2;
+      for (let cl = 0; cl < numClasses; cl++) {
+        dv.setUint16(dstBase + cl * 2, trans[srcBase + cl] & 0xFFFF, true);
+      }
+    }
+  } else {
+    for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
+  }
   for (let i = 0; i < accept.length; i++) dv.setUint16(offAccept + i * 2, accept[i] & 0xFFFF, true);
   for (let r = 0; r < ruleCount; r++) {
     const si = r * 6;
@@ -582,9 +621,12 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
 const __lexStepBytes = (table, dv, bytes, pos, mode) => {
   const modeCount = dv.getUint32(4, true);
   const numClasses = dv.getUint32(8, true);
+  const numStates = dv.getUint32(12, true);
   const offModeStarts = dv.getUint32(20, true);
   const offTrans = dv.getUint32(24, true);
   const offAccept = dv.getUint32(28, true);
+  const rowDedup = (dv.getUint32(36, true) & 1) !== 0;
+  const offRows = offTrans + numStates * 2;
   if (pos < 0 || pos >= bytes.length || mode < 0 || mode >= modeCount) return [0, pos];
   let state = dv.getUint32(offModeStarts + mode * 4, true);
   let i = pos;
@@ -592,7 +634,12 @@ const __lexStepBytes = (table, dv, bytes, pos, mode) => {
   let lastEnd = pos;
   while (i < bytes.length) {
     const cls = table[40 + bytes[i]];
-    state = dv.getUint32(offTrans + (state * numClasses + cls) * 4, true);
+    if (rowDedup) {
+      const row = dv.getUint16(offTrans + state * 2, true);
+      state = dv.getUint16(offRows + (row * numClasses + cls) * 2, true);
+    } else {
+      state = dv.getUint32(offTrans + (state * numClasses + cls) * 4, true);
+    }
     if (state === 0) break;
     i++;
     const acc = dv.getUint16(offAccept + state * 2, true);

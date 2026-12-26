@@ -56,6 +56,8 @@ const PL_DYN_BUF: u32 = 26;
 const PL_DYN_CAP: u32 = 27;
 const PL_DYN_CNT: u32 = 28;
 const PL_PEEK_NT_IDX: u32 = 29;
+const PL_L_ROW_DEDUP: u32 = 30;
+const PL_L_OFF_ROWS: u32 = 31;
 
 struct ParFnBuilder {
     param_count: u32,
@@ -171,6 +173,7 @@ impl ParFnBuilder {
         &mut self,
         t_buf: u32, t_off: u32, mode_count: u32, num_classes: u32,
         off_mode_starts: u32, off_trans: u32, off_accept: u32,
+        row_dedup: u32, off_rows: u32,
         s_buf: u32, s_off: u32, s_len: u32,
         start_pos: u32, mode: u32, out_rule: u32, out_end: u32,
         state: u32, i: u32, cls: u32, acc: u32, addr: u32,
@@ -197,6 +200,22 @@ impl ParFnBuilder {
             I::LocalGet(s_buf), I::LocalGet(s_off), I::LocalGet(i), I::I32Add,
             I::ArrayGetU(TY_BYTES),
             I::I32Add, I::ArrayGetU(TY_BYTES), I::LocalSet(cls),
+            I::LocalGet(row_dedup),
+            I::If(BlockType::Empty),
+            I::LocalGet(t_off), I::LocalGet(off_trans), I::I32Add,
+            I::LocalGet(state), I::I32Const(2), I::I32Mul, I::I32Add,
+            I::LocalSet(addr),
+        ]);
+        self.read_u16_le(t_buf, addr, state);
+        self.extend([
+            I::LocalGet(t_off), I::LocalGet(off_rows), I::I32Add,
+            I::LocalGet(state), I::LocalGet(num_classes), I::I32Mul,
+            I::LocalGet(cls), I::I32Add, I::I32Const(2), I::I32Mul, I::I32Add,
+            I::LocalSet(addr),
+        ]);
+        self.read_u16_le(t_buf, addr, state);
+        self.extend([
+            I::Else,
             I::LocalGet(t_off), I::LocalGet(off_trans), I::I32Add,
             I::LocalGet(state), I::LocalGet(num_classes), I::I32Mul,
             I::LocalGet(cls), I::I32Add, I::I32Const(4), I::I32Mul, I::I32Add,
@@ -204,6 +223,7 @@ impl ParFnBuilder {
         ]);
         self.read_u32_le(t_buf, addr, state);
         self.extend([
+            I::End,
             I::LocalGet(state), I::I32Eqz, I::BrIf(1),
             I::LocalGet(i), I::I32Const(1), I::I32Add, I::LocalSet(i),
             I::LocalGet(t_off), I::LocalGet(off_accept), I::I32Add,
@@ -393,6 +413,8 @@ fn build_par_lex_one(types: &mut TypeRegistry, fn_lex_tok: u32) -> InternalHelpe
     let l_off_trans = b.local(ValType::I32);
     let l_off_accept = b.local(ValType::I32);
     let l_off_rule_actions = b.local(ValType::I32);
+    let l_row_dedup = b.local(ValType::I32);
+    let l_off_rows = b.local(ValType::I32);
     let s_buf = b.local(b_ref);
     let s_off = b.local(ValType::I32);
     let s_len = b.local(ValType::I32);
@@ -446,6 +468,8 @@ fn build_par_lex_one(types: &mut TypeRegistry, fn_lex_tok: u32) -> InternalHelpe
         (PL_L_OFF_TRANS, l_off_trans),
         (PL_L_OFF_ACCEPT, l_off_accept),
         (PL_L_OFF_RULE_ACTIONS, l_off_rule_actions),
+        (PL_L_ROW_DEDUP, l_row_dedup),
+        (PL_L_OFF_ROWS, l_off_rows),
         (PL_S_BUF, s_buf),
         (PL_S_OFF, s_off),
         (PL_S_LEN, s_len),
@@ -497,6 +521,7 @@ fn build_par_lex_one(types: &mut TypeRegistry, fn_lex_tok: u32) -> InternalHelpe
     b.dfa_step_core(
         t_buf, t_off, l_mode_count, l_num_classes,
         l_off_mode_starts, l_off_trans, l_off_accept,
+        l_row_dedup, l_off_rows,
         s_buf, s_off, s_len,
         pos, want_mode, rule_id, next_pos,
         dfa_state, dfa_i, dfa_cls, dfa_acc, dfa_addr,
@@ -2234,9 +2259,12 @@ impl Emitter<'_> {
         let l_off_trans = self.local(ValType::I32);
         let l_off_accept = self.local(ValType::I32);
         let l_off_rule_actions = self.local(ValType::I32);
+        let l_row_dedup = self.local(ValType::I32);
+        let l_off_rows = self.local(ValType::I32);
         self.emit_load_tlx2_header(
             p_lt, t_buf, t_off, l_mode_count, l_num_classes,
             l_off_mode_starts, l_off_trans, l_off_accept, l_off_rule_actions,
+            l_row_dedup, l_off_rows,
         );
         // Load & pre-unpack TPX1 header + tables into TY_I32_ARR
         let p_off = self.local(ValType::I32);
@@ -2327,6 +2355,8 @@ impl Emitter<'_> {
             I::I32Const(32),                                    // 27: dyn_cap
             I::I32Const(0),                                     // 28: dyn_cnt
             I::I32Const(0),                                     // 29: peek_nt_idx
+            I::LocalGet(l_row_dedup),                           // 30: l_row_dedup
+            I::LocalGet(l_off_rows),                            // 31: l_off_rows
             I::StructNew(TY_PAR_LEX),
             I::LocalSet(c.lex_st),
             // Allocate parser scratch buffers (native TY_I32_ARR for VM hot path)

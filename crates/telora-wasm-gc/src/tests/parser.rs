@@ -1682,3 +1682,264 @@ pub def answer: (Array(String), Int, Bool, Bool, Bool) = {{
         serde_json::json!([["a", "b"], 3, true, true, true])
     );
 }
+
+#[test]
+fn tlx2_row_dedup_compact_manifest_and_meta_module_frontend_parity() {
+    use std::collections::BTreeMap;
+    use telora_core::{
+        meta_lower::MetaModule,
+        mir::ModuleKind,
+        module_resolve::{self, ModuleSpec},
+        source::Severity,
+        static_sources::BUILTINS,
+        symbol_resolve, type_resolve,
+    };
+
+    let gen_src = r#"
+use std::array as array;
+use std::json as json;
+use std::lexer as lex;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "meta_fe_demo",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+            ("Star", "*"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr"),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [
+                par::n_infix_left(10, "Plus", "BinaryExpr"),
+                par::n_infix_left(20, "Star", "BinaryExpr"),
+            ],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (Bytes, String) = {
+    let mm = par::emit_precompiled_meta_module(g);
+    (par::grammar_tlx2(g), json::encode(mm))
+};
+"#;
+    // 1) Verify TLX2 row-dedup u16 compression + WasmGC === JS byte-for-byte parity + Rust legacy fallback
+    let w_res = eval_val(gen_src);
+    let GcValue::Tuple(wf) = &w_res else {
+        panic!("expected tuple, got {w_res:?}");
+    };
+    let GcValue::Bytes(tlx2_w) = &wf[0] else {
+        panic!("expected TLX2 bytes");
+    };
+    let GcValue::String(meta_json) = &wf[1] else {
+        panic!("expected MetaModule JSON");
+    };
+    assert_eq!(&tlx2_w[0..4], b"TLX2");
+    let flags = u32::from_le_bytes([tlx2_w[36], tlx2_w[37], tlx2_w[38], tlx2_w[39]]);
+    assert_eq!(flags & 1, 1, "expected TLX2_FLAG_ROW_DEDUP_U16 to be set");
+    let parsed_dedup = DfaTable::parse(tlx2_w).expect("Rust DfaTable::parse compressed TLX2");
+
+    // Rebuild a synthetic legacy flat-u32 TLX2 table from parsed_dedup and verify exact equality
+    let off_ms = 296usize;
+    let off_tr = off_ms + parsed_dedup.mode_count * 4;
+    let off_ac = off_tr + parsed_dedup.trans.len() * 4;
+    let off_ra = off_ac + parsed_dedup.num_states * 2;
+    let mut legacy = vec![0u8; off_ra + parsed_dedup.rule_count * 8];
+    legacy[0..4].copy_from_slice(b"TLX2");
+    legacy[4..8].copy_from_slice(&(parsed_dedup.mode_count as u32).to_le_bytes());
+    legacy[8..12].copy_from_slice(&(parsed_dedup.num_classes as u32).to_le_bytes());
+    legacy[12..16].copy_from_slice(&(parsed_dedup.num_states as u32).to_le_bytes());
+    legacy[16..20].copy_from_slice(&(parsed_dedup.rule_count as u32).to_le_bytes());
+    legacy[20..24].copy_from_slice(&(off_ms as u32).to_le_bytes());
+    legacy[24..28].copy_from_slice(&(off_tr as u32).to_le_bytes());
+    legacy[28..32].copy_from_slice(&(off_ac as u32).to_le_bytes());
+    legacy[32..36].copy_from_slice(&(off_ra as u32).to_le_bytes());
+    legacy[36..40].copy_from_slice(&0u32.to_le_bytes());
+    legacy[40..296].copy_from_slice(&parsed_dedup.byte_class);
+    for (i, &s) in parsed_dedup.mode_starts.iter().enumerate() {
+        legacy[off_ms + i * 4..off_ms + i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    }
+    for (i, &s) in parsed_dedup.trans.iter().enumerate() {
+        legacy[off_tr + i * 4..off_tr + i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    }
+    for (i, &a) in parsed_dedup.accept.iter().enumerate() {
+        legacy[off_ac + i * 2..off_ac + i * 2 + 2].copy_from_slice(&a.to_le_bytes());
+    }
+    for (i, ra) in parsed_dedup.rule_actions.iter().enumerate() {
+        let b = off_ra + i * 8;
+        legacy[b..b + 2].copy_from_slice(&ra.kind_id.to_le_bytes());
+        legacy[b + 2..b + 4].copy_from_slice(&ra.alt_kind_id.to_le_bytes());
+        legacy[b + 4] = ra.flags;
+        legacy[b + 5] = ra.op;
+        legacy[b + 6] = ra.arg_mode;
+        legacy[b + 7] = ra.arg_param;
+    }
+    let parsed_legacy = DfaTable::parse(&legacy).expect("Rust DfaTable::parse legacy TLX2");
+    assert_eq!(parsed_dedup, parsed_legacy, "compressed vs legacy TLX2 mismatch");
+    assert!(
+        tlx2_w.len() < legacy.len(),
+        "expected compressed TLX2 ({}) < legacy ({})",
+        tlx2_w.len(),
+        legacy.len()
+    );
+
+    // 2) Import emit_precompiled_meta_module as a zero-source MetaModule
+    let meta_mod: MetaModule = serde_json::from_str(meta_json).expect("deserialize MetaModule JSON");
+    let consumer_src = r#"
+use std::array as array;
+use my_fe::{ parse_root, node_to_id, node_kind_of, NodeKind, BinaryExprNode };
+
+pub def answer: (Array(String), Int, Bool, Bool, Bool) = {
+    let src = "let a = 1 + 2 * 3;\nlet b = a + 4;\n";
+    let pair = parse_root(src);
+    let root = pair.0;
+    let tree = pair.1;
+    let stmts = root.let_stmts();
+    let names = array::fold(stmts, [].ty!(Array(String)), fn(acc, st) {
+        match st.ident_text() {
+            Some(nm) => array::push(acc, nm),
+            None => acc,
+        }
+    });
+    let bins = root.syntax().descendants_of(node_to_id(NodeKind::BinaryExpr));
+    let cast_ok = match array::get(bins, 0) {
+        Some(sn) => match BinaryExprNode::cast(sn) {
+            Some(bn) => BinaryExprNode::can_cast(NodeKind::BinaryExpr)
+                && array::length(bn.syntax().elements()) == 3
+                && match array::get(stmts, 0) {
+                    Some(st) => match st.expr() { Some(_) => True, None => False },
+                    None => False,
+                },
+            None => False,
+        },
+        None => False,
+    };
+    let match_ok = match node_kind_of(root.syntax()) {
+        Some(NodeKind::Program) => True,
+        _ => False,
+    };
+    let lossless = tree.reconstruct() == src && !tree.has_errors();
+    (names, array::length(bins), cast_ok, match_ok, lossless)
+};
+"#;
+    let mut inventory: Vec<ModuleSpec> = BUILTINS
+        .iter()
+        .map(|&(name, _)| ModuleSpec {
+            native: telora_core::static_sources::native_module(name),
+            name: name.into(),
+            kind: ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" { vec![] } else { vec!["std/prelude".into()] },
+        })
+        .collect();
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "my_fe".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "main".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    let mut meta_map = BTreeMap::new();
+    meta_map.insert("my_fe".into(), ("my_fe (meta)".into(), String::new(), &meta_mod));
+    let mut mir = module_resolve::resolve_with_meta_modules(
+        inventory,
+        &["main".into()],
+        meta_map,
+        |_, name| {
+            if name == "main" {
+                Ok(consumer_src.into())
+            } else {
+                BUILTINS
+                    .iter()
+                    .find(|(b, _)| *b == name)
+                    .map(|(_, s)| (*s).to_owned())
+                    .ok_or_else(|| format!("missing {name}"))
+            }
+        },
+    );
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "module_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    symbol_resolve::resolve(&mut mir);
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "symbol_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    type_resolve::resolve(&mut mir);
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "type_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("root unbound");
+    };
+    let ans_sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("answer export");
+    let exe = mir.seal_export(ans_sym).expect("seal_export");
+    let compiled = crate::codegen::compile_export(&exe).expect("compile_export");
+
+    // 3) Verify compact telora.gc.manifest round-trip + legacy array JSON compatibility
+    let art = crate::artifact::read_artifact(&compiled.wasm_bytes).expect("read_artifact");
+    assert_eq!(art.manifest.types.len(), compiled.manifest.types.len());
+    let manifest_val = serde_json::to_value(&compiled.manifest).expect("manifest to_value");
+    assert!(
+        manifest_val["types"].is_object()
+            && manifest_val["types"]["len"].is_u64()
+            && manifest_val["types"]["items"].is_array(),
+        "expected sparse compact manifest.types"
+    );
+    let mut legacy_manifest_val = manifest_val.clone();
+    let expanded_types = serde_json::to_value(&compiled.manifest.types).expect("types vec");
+    legacy_manifest_val["types"] = expanded_types;
+    let legacy_decoded: crate::types::Manifest =
+        serde_json::from_value(legacy_manifest_val).expect("deserialize legacy array manifest");
+    assert_eq!(legacy_decoded.types.len(), compiled.manifest.types.len());
+
+    // Execute compiled WasmGC module in Wasmtime
+    let engine = crate::GcEngine::new(crate::GcRuntimeConfig::default()).expect("engine");
+    let gc_compiled = crate::GcCompiled::compile(&engine, &exe).expect("gc compile");
+    let outcome = crate::GcSession::eval(&engine, &gc_compiled).expect("gc eval");
+    assert!(outcome.trap.is_none(), "trap: {:?}, diags: {:?}", outcome.trap, outcome.diagnostics);
+    let val = outcome.value.expect("expected value");
+    let GcValue::Tuple(uf) = &val else { panic!("expected tuple, got {val:?}"); };
+    assert_eq!(uf[0], GcValue::Array(vec![GcValue::String("a".into()), GcValue::String("b".into())]));
+    assert_eq!(uf[1], GcValue::Int(3));
+    assert_eq!(uf[2], GcValue::Bool(true));
+    assert_eq!(uf[3], GcValue::Bool(true));
+    assert_eq!(uf[4], GcValue::Bool(true));
+}
