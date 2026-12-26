@@ -1103,13 +1103,34 @@ def table_bytes: for(K) Fn(Lexer(K)) -> Bytes = fn(lx) {
     lx.table
 };
 
+# Construct a Lexer(K) directly from precompiled TLX2 table bytes with zero compile overhead.
+def from_table: for(K) Fn(Bytes, Array(TokenRepr), Fn(Int) -> K, Int) -> Lexer(K) =
+    fn(table, reprs, kind_from_id, error_kind_id) {
+        {
+            table: table,
+            reprs: reprs,
+            kind_from_id: kind_from_id,
+            error_kind_id: error_kind_id,
+            stats: {
+                mode_count: 0,
+                num_classes: 0,
+                num_states: 0,
+                rule_count: 0,
+                fixed_kinds: 0,
+                repeat_kinds: 0,
+                affix_kinds: 0,
+                dynamic_kinds: 0,
+            },
+        }
+    };
+
 pub use self::{
     ByteRange, ByteSet, Re, TokenRepr, RuleSpec, TableStats,
     Lexer, LexToken, LexStream, Cursor,
     bs_empty, bs_single, bs_range, bs_any, bs_union, bs_diff, bs_contains, bs_chars, bs_not_chars,
     lit, byte, range, chars, not_chars, any, not_bytes, diff, class_of, seq, alt, opt, star, plus,
     infer_re_repr, repr_eq, is_repr_dynamic,
-    rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile,
+    rule, rule_in, skip_rule, Action, rule_action, rule_keep, skip_action, compile, from_table,
     lex_raw, lex_all, start, next_in, next,
     reconstruct_token, reconstruct_raw, reconstruct, table_bytes,
     dfa_step, dfa_lex_all, pack_dfa_table, byte_to_ascii_str,

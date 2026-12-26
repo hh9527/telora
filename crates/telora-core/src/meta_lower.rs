@@ -125,6 +125,22 @@ pub struct MetaImplBound {
     pub trait_sym: MetaSym,
 }
 
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("meta::Expr::LitBytes expects an even-length hex string".into());
+    }
+    let bs = hex.as_bytes();
+    let mut out = Vec::with_capacity(bs.len() / 2);
+    for pair in bs.chunks_exact(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| "meta::Expr::LitBytes contains non-ASCII character".to_owned())?;
+        let b = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("meta::Expr::LitBytes contains invalid hex byte `{s}`"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum MetaExpr {
     Var(String),
@@ -146,6 +162,7 @@ pub enum MetaExpr {
     LitInt(i64),
     LitFloat(f64),
     LitString(String),
+    LitBytes(String),
     LitBool(bool),
     LitUnit,
     ArrayLit(Vec<MetaExpr>),
@@ -320,6 +337,7 @@ fn collect_expr_refs(
         | MetaExpr::LitInt(_)
         | MetaExpr::LitFloat(_)
         | MetaExpr::LitString(_)
+        | MetaExpr::LitBytes(_)
         | MetaExpr::LitBool(_)
         | MetaExpr::LitUnit
         | MetaExpr::RawExprRef(_) => {}
@@ -1683,6 +1701,16 @@ impl<'a> MetaLower<'a> {
             MetaExpr::LitInt(v) => self.node(loc, HirKind::Int(*v), vec![]),
             MetaExpr::LitFloat(v) => self.node(loc, HirKind::Float(*v), vec![]),
             MetaExpr::LitString(s) => self.node(loc, HirKind::String(s.clone()), vec![]),
+            MetaExpr::LitBytes(hex) => {
+                let bytes = match decode_hex_bytes(hex) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.errors.push(Diagnostic::error(msg, loc));
+                        vec![]
+                    }
+                };
+                self.node(loc, HirKind::Bytes(bytes), vec![])
+            }
             MetaExpr::LitBool(b) => self.node(
                 loc,
                 HirKind::Variable(if *b { "True" } else { "False" }.into()),

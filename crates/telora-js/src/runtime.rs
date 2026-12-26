@@ -51,6 +51,31 @@ const __cmpBytes = (a, b) => {
   return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
 };
 const __cmpStr = (a, b) => (a === b ? 0 : __cmpBytes(__enc.encode(a), __enc.encode(b)));
+const __B64_LUT = (() => {
+  const t = new Int8Array(128).fill(-1);
+  const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) t[a.charCodeAt(i)] = i;
+  return t;
+})();
+const __b64 = (s) => {
+  const n = s.length;
+  let pad = 0;
+  if (n > 0 && s.charCodeAt(n - 1) === 61) pad++;
+  if (n > 1 && s.charCodeAt(n - 2) === 61) pad++;
+  const out = new Uint8Array(((n * 3) >> 2) - pad);
+  let j = 0;
+  for (let i = 0; i < n; i += 4) {
+    const c0 = __B64_LUT[s.charCodeAt(i)];
+    const c1 = __B64_LUT[s.charCodeAt(i + 1)];
+    const c2 = s.charCodeAt(i + 2) === 61 ? 0 : __B64_LUT[s.charCodeAt(i + 2)];
+    const c3 = s.charCodeAt(i + 3) === 61 ? 0 : __B64_LUT[s.charCodeAt(i + 3)];
+    const v = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (j < out.length) out[j++] = (v >> 16) & 255;
+    if (j < out.length) out[j++] = (v >> 8) & 255;
+    if (j < out.length) out[j++] = v & 255;
+  }
+  return out;
+};
 const __idx = (arr, i) => {
   if (!Number.isSafeInteger(i) || i < 0 || i >= arr.length) __fail("index out of bounds");
   return arr[i];

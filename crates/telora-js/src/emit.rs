@@ -14,6 +14,30 @@ use telora_core::{
     syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
 };
 
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(LUT[((n >> 18) & 63) as usize]));
+        out.push(char::from(LUT[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(LUT[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(LUT[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub fn format_js_float(f: f64) -> String {
     if f.is_nan() {
         "NaN".into()
@@ -377,8 +401,13 @@ impl<'a> Emitter<'a> {
             HirKind::Float(v) => Ok(format_js_float(*v)),
             HirKind::String(s) => Ok(serde_json::to_string(s).unwrap()),
             HirKind::Bytes(b) => {
-                let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
-                Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+                if b.len() <= 64 {
+                    let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
+                    Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+                } else {
+                    let encoded = encode_base64(b);
+                    Ok(format!("__b64(\"{encoded}\")"))
+                }
             }
             HirKind::InterpolatedString => self.emit_interpolate(node),
             HirKind::Array => self.emit_array(node),

@@ -106,12 +106,17 @@ impl Emitter<'_> {
             "parse_source" => self.parser_parse_source(),
             "parse_cst_native" => self.parser_parse_cst(),
             "bytes_to_hex" => self.parser_bytes_to_hex(),
+            "bytes_to_telora_lit" => self.parser_bytes_to_telora_lit(),
             other => Err(format!("WasmGC: unknown std/parser native `{other}`")),
         }
     }
 
     fn parser_bytes_to_hex(&mut self) -> Result<u32, String> {
         let p0 = self.param(0);
+        self.emit_bytes_to_hex_val(p0)
+    }
+
+    pub(crate) fn emit_bytes_to_hex_val(&mut self, p0: u32) -> Result<u32, String> {
         let src_arr = self.local(ref_concrete(true, TY_BYTES));
         let start = self.local(ValType::I32);
         let len = self.local(ValType::I32);
@@ -204,6 +209,201 @@ impl Emitter<'_> {
             I::Br(0),
             I::End,
             I::End,
+            I::I64Const(0),
+            I::LocalGet(out_arr),
+            I::RefAsNonNull,
+            I::I32Const(0),
+            I::LocalGet(out_len),
+            I::StructNew(TY_STR),
+            I::LocalSet(out),
+        ]);
+        Ok(out)
+    }
+
+    /// Two-pass exact-size serializer emitting a single-line Telora bytes literal `b"..."`
+    /// matching JS byte-for-byte: `\0`, `\n`, `\r`, `\t`, `\"`, `\\`, printable ASCII, or `\xHH`.
+    fn parser_bytes_to_telora_lit(&mut self) -> Result<u32, String> {
+        let p0 = self.param(0);
+        let src_arr = self.local(ref_concrete(true, TY_BYTES));
+        let start = self.local(ValType::I32);
+        let len = self.local(ValType::I32);
+        let out_len = self.local(ValType::I32);
+        let out_arr = self.local(ref_concrete(true, TY_BYTES));
+        let i = self.local(ValType::I32);
+        let pos = self.local(ValType::I32);
+        let b = self.local(ValType::I32);
+        let nib = self.local(ValType::I32);
+        let out = self.local(ref_concrete(true, TY_STR));
+
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 1 },
+            I::LocalSet(src_arr),
+        ]);
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 2 },
+            I::LocalSet(start),
+        ]);
+        self.push_local(p0);
+        self.extend([
+            I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 3 },
+            I::LocalGet(start),
+            I::I32Sub,
+            I::LocalSet(len),
+            // Pass 1: exact byte length (start at 3 for `b"` + `"`)
+            I::I32Const(3),
+            I::LocalSet(out_len),
+            I::I32Const(0),
+            I::LocalSet(i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(i),
+            I::LocalGet(len),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(src_arr),
+            I::LocalGet(start),
+            I::LocalGet(i),
+            I::I32Add,
+            I::ArrayGetU(TY_BYTES),
+            I::LocalTee(b),
+            I::I32Eqz,
+            I::LocalGet(b), I::I32Const(10), I::I32Eq, I::I32Or,
+            I::LocalGet(b), I::I32Const(13), I::I32Eq, I::I32Or,
+            I::LocalGet(b), I::I32Const(9), I::I32Eq, I::I32Or,
+            I::LocalGet(b), I::I32Const(34), I::I32Eq, I::I32Or,
+            I::LocalGet(b), I::I32Const(92), I::I32Eq, I::I32Or,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(2),
+            I::Else,
+            I::LocalGet(b), I::I32Const(32), I::I32GeU,
+            I::LocalGet(b), I::I32Const(126), I::I32LeU,
+            I::I32And,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(1),
+            I::Else,
+            I::I32Const(4),
+            I::End,
+            I::End,
+            I::LocalGet(out_len),
+            I::I32Add,
+            I::LocalSet(out_len),
+            I::LocalGet(i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(i),
+            I::Br(0),
+            I::End,
+            I::End,
+            // Allocate exact output buffer & write prefix `b"`
+            I::LocalGet(out_len),
+            I::ArrayNewDefault(TY_BYTES),
+            I::LocalSet(out_arr),
+            I::LocalGet(out_arr), I::I32Const(0), I::I32Const(98), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::I32Const(1), I::I32Const(34), I::ArraySet(TY_BYTES),
+            I::I32Const(2),
+            I::LocalSet(pos),
+            // Pass 2: encode bytes
+            I::I32Const(0),
+            I::LocalSet(i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(i),
+            I::LocalGet(len),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(src_arr),
+            I::LocalGet(start),
+            I::LocalGet(i),
+            I::I32Add,
+            I::ArrayGetU(TY_BYTES),
+            I::LocalSet(b),
+            I::Block(BlockType::Empty),
+            I::LocalGet(b), I::I32Eqz,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(48), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(10), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(110), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(13), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(114), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(9), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(116), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(34), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(34), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(92), I::I32Eq,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(2), I::I32Add, I::LocalSet(pos),
+            I::Br(1),
+            I::End,
+            I::LocalGet(b), I::I32Const(32), I::I32GeU,
+            I::LocalGet(b), I::I32Const(126), I::I32LeU,
+            I::I32And,
+            I::If(BlockType::Empty),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::LocalGet(b), I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(1), I::I32Add, I::LocalSet(pos),
+            I::Else,
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(92), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(1), I::I32Add, I::I32Const(120), I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(2), I::I32Add,
+            I::LocalGet(b), I::I32Const(4), I::I32ShrU,
+            I::LocalTee(nib),
+            I::LocalGet(nib), I::I32Const(10), I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(48),
+            I::Else,
+            I::I32Const(87),
+            I::End,
+            I::I32Add,
+            I::ArraySet(TY_BYTES),
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(3), I::I32Add,
+            I::LocalGet(b), I::I32Const(15), I::I32And,
+            I::LocalTee(nib),
+            I::LocalGet(nib), I::I32Const(10), I::I32LtU,
+            I::If(BlockType::Result(ValType::I32)),
+            I::I32Const(48),
+            I::Else,
+            I::I32Const(87),
+            I::End,
+            I::I32Add,
+            I::ArraySet(TY_BYTES),
+            I::LocalGet(pos), I::I32Const(4), I::I32Add, I::LocalSet(pos),
+            I::End,
+            I::End,
+            I::LocalGet(i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(i),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(out_arr), I::LocalGet(pos), I::I32Const(34), I::ArraySet(TY_BYTES),
             I::I64Const(0),
             I::LocalGet(out_arr),
             I::RefAsNonNull,

@@ -140,16 +140,30 @@ impl Emitter<'_> {
                 }
                 let variant = match self.mir.types[val_ty.index()].constructor {
                     T::String => "LitString",
+                    T::Bytes => "LitBytes",
                     T::Int => "LitInt",
                     T::Float => "LitFloat",
                     T::Bool => "LitBool",
                     _ => return Err("telora-js: unsupported quote splice type".into()),
                 };
-                Ok(js_variant(variant, &val))
+                let payload = if self.mir.types[val_ty.index()].constructor == T::Bytes {
+                    format!("Array.from({val}, (_x) => _x.toString(16).padStart(2, \"0\")).join(\"\")")
+                } else {
+                    val
+                };
+                Ok(js_variant(variant, &payload))
             }
             HirKind::Int(v) => Ok(js_variant("LitInt", &format!("{v}"))),
             HirKind::Float(v) => Ok(js_variant("LitFloat", &format_js_float(*v))),
             HirKind::String(s) => Ok(js_variant("LitString", &js_str(s))),
+            HirKind::Bytes(b) => {
+                let mut hex = String::with_capacity(b.len() * 2);
+                for &byte in b {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                Ok(js_variant("LitBytes", &js_str(&hex)))
+            }
             HirKind::Variable(name) => {
                 if name == "True" || name == "False" {
                     let b = if name == "True" { "true" } else { "false" };

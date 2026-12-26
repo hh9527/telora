@@ -2356,3 +2356,38 @@ pub def answer: Bool = {
     let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(got, serde_json::json!(true));
 }
+
+#[test]
+fn bytes_hex_escapes_b64_and_lit_bytes_in_node() {
+    let big_bytes: Vec<u8> = (0..130u8).collect();
+    let mut big_lit = String::from("b\"");
+    for &b in &big_bytes {
+        big_lit.push_str(&format!("\\x{b:02x}"));
+    }
+    big_lit.push('"');
+    let source = format!(
+        r#"
+use std::meta as meta;
+use std::parser as par;
+
+pub def answer: Bool = {{
+    let small = b"\0\x00\x54\x4c\xff";
+    let big = {big_lit};
+    let h_small = par::bytes_to_hex(small);
+    let h_big = par::bytes_to_hex(big);
+    let l_small = par::bytes_to_telora_lit(small);
+    let q = quote!($(small));
+    let q_ok = match q {{ meta::Expr::LitBytes(h) => h == "0000544cff", _ => False }};
+    h_small == "0000544cff"
+        && l_small == "b\"\\0\\0TL\\xff\""
+        && h_big == "{}"
+        && q_ok
+}};
+"#,
+        big_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let exe = compile_single_source_js(&source, "answer");
+    assert!(exe.source.contains("__b64("), "expected compact base64 encoding for >64B literal");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}

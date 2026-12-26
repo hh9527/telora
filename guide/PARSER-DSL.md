@@ -170,15 +170,37 @@ pub def parse_demo: Fn(String) -> (Bool, Int) = fn(src) {
 - 未闭合分隔符/字符串采用 `rowan` 风格闭合策略：正常关闭 CST 节点并发出诊断，不插入 `len == 0` 的合成终结符。
 - `define_grammar` 会从 `lex_rules`、`parser_rules` 与 `error_token`/`root_node`/`error_node` 自动收集去重后的 `modes`、`tokens`、`nodes`，但**不会**从 `trivia`、`n_tok` 或 `n_ref` 反向猜测，因此拼写错误仍会静态报错。
 
-## CST 消费与 AOT Rust 绑定
+## CST 消费、预编译表与强类型视图
 
-### Telora 侧遍历
+### Telora 侧遍历与 `SyntaxNode` / `SyntaxToken` 视图
 
-- 源码与范围：`node_text`、`node_trimmed_span`、`token_at`、`token_text`
-- 子元素遍历：`node_elements`、`nth_element`、`child_nodes`、`child_nodes_of`、`first_child_node`、`nth_child_node`、`nth_child_node_of`
+- 原始辅助：`node_text`、`node_trimmed_span`、`token_at`、`token_text`、`node_elements`、`nth_element`、`child_nodes`、`child_nodes_of`、`first_child_node`、`nth_child_node`、`nth_child_node_of`
 - 零分配折叠：`fold_elements`、`fold_child_nodes`、`fold_child_nodes_of`
 - 按名称查询（`CompiledGrammar`）：`child_nodes_named`、`first_child_named`、`first_token_of_named`、`first_token_text_named`
+- 面向对象的 `rowan` 风格视图：
+  - `tree.root_view() -> SyntaxNode`、`tree.has_errors()`、`tree.error_count()`、`tree.token_view(i)`、`tree.reconstruct()`
+  - `node.kind()` / `node.text()` / `node.span()` / `node.raw_span()` / `node.children()` / `node.children_of(k)` / `node.child(k)` / `node.elements()` / `node.tokens()` / `node.tokens_of(k)` / `node.first_token(k)` / `node.first_token_text(k)` / `node.has_token(k)` / `node.descendants()` / `node.descendants_of(k)`
+  - `tok.kind()` / `tok.text()` / `tok.span()` / `tok.is_trivia()`
 - 可视化调试：`render_grammar_events`
+
+### 预编译 `"TLX2" + "TPX1"` 表与自动派生强类型 Telora 前端
+
+为了消除运行期 NFA/DFA/FIRST/LUT 构表开销（例如完整 Telora 文法从 ~210ms 降至 < 1ms），并获得类似 `rowan` 的强类型 CST 视图，可使用 `par::emit_telora_bindings(g)` 生成自包含 `.telora` 模块：
+
+```telora
+# 构建期生成（WasmGC 与 JS 输出逐字节一致）
+let frontend_src = par::emit_telora_bindings(g);
+
+# 也可以直接生成 JSON 安全的 MetaModule（内部通过 meta::Expr::LitBytes 嵌入十六进制字节）
+let frontend_meta = par::emit_precompiled_meta_module(g);
+```
+
+生成的 `.telora` 模块内直接以单行 `b"\0...\xHH"` 字面量固化 `TLX2_TABLE` 与 `TPX1_TABLE`（`Telora` 字节字面量支持 `\0` 与完整 `\x00..\xff` 转义；JS 后端对 `> 64B` 自动采用紧凑 `__b64(...)` 解码），通过 `par::load_grammar` / `lex::from_table` / `par::from_table` 零编译加载，并为每个节点自动派生：
+
+- `TokenKind` / `NodeKind` / `LexMode` 枚举及 `*_from_id` / `*_to_id` / `*_kind_of`
+- `FooNode` 包装 struct 及 `can_cast` / `cast` / `syntax` / `text` / `span`
+- 根据文法规则形状自动推导的类型化子节点/Token 访问器（如 `.ident_text()`、`.expr()`、`.let_stmts()`）
+- `parse_root(src) -> (<Root>Node, par::CstTree)`
 
 ### 导出 AOT Rust 强类型前端
 
@@ -192,7 +214,7 @@ let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1")
 
 ### 与 `quote!` / `std::meta` 联动
 
-在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 得到的 `CstTree`，结合 `quote!` 与 `std/meta` 协议将其直接 lowering 为 Telora HIR / `MetaModule`。
+在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 或 `parse_root` 得到的 `CstTree` / 强类型节点视图，结合 `quote!` 与 `std/meta` 协议（含 `meta::Expr::LitBytes(hex)`）将其直接 lowering 为 Telora HIR / `MetaModule`。
 
 ## 按任务发现接口
 

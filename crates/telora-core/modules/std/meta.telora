@@ -130,6 +130,7 @@ type Expr = enum {
     LitInt(Int),
     LitFloat(Float),
     LitString(String),
+    LitBytes(String),
     LitBool(Bool),
     LitUnit,
     ArrayLit(Array(Expr)),

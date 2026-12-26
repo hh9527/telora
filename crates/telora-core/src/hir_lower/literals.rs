@@ -272,6 +272,7 @@ impl Lower<'_> {
                 Node::Token(Token::EscChar, _) => {
                     let text = self.text(child);
                     let byte = match &text[1..] {
+                        "0" => b'\0',
                         "n" => b'\n',
                         "r" => b'\r',
                         "t" => b'\t',
@@ -281,6 +282,15 @@ impl Lower<'_> {
                             return Err(self.error(child, format!("unsupported escape \\{other}")));
                         }
                     };
+                    output.push(byte);
+                }
+                Node::Token(Token::EscAscii, _) => {
+                    let text = self.text(child);
+                    let digits = text
+                        .strip_prefix("\\x")
+                        .ok_or_else(|| self.error(child, "invalid hex bytes escape"))?;
+                    let byte = u8::from_str_radix(digits, 16)
+                        .map_err(|_| self.error(child, "invalid hex bytes escape"))?;
                     output.push(byte);
                 }
                 Node::Token(Token::EscWhitespace | Token::EscUnknown | Token::EscUnterminated, _) => {}

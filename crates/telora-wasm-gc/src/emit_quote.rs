@@ -363,13 +363,19 @@ impl Emitter<'_> {
                 }
                 let variant = match self.mir.types[val_ty.index()].constructor {
                     T::String => "LitString",
+                    T::Bytes => "LitBytes",
                     T::Int => "LitInt",
                     T::Float => "LitFloat",
                     T::Bool => "LitBool",
                     _ => return Err("WasmGC: unsupported quote splice type".into()),
                 };
+                let payload = if self.mir.types[val_ty.index()].constructor == T::Bytes {
+                    self.emit_bytes_to_hex_val(val)?
+                } else {
+                    val
+                };
                 let (vidx, _) = self.quote_variant_info(expr_ty, variant)?;
-                self.enum_value(origin, expr_ty, vidx, Some(val))
+                self.enum_value(origin, expr_ty, vidx, Some(payload))
             }
             HirKind::Int(v) => {
                 let (vidx, _) = self.quote_variant_info(expr_ty, "LitInt")?;
@@ -384,6 +390,16 @@ impl Emitter<'_> {
             HirKind::String(s) => {
                 let (vidx, _) = self.quote_variant_info(expr_ty, "LitString")?;
                 let p = self.emit_string_lit(origin, s.as_bytes())?;
+                self.enum_value(origin, expr_ty, vidx, Some(p))
+            }
+            HirKind::Bytes(b) => {
+                let (vidx, _) = self.quote_variant_info(expr_ty, "LitBytes")?;
+                let mut hex = String::with_capacity(b.len() * 2);
+                for &byte in b {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                let p = self.emit_string_lit(origin, hex.as_bytes())?;
                 self.enum_value(origin, expr_ty, vidx, Some(p))
             }
             HirKind::Variable(name) => {

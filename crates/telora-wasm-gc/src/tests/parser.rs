@@ -1550,3 +1550,135 @@ pub def answer: (Int, Int, Int, Bool, Int, Int, Bool, Int) = {
     assert_eq!(js_arr[6].as_bool(), Some(lossless2));
     assert_eq!(js_arr[7].as_i64(), Some(bindings_len));
 }
+
+#[test]
+fn precompiled_telora_bindings_and_typed_cst_views_parity() {
+    let gen_src = r#"
+use std::array as array;
+use std::lexer as lex;
+use std::meta as meta;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "mini_lang",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+            ("Star", "*"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr"),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [
+                par::n_infix_left(10, "Plus", "BinaryExpr"),
+                par::n_infix_left(20, "Star", "BinaryExpr"),
+            ],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (String, String, Bool, Bool) = {
+    let raw_b = b"\0\x00\x54\x4c\xff";
+    let q1 = quote!(b"\0\x54\xff");
+    let q2 = quote!($(raw_b));
+    let ok_q1 = match q1 { meta::Expr::LitBytes(h) => h == "0054ff", _ => False };
+    let ok_q2 = match q2 { meta::Expr::LitBytes(h) => h == "0000544cff", _ => False };
+    (par::emit_telora_bindings(g), par::bytes_to_telora_lit(raw_b), ok_q1, ok_q2)
+};
+"#;
+    let w_gen = eval_val(gen_src);
+    let GcValue::Tuple(gf) = &w_gen else { panic!("expected tuple, got {w_gen:?}"); };
+    let GcValue::String(generated_mod) = &gf[0] else { panic!("expected generated module"); };
+    let GcValue::String(raw_lit) = &gf[1] else { panic!("expected bytes lit"); };
+    assert_eq!(raw_lit, "b\"\\0\\0TL\\xff\"");
+    assert_eq!(gf[2], GcValue::Bool(true), "quote!(b\"...\") mismatch");
+    assert_eq!(gf[3], GcValue::Bool(true), "quote!($(bytes)) mismatch");
+    assert!(
+        !generated_mod.contains("lex::compile") && !generated_mod.contains("par::compile"),
+        "generated precompiled module must not call compile:\n{generated_mod}"
+    );
+
+    let j_gen = run_js_answer(gen_src);
+    let j_arr = j_gen.as_array().expect("js tuple");
+    assert_eq!(j_arr[0].as_str(), Some(generated_mod.as_str()), "WasmGC vs JS emit_telora_bindings mismatch");
+    assert_eq!(j_arr[1].as_str(), Some(raw_lit.as_str()), "WasmGC vs JS bytes_to_telora_lit mismatch");
+    assert_eq!(j_arr[2].as_bool(), Some(true));
+    assert_eq!(j_arr[3].as_bool(), Some(true));
+
+    // Compile a standalone consumer that embeds the generated precompiled module directly (NO compile!).
+    let consumer = format!(
+        r#"
+{generated_mod}
+
+pub def answer: (Array(String), Int, Bool, Bool, Bool) = {{
+    let src = "let a = 1 + 2 * 3;\nlet b = a + 4;\n";
+    let pair = parse_root(src);
+    let root = pair.0;
+    let tree = pair.1;
+    let stmts = root.let_stmts();
+    let names = array::fold(stmts, [].ty!(Array(String)), fn(acc, st) {{
+        match st.ident_text() {{
+            Some(nm) => array::push(acc, nm),
+            None => acc,
+        }}
+    }});
+    let bins = root.syntax().descendants_of(node_to_id(NodeKind::BinaryExpr));
+    let cast_ok = match array::get(bins, 0) {{
+        Some(sn) => match BinaryExprNode::cast(sn) {{
+            Some(bn) => BinaryExprNode::can_cast(NodeKind::BinaryExpr)
+                && array::length(bn.syntax().elements()) == 3
+                && match array::get(stmts, 0) {{
+                    Some(st) => match st.expr() {{ Some(_) => True, None => False }},
+                    None => False,
+                }},
+            None => False,
+        }},
+        None => False,
+    }};
+    let match_ok = match node_kind_of(root.syntax()) {{
+        Some(NodeKind::Program) => True,
+        _ => False,
+    }};
+    let lossless = tree.reconstruct() == src && !tree.has_errors();
+    (names, array::length(bins), cast_ok, match_ok, lossless)
+}};
+"#
+    );
+    let w_use = eval_val(&consumer);
+    let GcValue::Tuple(uf) = &w_use else { panic!("expected tuple, got {w_use:?}"); };
+    assert_eq!(uf[0], GcValue::Array(vec![GcValue::String("a".into()), GcValue::String("b".into())]));
+    assert_eq!(uf[1], GcValue::Int(3));
+    assert_eq!(uf[2], GcValue::Bool(true));
+    assert_eq!(uf[3], GcValue::Bool(true));
+    assert_eq!(uf[4], GcValue::Bool(true));
+
+    let j_use = run_js_answer(&consumer);
+    assert_eq!(
+        j_use,
+        serde_json::json!([["a", "b"], 3, true, true, true])
+    );
+}

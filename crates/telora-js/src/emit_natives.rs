@@ -282,6 +282,7 @@ impl Emitter<'_> {
             "parse_source" => "(_lt, _pt, _s, _im, _ek) => __parParseSource(_lt, _pt, _s, _im, _ek)".into(),
             "parse_cst_native" => "(_lt, _pt, _s, _im, _ek) => __parParseCst(_lt, _pt, _s, _im, _ek)".into(),
             "bytes_to_hex" => "(_b) => Array.from(_b, (_x) => _x.toString(16).padStart(2, \"0\")).join(\"\")".into(),
+            "bytes_to_telora_lit" => "(_b) => { let _o = \"b\\\"\"; for (let _i = 0; _i < _b.length; _i++) { const _x = _b[_i]; if (_x === 0) _o += \"\\\\0\"; else if (_x === 10) _o += \"\\\\n\"; else if (_x === 13) _o += \"\\\\r\"; else if (_x === 9) _o += \"\\\\t\"; else if (_x === 34) _o += \"\\\\\\\"\"; else if (_x === 92) _o += \"\\\\\\\\\"; else if (_x >= 32 && _x <= 126) _o += String.fromCharCode(_x); else _o += \"\\\\x\" + _x.toString(16).padStart(2, \"0\"); } return _o + \"\\\"\"; }".into(),
             _ => return Err(format!("telora-js: unknown parser native {name:?}")),
         })
     }

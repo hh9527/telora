@@ -431,6 +431,31 @@ fn multiline_block_strings_lower_expected_values() {
         .expect("expected HirKind::Bytes");
     assert_eq!(bytes_val, b"hi  \nthere");
 
+    // Single-line bytes literal supports `\0` and full-range `\x00..\xff`.
+    let hex_src = "def b = b\"\\0\\x00\\x54\\x4c\\xff\";";
+    let mut mir = Mir::default();
+    let source = mir.sources.add("test", hex_src);
+    let parsed = crate::syntax::telora::parse(source, hex_src);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    mir.modules.push(Module {
+        native: None,
+        name: "test".into(),
+        kind: ModuleKind::Source,
+        state: ModuleState::Unloaded,
+        imports: vec![],
+    });
+    let lowered = lower_module(&mut mir, ModuleId(0), source, &parsed.syntax);
+    assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+    let hex_val = mir
+        .hir
+        .iter()
+        .find_map(|n| match &n.kind {
+            HirKind::Bytes(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("expected HirKind::Bytes");
+    assert_eq!(hex_val, vec![0x00, 0x00, 0x54, 0x4c, 0xff]);
+
     // Multiline interpolated concat string produces exact parts.
     let concat_src = "def x = ```\n| hi \\{x}\n| ```code```\n```;";
     let mut mir = Mir::default();

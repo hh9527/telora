@@ -363,6 +363,28 @@ fn unclosed_bytes_and_escaped_newline_preserve_bytes_token() {
 }
 
 #[test]
+fn bytes_literal_supports_nul_and_full_hex_escapes() {
+    let src = "b\"\\0\\x00\\x54\\xff\"";
+    let parsed = parse(src);
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(reconstruct(&parsed.syntax, src), src);
+    assert_eq!(
+        non_trivia_tokens(src),
+        vec![
+            (Token::BytesStart, "b\""),
+            (Token::EscChar, "\\0"),
+            (Token::EscAscii, "\\x00"),
+            (Token::EscAscii, "\\x54"),
+            (Token::EscAscii, "\\xff"),
+            (Token::BytesEnd, "\""),
+        ]
+    );
+    let bad = "b\"\\x1\"";
+    let parsed_bad = parse(bad);
+    assert_eq!(parsed_bad.errors.len(), 1, "{:?}", parsed_bad.errors);
+}
+
+#[test]
 fn unclosed_raw_strings_report_single_parser_error() {
     let cases = [
         (

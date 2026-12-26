@@ -114,6 +114,7 @@ impl Solver<'_> {
             };
             let valid = match self.mir.types[ty.index()].constructor {
                 TypeConstructor::String
+                | TypeConstructor::Bytes
                 | TypeConstructor::Int
                 | TypeConstructor::Float
                 | TypeConstructor::Bool
@@ -124,7 +125,7 @@ impl Solver<'_> {
             if !valid {
                 self.mir.diagnostics.push(Diagnostic::error(
                     format!(
-                        "`$(...)` splice expects `meta::Expr`, `String`, `Int`, `Float`, or `Bool`, found `{}`",
+                        "`$(...)` splice expects `meta::Expr`, `String`, `Bytes`, `Int`, `Float`, or `Bool`, found `{}`",
                         self.diagnostic_resolved_type(ty)
                     ),
                     self.mir.hir[splice_val.index()].location,

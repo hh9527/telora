@@ -24,6 +24,7 @@ pub enum MetaExpr {
     LitInt(i64),
     LitFloat(f64),
     LitString(String),
+    LitBytes(String),
     LitBool(bool),
     LitUnit,
     ArrayLit(Vec<MetaExpr>),
@@ -147,6 +148,7 @@ impl<'a> AliasEnv<'a> {
             MetaExpr::LitInt(_)
             | MetaExpr::LitFloat(_)
             | MetaExpr::LitString(_)
+            | MetaExpr::LitBytes(_)
             | MetaExpr::LitBool(_)
             | MetaExpr::LitUnit => {}
             MetaExpr::Call((callee, args)) => {
@@ -642,6 +644,31 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
             }
         }
         MetaExpr::LitString(s) => escape_telora_string(s),
+        MetaExpr::LitBytes(hex) => {
+            if !hex.len().is_multiple_of(2) {
+                return Err("LitBytes expects even-length hex string".into());
+            }
+            let mut out = String::with_capacity(hex.len() + 3);
+            out.push_str("b\"");
+            for pair in hex.as_bytes().chunks_exact(2) {
+                let s = std::str::from_utf8(pair)
+                    .map_err(|_| "LitBytes contains non-ASCII character".to_owned())?;
+                let b = u8::from_str_radix(s, 16)
+                    .map_err(|_| format!("LitBytes contains invalid hex byte `{s}`"))?;
+                match b {
+                    0 => out.push_str("\\0"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    32..=126 => out.push(char::from(b)),
+                    _ => out.push_str(&format!("\\x{b:02x}")),
+                }
+            }
+            out.push('"');
+            out
+        }
         MetaExpr::LitBool(b) => {
             if *b {
                 "True".into()
