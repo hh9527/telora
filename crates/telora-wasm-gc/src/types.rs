@@ -24,7 +24,8 @@ pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
 pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
 pub const TY_JSON_BUF: u32 = 11; // (struct (mut (ref $Bytes)) (mut i32))
 pub const TY_I32_ARR: u32 = 12; // (array (mut i32))
-pub const REC_BASE: u32 = 13;
+pub const TY_FMT: u32 = 13; // (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
+pub const REC_BASE: u32 = 14;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataModuleInfo {
@@ -538,6 +539,11 @@ impl TypeRegistry {
                     info.wasm_type = Some(TY_TEST);
                     lay.wasm_type = Some(TY_TEST);
                 }
+                T::Native(id) if (id.module, id.slot) == (20, 1) => {
+                    info.kind = TypeKind::Handle;
+                    info.wasm_type = Some(TY_FMT);
+                    lay.wasm_type = Some(TY_FMT);
+                }
                 T::Native(_) => {
                     info.kind = TypeKind::Handle;
                     info.wasm_type = Some(TY_HANDLE);
@@ -990,6 +996,16 @@ impl TypeRegistry {
         ]);
         // 12: $I32Arr = (array (mut i32))
         types.ty().array(&StorageType::Val(ValType::I32), true);
+        // 13: $Fmt = (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
+        types.ty().rec([final_struct(vec![
+            f_const(ValType::I64),
+            f_const(ValType::I32),
+            f_const(ref_concrete(true, TY_FMT)),
+            f_const(ref_concrete(true, TY_BYTES)),
+            f_const(ValType::I32),
+            f_const(ValType::I32),
+            f_const(ref_concrete(true, TY_FMT)),
+        ])]);
 
         if !self.rec_types.is_empty() {
             types.ty().rec(self.rec_types.iter().cloned());

@@ -1656,8 +1656,7 @@ impl Emitter<'_> {
             return Err("WasmGC: interpolation result is not sealed String".into());
         }
         if let Some(fast) = self.try_interpolate_fast(node)? { return Ok(fast); }
-        let acc = self.local(ValType::I32);
-        self.extend([I::Call(IMP_FMT_EMPTY), I::LocalSet(acc)]);
+        let mut acc = self.emit_fmt_empty(node)?;
         let children: Vec<_> = self.mir.hir[node.index()]
             .children
             .iter()
@@ -1668,21 +1667,17 @@ impl Emitter<'_> {
             let val = self.expression(part)?;
             let kind = &self.mir.types[self.effective_ty(part)?.index()].constructor;
             if *kind == T::String {
-                self.emit(I::LocalGet(acc));
-                self.push_str_slice(val);
-                self.extend([I::Call(IMP_FMT_WRITE_STR), I::LocalSet(acc)]);
+                acc = self.emit_fmt_append_str(node, acc, val)?;
             } else if matches!(kind, T::Native(id) if (id.module, id.slot) == (20, 1)) {
-                self.emit(I::LocalGet(acc));
-                self.push_local(val);
-                self.emit(I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 });
-                self.extend([I::Call(IMP_FMT_WRITE_FMT), I::LocalSet(acc)]);
+                acc = self.emit_fmt_append_fmt(node, acc, val)?;
             } else {
                 return Err("WasmGC: interpolation part lacks String/Fmt type".into());
             }
         }
-        self.emit(I::LocalGet(acc));
+        let out = self.local(ref_concrete(true, TY_STR));
+        self.push_local_raw(acc);
         self.push_node_loc(node)?;
-        self.emit(I::Call(IMP_FMT_RENDER));
-        Ok(self.make_str_from_cast())
+        self.extend([I::Call(self.plan.fn_fmt_render), I::LocalSet(out)]);
+        Ok(out)
     }
 }

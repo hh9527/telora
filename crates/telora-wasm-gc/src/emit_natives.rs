@@ -5,11 +5,11 @@ use crate::{
     host_abi::*,
     plan::{Key, Special},
     types::{
-        TY_ANY_ARR, TY_BOOL, TY_FLOAT, TY_HANDLE, TY_INT, TY_STR, TY_TEST, ref_abstract,
-        ref_concrete,
+        TY_ANY_ARR, TY_BOOL, TY_BYTES, TY_FLOAT, TY_FMT, TY_HANDLE, TY_INT, TY_STR, TY_TEST,
+        ref_abstract, ref_concrete,
     },
 };
-use telora_core::mir::{TypeConstructor as T, TypeId};
+use telora_core::mir::{HirId, TypeConstructor as T, TypeId};
 use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
 
 impl Emitter<'_> {
@@ -748,41 +748,119 @@ impl Emitter<'_> {
         }
     }
 
+    pub(crate) fn emit_fmt_empty(&mut self, node: HirId) -> Result<u32, String> {
+        let out = self.local(ref_concrete(true, TY_FMT));
+        self.push_node_loc(node)?;
+        self.extend([
+            I::I32Const(0),
+            I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::RefNull(HeapType::Concrete(TY_BYTES)),
+            I::I32Const(0),
+            I::I32Const(0),
+            I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::StructNew(TY_FMT),
+            I::LocalSet(out),
+        ]);
+        Ok(out)
+    }
+
+    pub(crate) fn emit_fmt_append_str(&mut self, node: HirId, prev: u32, s_val: u32) -> Result<u32, String> {
+        let prev_len = self.local(ValType::I32);
+        let b_arr = self.local(ref_concrete(true, TY_BYTES));
+        let start = self.local(ValType::I32);
+        let slen = self.local(ValType::I32);
+        let out = self.local(ref_concrete(true, TY_FMT));
+        self.push_local(prev);
+        self.extend([I::StructGet { struct_type_index: TY_FMT, field_index: 1 }, I::LocalSet(prev_len)]);
+        self.push_local(s_val);
+        self.extend([I::StructGet { struct_type_index: TY_STR, field_index: 1 }, I::LocalSet(b_arr)]);
+        self.push_local(s_val);
+        self.extend([I::StructGet { struct_type_index: TY_STR, field_index: 2 }, I::LocalSet(start)]);
+        self.push_local(s_val);
+        self.extend([
+            I::StructGet { struct_type_index: TY_STR, field_index: 3 },
+            I::LocalGet(start),
+            I::I32Sub,
+            I::LocalSet(slen),
+        ]);
+        self.push_node_loc(node)?;
+        self.extend([I::LocalGet(prev_len), I::LocalGet(slen), I::I32Add]);
+        self.push_local_raw(prev);
+        self.push_local_raw(b_arr);
+        self.extend([
+            I::LocalGet(start),
+            I::LocalGet(slen),
+            I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::StructNew(TY_FMT),
+            I::LocalSet(out),
+        ]);
+        Ok(out)
+    }
+
+    pub(crate) fn emit_fmt_append_bytes(&mut self, node: HirId, prev: u32, bytes_local: u32) -> Result<u32, String> {
+        let prev_len = self.local(ValType::I32);
+        let blen = self.local(ValType::I32);
+        let out = self.local(ref_concrete(true, TY_FMT));
+        self.push_local(prev);
+        self.extend([I::StructGet { struct_type_index: TY_FMT, field_index: 1 }, I::LocalSet(prev_len)]);
+        self.push_local(bytes_local);
+        self.extend([I::ArrayLen, I::LocalSet(blen)]);
+        self.push_node_loc(node)?;
+        self.extend([I::LocalGet(prev_len), I::LocalGet(blen), I::I32Add]);
+        self.push_local_raw(prev);
+        self.push_local_raw(bytes_local);
+        self.extend([
+            I::I32Const(0),
+            I::LocalGet(blen),
+            I::RefNull(HeapType::Concrete(TY_FMT)),
+            I::StructNew(TY_FMT),
+            I::LocalSet(out),
+        ]);
+        Ok(out)
+    }
+
+    pub(crate) fn emit_fmt_append_fmt(&mut self, node: HirId, prev: u32, other: u32) -> Result<u32, String> {
+        let prev_len = self.local(ValType::I32);
+        let other_len = self.local(ValType::I32);
+        let out = self.local(ref_concrete(true, TY_FMT));
+        self.push_local(prev);
+        self.extend([I::StructGet { struct_type_index: TY_FMT, field_index: 1 }, I::LocalSet(prev_len)]);
+        self.push_local(other);
+        self.extend([I::StructGet { struct_type_index: TY_FMT, field_index: 1 }, I::LocalSet(other_len)]);
+        self.push_node_loc(node)?;
+        self.extend([I::LocalGet(prev_len), I::LocalGet(other_len), I::I32Add]);
+        self.push_local_raw(prev);
+        self.extend([
+            I::RefNull(HeapType::Concrete(TY_BYTES)),
+            I::I32Const(0),
+            I::I32Const(0),
+        ]);
+        self.push_local_raw(other);
+        self.extend([I::StructNew(TY_FMT), I::LocalSet(out)]);
+        Ok(out)
+    }
+
     fn native_fmt(&mut self, name: &str) -> Result<u32, String> {
         let node = self.key.node;
         let args = self.mir.types[self.ty(node)?.index()].arguments.clone();
         let output = *args.last().unwrap();
-        let read_h = |this: &mut Self, p: u32| {
-            this.push_local(p);
-            this.emit(I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 });
-        };
-        let wrap_h = |this: &mut Self| -> Result<u32, String> {
-            let h = this.local(ValType::I32);
-            this.emit(I::LocalSet(h));
-            this.scalar_handle_from(node, h)
-        };
         match name {
-            "make_empty" => {
-                self.emit(I::Call(IMP_FMT_EMPTY));
-                wrap_h(self)
-            }
-            "write_str" => {
-                read_h(self, self.param(0));
-                self.push_str_slice(self.param(1));
-                self.emit(I::Call(IMP_FMT_WRITE_STR));
-                wrap_h(self)
-            }
+            "make_empty" => self.emit_fmt_empty(node),
+            "write_str" => self.emit_fmt_append_str(node, self.param(0), self.param(1)),
             "write_int" => {
-                read_h(self, self.param(0));
+                let bytes_l = self.local(ref_concrete(true, TY_BYTES));
                 self.push_local(self.param(1));
-                self.emit(I::StructGet { struct_type_index: TY_INT, field_index: 1 });
-                self.emit(I::Call(IMP_FMT_WRITE_INT));
-                wrap_h(self)
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::Call(self.plan.fn_int_to_bytes),
+                    I::LocalSet(bytes_l),
+                ]);
+                self.emit_fmt_append_bytes(node, self.param(0), bytes_l)
             }
             "write_float" | "encode_json_float" => {
                 let json_mode = i32::from(name == "encode_json_float");
                 let h = self.local(ValType::I32);
-                read_h(self, self.param(0));
+                self.emit(I::Call(IMP_FMT_EMPTY));
                 self.push_local(self.param(1));
                 self.extend([
                     I::StructGet { struct_type_index: TY_FLOAT, field_index: 1 },
@@ -795,51 +873,59 @@ impl Emitter<'_> {
                 ]);
                 self.return_failure()?;
                 self.emit(I::End);
-                self.scalar_handle_from(node, h)
-            }
-            "encode_json_string" => {
-                read_h(self, self.param(0));
-                self.push_str_slice(self.param(1));
-                self.emit(I::Call(IMP_FMT_ENCODE_JSON_STR));
-                wrap_h(self)
-            }
-            "write_fmt" => {
-                read_h(self, self.param(0));
-                read_h(self, self.param(1));
-                self.emit(I::Call(IMP_FMT_WRITE_FMT));
-                wrap_h(self)
-            }
-            "render" => {
-                read_h(self, self.param(0));
+                self.emit(I::LocalGet(h));
                 self.push_call_loc();
                 self.emit(I::Call(IMP_FMT_RENDER));
-                Ok(self.make_str_from_cast())
+                let fs = self.make_str_from_cast();
+                self.emit_fmt_append_str(node, self.param(0), fs)
+            }
+            "encode_json_string" => {
+                let bytes_l = self.local(ref_concrete(true, TY_BYTES));
+                self.push_str_slice(self.param(1));
+                self.extend([I::Call(self.plan.fn_fmt_json_escape), I::LocalSet(bytes_l)]);
+                self.emit_fmt_append_bytes(node, self.param(0), bytes_l)
+            }
+            "write_fmt" => self.emit_fmt_append_fmt(node, self.param(0), self.param(1)),
+            "render" => {
+                let out = self.local(ref_concrete(true, TY_STR));
+                self.push_local_raw(self.param(0));
+                self.push_call_loc();
+                self.extend([I::Call(self.plan.fn_fmt_render), I::LocalSet(out)]);
+                Ok(out)
             }
             "from_string" => {
-                self.emit(I::Call(IMP_FMT_EMPTY));
-                self.push_str_slice(self.param(0));
-                self.emit(I::Call(IMP_FMT_WRITE_STR));
-                wrap_h(self)
+                let empty = self.emit_fmt_empty(node)?;
+                self.emit_fmt_append_str(node, empty, self.param(0))
             }
             "from_int" => {
-                self.emit(I::Call(IMP_FMT_EMPTY));
+                let empty = self.emit_fmt_empty(node)?;
+                let bytes_l = self.local(ref_concrete(true, TY_BYTES));
                 self.push_local(self.param(0));
-                self.emit(I::StructGet { struct_type_index: TY_INT, field_index: 1 });
-                self.emit(I::Call(IMP_FMT_WRITE_INT));
-                wrap_h(self)
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::Call(self.plan.fn_int_to_bytes),
+                    I::LocalSet(bytes_l),
+                ]);
+                self.emit_fmt_append_bytes(node, empty, bytes_l)
             }
             "from_float" => {
+                let empty = self.emit_fmt_empty(node)?;
+                let h = self.local(ValType::I32);
                 self.emit(I::Call(IMP_FMT_EMPTY));
                 self.push_local(self.param(0));
                 self.extend([
                     I::StructGet { struct_type_index: TY_FLOAT, field_index: 1 },
                     I::I32Const(0),
                     I::Call(IMP_FMT_WRITE_FLOAT),
+                    I::LocalTee(h),
                 ]);
-                wrap_h(self)
+                self.push_call_loc();
+                self.emit(I::Call(IMP_FMT_RENDER));
+                let fs = self.make_str_from_cast();
+                self.emit_fmt_append_str(node, empty, fs)
             }
             "concat" => {
-                // concat(strings: Array(String), items: Array(Fmt)) -> Fmt
+                // Pure-WasmGC concat(strings: Array(String), items: Array(Fmt)) -> Fmt
                 let sa_ty = args[0];
                 let fa_ty = args[1];
                 let s_view = self.types.wasm_type(sa_ty).unwrap();
@@ -892,41 +978,20 @@ impl Emitter<'_> {
                 self.return_failure()?;
                 self.emit(I::End);
 
-                let s_any = self.local(ref_concrete(true, TY_ANY_ARR));
-                let f_any = self.local(ref_concrete(true, TY_ANY_ARR));
-                let ci = self.local(ValType::I32);
-                self.extend([
-                    I::LocalGet(s_len),
-                    I::ArrayNewDefault(TY_ANY_ARR),
-                    I::LocalSet(s_any),
-                    I::I32Const(0),
-                    I::LocalSet(ci),
-                    I::Block(BlockType::Empty),
-                    I::Loop(BlockType::Empty),
-                    I::LocalGet(ci),
-                    I::LocalGet(s_len),
-                    I::I32GeU,
-                    I::BrIf(1),
-                ]);
-                self.push_local(s_any);
-                self.emit(I::LocalGet(ci));
+                let s0 = self.local(ref_concrete(true, TY_STR));
                 self.push_local(s_back);
                 self.extend([
                     I::LocalGet(s_start),
-                    I::LocalGet(ci),
-                    I::I32Add,
                     I::ArrayGet(s_arr_w),
-                    I::ArraySet(TY_ANY_ARR),
-                    I::LocalGet(ci),
-                    I::I32Const(1),
-                    I::I32Add,
-                    I::LocalSet(ci),
-                    I::Br(0),
-                    I::End,
-                    I::End,
-                    I::LocalGet(f_len),
-                    I::ArrayNewDefault(TY_ANY_ARR),
-                    I::LocalSet(f_any),
+                    I::LocalSet(s0),
+                ]);
+                let empty = self.emit_fmt_empty(node)?;
+                let acc = self.emit_fmt_append_str(node, empty, s0)?;
+
+                let ci = self.local(ValType::I32);
+                let fi_v = self.local(ref_concrete(true, TY_FMT));
+                let si_v = self.local(ref_concrete(true, TY_STR));
+                self.extend([
                     I::I32Const(0),
                     I::LocalSet(ci),
                     I::Block(BlockType::Empty),
@@ -936,15 +1001,29 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                self.push_local(f_any);
-                self.emit(I::LocalGet(ci));
                 self.push_local(f_back);
                 self.extend([
                     I::LocalGet(f_start),
                     I::LocalGet(ci),
                     I::I32Add,
                     I::ArrayGet(f_arr_w),
-                    I::ArraySet(TY_ANY_ARR),
+                    I::LocalSet(fi_v),
+                ]);
+                let acc1 = self.emit_fmt_append_fmt(node, acc, fi_v)?;
+                self.push_local(s_back);
+                self.extend([
+                    I::LocalGet(s_start),
+                    I::LocalGet(ci),
+                    I::I32Add,
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::ArrayGet(s_arr_w),
+                    I::LocalSet(si_v),
+                ]);
+                let acc2 = self.emit_fmt_append_str(node, acc1, si_v)?;
+                self.push_local_raw(acc2);
+                self.extend([
+                    I::LocalSet(acc),
                     I::LocalGet(ci),
                     I::I32Const(1),
                     I::I32Add,
@@ -953,13 +1032,7 @@ impl Emitter<'_> {
                     I::End,
                     I::End,
                 ]);
-                self.push_local(s_any);
-                self.extend([I::I32Const(0), I::LocalGet(s_len)]);
-                self.push_local(f_any);
-                self.extend([I::I32Const(0), I::LocalGet(f_len)]);
-                let id = self.local(ValType::I32);
-                self.extend([I::Call(IMP_FMT_CONCAT), I::LocalSet(id)]);
-                self.scalar_handle_from(node, id)
+                Ok(acc)
             }
             "prepare" => {
                 // prepare(String) -> (Array(String), Array(String))

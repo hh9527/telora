@@ -1624,6 +1624,329 @@ impl<'a> Emitter<'a> {
         Ok(Some(out))
     }
 
+    fn match_array_hof_call(&self, node: HirId) -> Option<(&'a str, Vec<HirId>)> {
+        if let Some((name, args)) = self.match_array_native_call(node) {
+            return Some((name, args));
+        }
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Call) {
+            return None;
+        }
+        let mut target = child(self.mir, node, Role::Callee).ok()?;
+        while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {
+            target = child(self.mir, target, Role::Callee).ok()?;
+        }
+        if let Some(MemberSelection::InherentMethod { symbol: sym }) =
+            self.mir.member_selections[target.index()]
+        {
+            let sdef = &self.mir.symbols[sym.index()];
+            let is_std_array = sdef.module.is_some_and(|m| {
+                self.mir.modules[m.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.id == 5)
+            });
+            let receiver = child(self.mir, target, Role::Receiver).ok()?;
+            let recv_ty = self.effective_ty(receiver).ok()?;
+            if is_std_array
+                && self.mir.types[recv_ty.index()].constructor == T::Array
+                && matches!(
+                    sdef.name.as_str(),
+                    "map" | "filter" | "fold" | "enumerate" | "any" | "all" | "find"
+                )
+            {
+                let mut args = vec![receiver];
+                args.extend(children_with_role(self.mir, node, Role::Argument));
+                return Some((sdef.name.as_str(), args));
+            }
+        }
+        None
+    }
+
+    fn extract_inlinable_js_closure(
+        &self,
+        clo_node: HirId,
+        expected_params: usize,
+    ) -> Option<(Vec<SymbolId>, HirId)> {
+        if !matches!(self.mir.hir[clo_node.index()].kind, HirKind::Closure) {
+            return None;
+        }
+        let params = children_with_role(self.mir, clo_node, Role::Parameter);
+        if params.len() != expected_params {
+            return None;
+        }
+        let mut syms = Vec::with_capacity(expected_params);
+        for p in params {
+            syms.push(self.mir.hir_symbols[p.index()]?);
+        }
+        let body = child(self.mir, clo_node, Role::Body).ok()?;
+        let mut stack = vec![body];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Return => return None,
+                HirKind::Closure => continue,
+                HirKind::Binding { .. } => {
+                    if let Some(s) = self.mir.hir_symbols[cur.index()]
+                        && !self.mir.symbol_generics[s.index()].is_empty()
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        Some((syms, body))
+    }
+
+    fn try_emit_fused_array_chain(&mut self, node: HirId) -> Result<Option<String>, String> {
+        let Some((sink_name, sink_args)) = self.match_array_hof_call(node) else {
+            return Ok(None);
+        };
+        if !matches!(sink_name, "map" | "filter" | "fold" | "any" | "all" | "find") {
+            return Ok(None);
+        }
+        let sink_clo_idx = if sink_name == "fold" { 2 } else { 1 };
+        let sink_arity = if sink_name == "fold" { 2 } else { 1 };
+        if sink_args.len() != sink_clo_idx + 1 {
+            return Ok(None);
+        }
+        let Some((sink_params, sink_body)) =
+            self.extract_inlinable_js_closure(sink_args[sink_clo_idx], sink_arity)
+        else {
+            return Ok(None);
+        };
+
+        enum JsStage {
+            Map { sym: SymbolId, body: HirId },
+            Filter { sym: SymbolId, body: HirId },
+        }
+        enum JsSource {
+            Init { n_expr: HirId, sym: SymbolId, body: HirId },
+            Enumerate { xs_expr: HirId },
+            Raw { xs_expr: HirId },
+        }
+
+        let mut cur = sink_args[0];
+        let mut stages = Vec::new();
+        for _ in 0..16 {
+            let Some((nm, args)) = self.match_array_hof_call(cur) else {
+                break;
+            };
+            match nm {
+                "map" if args.len() == 2 => {
+                    let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) else {
+                        break;
+                    };
+                    stages.push(JsStage::Map { sym: ps[0], body: b });
+                    cur = args[0];
+                }
+                "filter" if args.len() == 2 => {
+                    let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) else {
+                        break;
+                    };
+                    stages.push(JsStage::Filter { sym: ps[0], body: b });
+                    cur = args[0];
+                }
+                _ => break,
+            }
+        }
+        stages.reverse();
+
+        let source = match self.match_array_hof_call(cur) {
+            Some(("init", args)) if args.len() == 2 => {
+                if let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) {
+                    JsSource::Init {
+                        n_expr: args[0],
+                        sym: ps[0],
+                        body: b,
+                    }
+                } else {
+                    JsSource::Raw { xs_expr: cur }
+                }
+            }
+            Some(("enumerate", args)) if args.len() == 1 => {
+                JsSource::Enumerate { xs_expr: args[0] }
+            }
+            _ => JsSource::Raw { xs_expr: cur },
+        };
+
+        let should_fuse = !stages.is_empty()
+            || matches!(source, JsSource::Init { .. } | JsSource::Enumerate { .. })
+            || matches!(sink_name, "fold" | "any" | "all" | "find");
+        if !should_fuse {
+            return Ok(None);
+        }
+
+        // Emit source length / backing expression before loop.
+        let (len_expr, src_arr_var) = match &source {
+            JsSource::Init { n_expr, .. } => {
+                let n = self.emit_expr(*n_expr)?;
+                (n, None)
+            }
+            JsSource::Enumerate { xs_expr } | JsSource::Raw { xs_expr } => {
+                let xs = self.emit_expr(*xs_expr)?;
+                (format!("{xs}.length"), Some(xs))
+            }
+        };
+
+        // Prepare sink output variable before loop.
+        let fold_linear_pushes = if sink_name == "fold"
+            && matches!(self.mir.hir[sink_args[1].index()].kind, HirKind::Array)
+            && self
+                .effective_ty(node)
+                .ok()
+                .is_some_and(|t| self.mir.types[t.index()].constructor == T::Array)
+        {
+            self.analyze_linear_fold_array_acc(sink_body, sink_params[0])
+        } else {
+            None
+        };
+
+        let out_var = match sink_name {
+            "map" | "filter" => {
+                let v = self.fresh("fc");
+                self.push(format!("const {v} = [];"));
+                v
+            }
+            "fold" => {
+                let init = self.emit_expr(sink_args[1])?;
+                let v = self.fresh("fa");
+                if fold_linear_pushes.is_some() {
+                    self.push(format!("const {v} = {init}.slice();"));
+                } else {
+                    self.push(format!("let {v} = {init};"));
+                }
+                v
+            }
+            "any" => {
+                let v = self.fresh("fy");
+                self.push(format!("let {v} = false;"));
+                v
+            }
+            "all" => {
+                let v = self.fresh("fl");
+                self.push(format!("let {v} = true;"));
+                v
+            }
+            "find" => {
+                let v = self.fresh("ff");
+                self.push(format!("let {v} = {{ tag: \"None\" }};"));
+                v
+            }
+            _ => unreachable!(),
+        };
+
+        let lbl = self.fresh("fcl");
+        let idx_var = self.fresh("fi");
+        let saved_stmts = std::mem::take(&mut self.stmts);
+        let saved_bindings = self.bindings.clone();
+
+        // Source element inside loop
+        let mut cur_val = match &source {
+            JsSource::Init { sym, body, .. } => {
+                self.bindings.insert(*sym, idx_var.clone());
+                let v = self.emit_expr(*body)?;
+                v
+            }
+            JsSource::Enumerate { .. } => {
+                let xs = src_arr_var.as_ref().unwrap();
+                let pv = self.fresh("fp");
+                self.push(format!("const {pv} = [{idx_var}, {xs}[{idx_var}]];"));
+                pv
+            }
+            JsSource::Raw { .. } => {
+                let xs = src_arr_var.as_ref().unwrap();
+                let ev = self.fresh("fx");
+                self.push(format!("const {ev} = {xs}[{idx_var}];"));
+                ev
+            }
+        };
+
+        // Intermediate stages
+        for st in &stages {
+            match st {
+                JsStage::Map { sym, body } => {
+                    self.bindings.insert(*sym, cur_val);
+                    cur_val = self.emit_expr(*body)?;
+                }
+                JsStage::Filter { sym, body } => {
+                    self.bindings.insert(*sym, cur_val.clone());
+                    let keep = self.emit_expr(*body)?;
+                    self.push(format!("if (!({keep})) continue {lbl};"));
+                }
+            }
+        }
+
+        // Sink
+        match sink_name {
+            "map" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let mv = self.emit_expr(sink_body)?;
+                self.push(format!("{out_var}.push({mv});"));
+            }
+            "filter" => {
+                self.bindings.insert(sink_params[0], cur_val.clone());
+                let keep = self.emit_expr(sink_body)?;
+                self.push(format!("if ({keep}) {out_var}.push({cur_val});"));
+            }
+            "fold" => {
+                self.bindings.insert(sink_params[0], out_var.clone());
+                self.bindings.insert(sink_params[1], cur_val);
+                if let Some(ref pushes) = fold_linear_pushes {
+                    let mut saved_tp = Vec::with_capacity(pushes.len());
+                    for &pn in pushes {
+                        saved_tp.push((pn, self.linear_push_targets.insert(pn, out_var.clone())));
+                    }
+                    let res = self.emit_expr(sink_body);
+                    for (pn, prev) in saved_tp {
+                        match prev {
+                            Some(v) => {
+                                self.linear_push_targets.insert(pn, v);
+                            }
+                            None => {
+                                self.linear_push_targets.remove(&pn);
+                            }
+                        }
+                    }
+                    let _ = res?;
+                } else {
+                    let next = self.emit_expr(sink_body)?;
+                    self.push(format!("{out_var} = {next};"));
+                }
+            }
+            "any" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!("if ({pred}) {{ {out_var} = true; break {lbl}; }}"));
+            }
+            "all" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!("if (!({pred})) {{ {out_var} = false; break {lbl}; }}"));
+            }
+            "find" => {
+                self.bindings.insert(sink_params[0], cur_val.clone());
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!(
+                    "if ({pred}) {{ {out_var} = {{ tag: \"Some\", value: {cur_val} }}; break {lbl}; }}"
+                ));
+            }
+            _ => unreachable!(),
+        }
+
+        let loop_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+        self.bindings = saved_bindings;
+        self.push(format!(
+            "{lbl}: for (let {idx_var} = 0; {idx_var} < {len_expr}; {idx_var}++) {{"
+        ));
+        push_indented(&mut self.stmts, loop_stmts);
+        self.push("}".into());
+        Ok(Some(out_var))
+    }
+
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
         // Linear tail `array::push(acc, elem)` inside TCO loop or inline `fold`.
         if let Some(target_arr) = self.linear_push_targets.get(&node).cloned() {
@@ -1682,70 +2005,9 @@ impl<'a> Emitter<'a> {
             self.push(format!("continue {label};"));
             return Ok("undefined".into());
         }
-        // Inline linear `std::array::fold(xs, [...], fn(acc, x) { ... push(acc, e) ... })`.
-        if let Some(("fold", fold_args)) = self.match_array_native_call(node)
-            && fold_args.len() == 3
-            && matches!(self.mir.hir[fold_args[1].index()].kind, HirKind::Array)
-            && matches!(self.mir.hir[fold_args[2].index()].kind, HirKind::Closure)
-            && let out_ty = self.effective_ty(node)?
-            && self.mir.types[out_ty.index()].constructor == T::Array
-            && let clo_node = fold_args[2]
-            && let clo_params = children_with_role(self.mir, clo_node, Role::Parameter)
-            && clo_params.len() == 2
-            && let (Some(acc_sym), Some(elem_sym)) = (
-                self.mir.hir_symbols[clo_params[0].index()],
-                self.mir.hir_symbols[clo_params[1].index()],
-            )
-            && let Ok(clo_body) = child(self.mir, clo_node, Role::Body)
-            && let Some(tail_pushes) = self.analyze_linear_fold_array_acc(clo_body, acc_sym)
-        {
-            let xs = self.emit_expr(fold_args[0])?;
-            let init = self.emit_expr(fold_args[1])?;
-            let acc_var = self.fresh("fa");
-            let idx_var = self.fresh("fi");
-            let elem_var = self.fresh("fx");
-            self.push(format!("const {acc_var} = {init}.slice();"));
-            let saved_stmts = std::mem::take(&mut self.stmts);
-            let prev_acc = self.bindings.insert(acc_sym, acc_var.clone());
-            let prev_elem = self.bindings.insert(elem_sym, elem_var.clone());
-            let mut saved_tp = Vec::with_capacity(tail_pushes.len());
-            for &pn in &tail_pushes {
-                saved_tp.push((pn, self.linear_push_targets.insert(pn, acc_var.clone())));
-            }
-            let body_res = self.emit_expr(clo_body);
-            for (pn, prev) in saved_tp {
-                match prev {
-                    Some(v) => {
-                        self.linear_push_targets.insert(pn, v);
-                    }
-                    None => {
-                        self.linear_push_targets.remove(&pn);
-                    }
-                }
-            }
-            match prev_acc {
-                Some(v) => {
-                    self.bindings.insert(acc_sym, v);
-                }
-                None => {
-                    self.bindings.remove(&acc_sym);
-                }
-            }
-            match prev_elem {
-                Some(v) => {
-                    self.bindings.insert(elem_sym, v);
-                }
-                None => {
-                    self.bindings.remove(&elem_sym);
-                }
-            }
-            let _ = body_res?;
-            let loop_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
-            self.push(format!("for (let {idx_var} = 0; {idx_var} < {xs}.length; {idx_var}++) {{"));
-            self.push(format!("  const {elem_var} = {xs}[{idx_var}];"));
-            push_indented(&mut self.stmts, loop_stmts);
-            self.push("}".into());
-            return Ok(acc_var);
+        // Automatic array chain fusion (Deforestation) & inline linear `fold` push.
+        if let Some(fused) = self.try_emit_fused_array_chain(node)? {
+            return Ok(fused);
         }
         let callee_node = child(self.mir, node, Role::Callee)?;
         let mut target = callee_node;

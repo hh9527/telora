@@ -2245,3 +2245,35 @@ pub def answer: Bool = {
     let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(got, serde_json::json!(true));
 }
+
+#[test]
+fn p2_array_chain_deforestation_parity_in_node() {
+    let source = r#"
+use std::array as array;
+
+pub def answer: Bool = {
+    let sum = array::init(1000, fn(i) { i })
+        .filter(fn(x) { x % 2 == 0 })
+        .map(fn(x) { x * 3 })
+        .fold(0, fn(acc, x) { acc + x });
+    let r1 = sum == 748500;
+    let ep = [10, 20, 30, 40].enumerate()
+        .filter(fn(p) { p.0 % 2 == 1 })
+        .map(fn(p) { p.0 * 100 + p.1 });
+    let r2 = ep == [120, 340];
+    let r3 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).any(fn(x) { x == 100 });
+    let r4 = !array::init(100, fn(i) { i }).filter(fn(x) { x > 10 }).all(fn(x) { x < 50 });
+    let r5 = array::init(100, fn(i) { i }).map(fn(x) { x + 5 }).find(fn(x) { x == 42 }) == Some(42);
+    let r6 = array::init(50, fn(i) { i }).find(fn(x) { x == 999 }) == None;
+    let collected = array::init(1000, fn(i) { i })
+        .filter(fn(x) { x % 3 == 0 })
+        .map(fn(x) { x + 1 })
+        .fold([], fn(acc, x) { array::push(acc, x) });
+    let r7 = array::length(collected) == 334 && array::get(collected, 0) == Some(1) && array::get(collected, 333) == Some(1000);
+    r1 && r2 && r3 && r4 && r5 && r6 && r7
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}

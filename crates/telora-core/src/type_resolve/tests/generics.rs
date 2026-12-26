@@ -620,9 +620,12 @@ fn alias_cycles_are_conflicted_before_generic_expansion_without_blocking_other_t
             .count(),
         3
     );
+    let mut baseline = graph(&[("@src/main", "pub def healthy = 42;")]);
+    resolve(&mut baseline);
+    let delta = mir.ty_slots.len().saturating_sub(baseline.ty_slots.len());
     assert!(
-        mir.ty_slots.len() < 10_000,
-        "alias rejection must precede unbounded slot expansion"
+        delta < 2_000,
+        "alias rejection must precede unbounded slot expansion (delta={delta})"
     );
 }
 

@@ -1050,7 +1050,7 @@ pub fn compile_with_mode_and_sdk(
     }
 
     let mut internal_helpers: Vec<_> =
-        crate::runtime_helpers::build_internal_helpers(&mut types)
+        crate::runtime_helpers::build_internal_helpers(&mut types, plan.fn_fmt_fill)
             .into_iter()
             .collect();
     if let Some(fn_val) = plan.fn_json_parse_val {

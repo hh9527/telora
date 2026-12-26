@@ -612,3 +612,63 @@ pub def answer: Bool = {
     let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval sroa/fbip");
     assert_eq!(outcome.value, Some(GcValue::Bool(true)));
 }
+
+#[test]
+fn p2_array_chain_deforestation_and_pure_wasm_fmt() {
+    let src = r#"
+use std::array as array;
+use std::fmt as fmt;
+use std::string as string;
+
+def build_fmt: Fn(Int, fmt::Fmt) -> fmt::Fmt = fn(n, f) {
+    if n <= 0 {
+        f
+    } else {
+        build_fmt(n - 1, fmt::write_str(fmt::write_int(f, n), ","))
+    }
+};
+
+pub def answer: Bool = {
+    # Fused method & free-fn chains: init -> filter -> map -> fold (unboxed i64!)
+    let sum = array::init(1000, fn(i) { i })
+        .filter(fn(x) { x % 2 == 0 })
+        .map(fn(x) { x * 3 })
+        .fold(0, fn(acc, x) { acc + x });
+    # sum_{k=0..499} (2k * 3) = 6 * (499 * 500 / 2) = 748500
+    let r1 = sum == 748500;
+    # Enumerate -> filter -> map
+    let ep = [10, 20, 30, 40].enumerate()
+        .filter(fn(p) { p.0 % 2 == 1 })
+        .map(fn(p) { p.0 * 100 + p.1 });
+    let r2 = ep == [120, 340];
+    # Short-circuiting any / all / find over fused chains
+    let r3 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).any(fn(x) { x == 100 });
+    let r4 = !array::init(100, fn(i) { i }).filter(fn(x) { x > 10 }).all(fn(x) { x < 50 });
+    let r5 = array::init(100, fn(i) { i }).map(fn(x) { x + 5 }).find(fn(x) { x == 42 }) == Some(42);
+    let r6 = array::init(50, fn(i) { i }).find(fn(x) { x == 999 }) == None;
+    # Pure-WasmGC TY_FMT persistent rope: 5,000 writes, write_fmt, encode_json_string, concat, eq, float
+    let f1 = build_fmt(5000, fmt::empty());
+    let rendered = fmt::render(f1);
+    let r7 = string::starts_with(rendered, "5000,4999,") && string::ends_with(rendered, ",2,1,");
+    let fa = fmt::write_fmt(fmt::write_str(fmt::empty(), "a="), fmt::from_int(42));
+    let fb = fmt::write_str(fmt::empty(), "a=42");
+    let fc = fmt::write_str(fmt::empty(), "a=43");
+    let r8 = (fa == fb) && (fa != fc);
+    let esc = fmt::render(fmt::encode_json_string(fmt::empty(), "hi\"\\\n\t\x01"));
+    let r9 = esc == "\"hi\\\"\\\\\\n\\t\\u0001\"";
+    let cc = fmt::render(fmt::concat(["[", ",", "]"], [fmt::from_int(1), fmt::from_string("x")]));
+    let r10 = cc == "[1,x]";
+    let fl = fmt::render(fmt::write_float(fmt::write_str(fmt::empty(), "f="), 1.5));
+    let r11 = fl == "f=1.5";
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11
+};
+"#;
+    let cfg = GcRuntimeConfig {
+        fuel_budget: 200_000_000,
+        gc_heap_initial_bytes: 256 << 10,
+        gc_heap_limit_bytes: 2 << 20,
+        linear_memory_limit_bytes: 2 << 20,
+    };
+    let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval p2 deforestation & fmt");
+    assert_eq!(outcome.value, Some(GcValue::Bool(true)));
+}
