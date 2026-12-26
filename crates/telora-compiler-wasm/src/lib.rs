@@ -1,7 +1,9 @@
 //! Wasm32 C-ABI wrapper around the Telora compiler (`telora-core` + `telora-js` + `telora-wasm-gc` codegen).
 //! Designed for zero-native-dependency hosting in Node.js (v22+/24+ V8 WasmGC).
+pub mod sdk_reader;
 pub mod stage0;
 
+use sdk_reader::{SdkBundledData, SdkMetadata, SdkRuntimeOp, SdkStage0Entry, read_sdk_artifact};
 use serde::{Deserialize, Serialize};
 use stage0::{HostTypeFnEvaluator, Stage0Cache, Stage0Stats, WasmAutoImplHost, expand_auto_impls_wasm, sha256_hex};
 use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
@@ -19,18 +21,14 @@ use telora_core::{
     syntax::kinds::BindingKind,
     type_resolve,
 };
-use telora_wasm_gc::{
-    artifact::GcBundledData,
-    codegen::compile_export,
-    sdk::{SdkMetadata, read_sdk_artifact},
-    types::Manifest,
-};
+#[cfg(feature = "wasm-gc")]
+use telora_wasm_gc::{codegen::compile_export, types::Manifest};
 
 struct LoadedSdk {
     meta: SdkMetadata,
     sdk_sha256: String,
-    manifest: Manifest,
-    bundled_data: Vec<GcBundledData>,
+    manifest: serde_json::Value,
+    bundled_data: Vec<SdkBundledData>,
     stage0_wasms: BTreeMap<String, Vec<u8>>,
 }
 
@@ -205,6 +203,8 @@ struct CompileTeloraReq {
     #[serde(default)]
     export: Option<String>,
     #[serde(default)]
+    exports: Vec<String>,
+    #[serde(default)]
     extra_meta_modules: BTreeMap<String, MetaModule>,
     #[serde(default)]
     source_map: Option<String>,
@@ -225,6 +225,8 @@ struct CompileMetaModuleReq {
     meta_module: MetaModule,
     #[serde(default)]
     export: Option<String>,
+    #[serde(default)]
+    exports: Vec<String>,
     #[serde(default)]
     extra_meta_modules: BTreeMap<String, MetaModule>,
     #[serde(default)]
@@ -318,11 +320,14 @@ struct JsSuccessResponse {
     ok: bool,
     js: String,
     export: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exports: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_map: Option<String>,
     stats: Stage0Stats,
 }
 
+#[cfg(feature = "wasm-gc")]
 #[derive(Serialize)]
 struct WasmSuccessResponse {
     ok: bool,
@@ -335,11 +340,11 @@ struct WasmSuccessResponse {
 struct SdkSummaryResponse {
     ok: bool,
     crate_name: String,
-    runtime_ops: Vec<telora_wasm_gc::sdk::SdkRuntimeOp>,
+    runtime_ops: Vec<SdkRuntimeOp>,
     stage0_plugins: Vec<String>,
-    stage0_entries: Vec<telora_wasm_gc::sdk::SdkStage0Entry>,
+    stage0_entries: Vec<SdkStage0Entry>,
     bundled_data_count: usize,
-    manifest: Manifest,
+    manifest: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -703,6 +708,7 @@ fn compile_to_js_inner(
     root_module: &str,
     root_input: RootInput<'_>,
     export: Option<&str>,
+    exports: &[String],
     extra_meta_modules: &BTreeMap<String, MetaModule>,
     source_map: telora_js::SourceMapMode,
     provenance: bool,
@@ -721,26 +727,48 @@ fn compile_to_js_inner(
             return 0;
         }
     };
-    let (export_name, sym) = match select_export(&mir, export) {
-        Ok(v) => v,
-        Err(err) => {
-            state.set_out_json(&err);
-            return 0;
+    let mut selected = Vec::new();
+    if exports.is_empty() {
+        match select_export(&mir, export) {
+            Ok(v) => selected.push(v),
+            Err(err) => {
+                state.set_out_json(&err);
+                return 0;
+            }
         }
-    };
-    let exe = match mir.seal_export(sym) {
-        Ok(e) => e,
-        Err(ds) => {
-            let diags: Vec<_> = ds.iter().map(|d| diag_to_out(&mir, d)).collect();
-            let msg = diags
-                .iter()
-                .map(|d| d.rendered.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            state.set_out_json(&error_json(msg, diags));
-            return 0;
+    } else {
+        for name in exports {
+            match select_export(&mir, Some(name.as_str())) {
+                Ok(v) => selected.push(v),
+                Err(err) => {
+                    state.set_out_json(&err);
+                    return 0;
+                }
+            }
         }
-    };
+    }
+    let mut sealed_exes = Vec::with_capacity(selected.len());
+    for (name, sym) in selected {
+        match mir.seal_export(sym) {
+            Ok(exe) => sealed_exes.push((name, exe)),
+            Err(ds) => {
+                let diags: Vec<_> = ds.iter().map(|d| diag_to_out(&mir, d)).collect();
+                let msg = diags
+                    .iter()
+                    .map(|d| d.rendered.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                state.set_out_json(&error_json(msg, diags));
+                return 0;
+            }
+        }
+    }
+    let pairs: Vec<(&str, &telora_core::mir::SealedExecutable<'_>)> = sealed_exes
+        .iter()
+        .map(|(name, exe)| (name.as_str(), exe))
+        .collect();
+    let primary_export = sealed_exes[0].0.clone();
+    let export_names: Vec<String> = sealed_exes.iter().map(|(n, _)| n.clone()).collect();
     let js_opts = telora_js::CompileJsOptions {
         source_map,
         generated_file: None,
@@ -748,12 +776,13 @@ fn compile_to_js_inner(
         root_source_name: None,
         provenance,
     };
-    match telora_js::compile_exports_with_options(&[(export_name.as_str(), &exe)], &js_opts) {
+    match telora_js::compile_exports_with_options(&pairs, &js_opts) {
         Ok(bundle) => {
             state.set_out_json(&JsSuccessResponse {
                 ok: true,
                 js: bundle.source,
-                export: export_name,
+                export: primary_export,
+                exports: export_names,
                 source_map: bundle.source_map,
                 stats,
             });
@@ -766,6 +795,7 @@ fn compile_to_js_inner(
     }
 }
 
+#[cfg(feature = "wasm-gc")]
 fn compile_to_wasm_inner(
     state: &mut CompilerState,
     root_module: &str,
@@ -823,6 +853,22 @@ fn compile_to_wasm_inner(
             0
         }
     }
+}
+
+#[cfg(not(feature = "wasm-gc"))]
+fn compile_to_wasm_inner(
+    state: &mut CompilerState,
+    _root_module: &str,
+    _root_input: RootInput<'_>,
+    _export: Option<&str>,
+    _extra_meta_modules: &BTreeMap<String, MetaModule>,
+) -> i32 {
+    state.out_wasm.clear();
+    state.set_out_json(&error_json(
+        "WasmGC codegen is disabled in this js-only build",
+        vec![],
+    ));
+    0
 }
 
 // ============================================================================
@@ -898,8 +944,8 @@ pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
         runtime_ops: artifact.meta.runtime_ops.clone(),
         stage0_plugins: artifact.stage0_wasms.keys().cloned().collect(),
         stage0_entries: artifact.meta.stage0_entries.clone(),
-        bundled_data_count: artifact.gc.bundled_data.len(),
-        manifest: artifact.gc.manifest.clone(),
+        bundled_data_count: artifact.bundled_data.len(),
+        manifest: artifact.manifest.clone(),
     };
     STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -907,8 +953,8 @@ pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
         st.sdk = Some(LoadedSdk {
             meta: artifact.meta,
             sdk_sha256,
-            manifest: artifact.gc.manifest,
-            bundled_data: artifact.gc.bundled_data,
+            manifest: artifact.manifest,
+            bundled_data: artifact.bundled_data,
             stage0_wasms: artifact.stage0_wasms,
         });
         st.set_out_json(&summary);
@@ -953,7 +999,7 @@ pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
                 let meta = BundledDataMeta {
                     symbol: d.symbol,
                     name: d.name,
-                    format: format!("{:?}", d.format).to_lowercase(),
+                    format: d.format,
                 };
                 st.set_out_json(&meta);
                 st.set_out_wasm(d.bytes);
@@ -1009,6 +1055,7 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             &req.root_module,
             RootInput::Telora { source: req.source },
             req.export.as_deref(),
+            &req.exports,
             &req.extra_meta_modules,
             source_map,
             req.provenance,
@@ -1205,6 +1252,7 @@ pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
                 meta_module: &req.meta_module,
             },
             req.export.as_deref(),
+            &req.exports,
             &req.extra_meta_modules,
             source_map,
             req.provenance,

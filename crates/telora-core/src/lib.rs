@@ -6,6 +6,7 @@
     clippy::type_complexity
 )]
 
+pub mod auto_impl;
 pub mod candidate_layout;
 pub mod cst;
 pub mod entry_plan;

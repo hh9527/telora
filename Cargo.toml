@@ -5,3 +5,11 @@ package.version = "0.1.0"
 package.edition = "2024"
 
 [workspace.dependencies]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

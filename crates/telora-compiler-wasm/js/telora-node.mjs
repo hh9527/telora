@@ -754,6 +754,51 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     }
   }
 
+  async function instantiateJs(jsCode, opts = {}) {
+    const diagnostics = [];
+    let callDiags = null;
+    const ctx = {
+      wasmModel: { callOp: callOpValue },
+      onDiagnostic: (d) => {
+        diagnostics.push(d);
+        if (callDiags) callDiags.push(d);
+        if (typeof opts.onDiagnostic === "function") opts.onDiagnostic(d);
+      },
+      onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
+    };
+    const b64 = Buffer.from(jsCode, "utf8").toString("base64");
+    const mod = await import(`data:text/javascript;base64,${b64}`);
+    const instance = mod.createModule(ctx);
+    return {
+      instance,
+      diagnostics,
+      call(exportName, ...args) {
+        const localDiags = [];
+        callDiags = localDiags;
+        try {
+          if (!(exportName in instance)) {
+            throw new Error(`export "${exportName}" not found in compiled JS module`);
+          }
+          const target = instance[exportName];
+          const value = typeof target === "function" ? target(...args) : target;
+          return { ok: true, value, diagnostics: localDiags };
+        } catch (e) {
+          return {
+            ok: false,
+            value: null,
+            error: String(e?.teloraMessage ?? e?.message ?? e),
+            loc: e?.loc ?? null,
+            locs: Array.isArray(e?.locs) ? e.locs : [],
+            diagnostics: localDiags,
+            stack: String(e?.stack ?? ""),
+          };
+        } finally {
+          callDiags = null;
+        }
+      },
+    };
+  }
+
   return {
     loadSdk,
     callOpValue,
@@ -768,5 +813,6 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     instantiateWasmInvoke1Json,
     runJs,
     runJsDetailed,
+    instantiateJs,
   };
 }

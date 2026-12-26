@@ -1,5 +1,4 @@
-pub mod input;
-pub mod render;
+pub use telora_core::auto_impl::{input, render};
 #[cfg(feature = "runtime")]
 pub mod runner;
 

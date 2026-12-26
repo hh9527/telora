@@ -234,6 +234,12 @@ let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1")
 
 同时，`telora-compiler-wasm` 支持多文件 `dsl_sources: { [filename]: text }` 与跳过代码生成的纯检查入口 `check_meta_module` / `check_telora`（返回 `exports` 签名及含 `end_line`/`end_col`/`lsp_start_line`/`lsp_start_char`/`lsp_end_line`/`lsp_end_char` UTF-16 范围的 LSP 诊断）；`telora-node.mjs` 提供 `checkMetaModule(req)` 与 `checkTelora(req)`。
 
+`compile_telora_to_js` / `compile_meta_module_to_js` 支持多导出打包参数 `exports: ["fn_a", "fn_b", ...]`（共享内部 helper），`telora-node.mjs` 提供 `instantiateJs(js, opts)` 一次性实例化并反复调用 `mod.call(name, ...args)`。对于仅需 JS 编译路径的部署，可使用 JS-only 构建并启用体积优化 profile（移除 `telora-wasm-gc`、`wasmparser`、`wasm_encoder`、`regex_automata`）：
+
+```bash
+cargo build --profile wasm-release --target wasm32-unknown-unknown -p telora-compiler-wasm --no-default-features
+```
+
 ## 按任务发现接口
 
 ```bash

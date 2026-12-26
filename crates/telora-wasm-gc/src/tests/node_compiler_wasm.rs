@@ -906,3 +906,215 @@ console.log("check_multi_file_ok");
     );
     assert!(stdout.contains("check_multi_file_ok"));
 }
+
+#[test]
+fn multi_export_meta_module_js_bundle_and_js_only_compiler_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let full_compiler_wasm =
+        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
+    let js_only_compiler_wasm =
+        repo_root.join("target/wasm32-unknown-unknown/wasm-release/telora_compiler_wasm.wasm");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
+    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    assert!(
+        full_compiler_wasm.exists(),
+        "missing {}; build telora-compiler-wasm release first",
+        full_compiler_wasm.display()
+    );
+
+    // Build a real SDK artifact containing bundled data + abi_export so sdk_reader.rs is tested end-to-end.
+    let sdk_bytes = build_sdk_bytes(
+        "mini_sdk",
+        BTreeMap::from([(
+            "mini_sdk".to_owned(),
+            r#"
+use std::meta as meta;
+use std::value::{ Value };
+data rates = import(json) "./rates.json";
+@meta::abi_export
+pub def tax_pct: Fn() -> Int = fn() { 10 };
+@meta::abi_export
+pub def get_rates: Fn() -> Value = fn() { rates };
+pub use self::{ rates };
+"#
+            .to_owned(),
+        )]),
+        BTreeMap::from([("mini_sdk/rates.json".to_owned(), r#"{"base": 100}"#.to_owned())]),
+        BTreeMap::new(),
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "telora-multi-js-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sdk_path = dir.join("mini_sdk.wasm");
+    std::fs::write(&sdk_path, &sdk_bytes).unwrap();
+
+    let dsl_source = "def helper(x) = x * 2\ndef rule_a(x) = helper(x) + 1\ndef rule_b(x) = helper(x) + 2\ndef bad_rule() = fail!(\"boom\")\n";
+    let l1_end = dsl_source.find('\n').unwrap() as i64;
+    let l2_s = l1_end + 1;
+    let l2_e = l2_s + dsl_source[l2_s as usize..].find('\n').unwrap() as i64;
+    let l3_s = l2_e + 1;
+    let l3_e = l3_s + dsl_source[l3_s as usize..].find('\n').unwrap() as i64;
+    let l4_s = l3_e + 1;
+    let l4_e = dsl_source.trim_end().len() as i64;
+
+    let meta_module = serde_json::json!({
+        "defs": [
+            {
+                "name": "helper",
+                "is_pub": false,
+                "ty": { "Fn": [["Int"], "Int"] },
+                "body": {
+                    "Lambda": [
+                        ["x"],
+                        { "Binary": ["*", { "Var": "x" }, { "LitInt": 2 }] }
+                    ]
+                }
+            },
+            {
+                "name": "rule_a",
+                "is_pub": true,
+                "ty": { "Fn": [["Int"], "Int"] },
+                "body": {
+                    "Lambda": [
+                        ["x"],
+                        {
+                            "Spanned": [
+                                { "source": "rules.dari", "start": l2_s, "end": l2_e },
+                                { "Binary": ["+", { "Call": [{ "Var": "helper" }, [{ "Var": "x" }]] }, { "LitInt": 1 }] }
+                            ]
+                        }
+                    ]
+                }
+            },
+            {
+                "name": "rule_b",
+                "is_pub": true,
+                "ty": { "Fn": [["Int"], "Int"] },
+                "body": {
+                    "Lambda": [
+                        ["x"],
+                        {
+                            "Spanned": [
+                                { "source": "rules.dari", "start": l3_s, "end": l3_e },
+                                { "Binary": ["+", { "Call": [{ "Var": "helper" }, [{ "Var": "x" }]] }, { "LitInt": 2 }] }
+                            ]
+                        }
+                    ]
+                }
+            },
+            {
+                "name": "bad_rule",
+                "is_pub": true,
+                "ty": { "Fn": [[], "Int"] },
+                "body": {
+                    "Lambda": [
+                        [],
+                        {
+                            "Spanned": [
+                                { "source": "rules.dari", "start": l4_s, "end": l4_e },
+                                { "Fail": ["boom", []] }
+                            ]
+                        }
+                    ]
+                }
+            }
+        ]
+    });
+
+    let cfg = serde_json::json!({
+        "full_compiler": full_compiler_wasm.to_string_lossy(),
+        "js_only_compiler": js_only_compiler_wasm.to_string_lossy(),
+        "has_js_only": js_only_compiler_wasm.exists(),
+        "host": host_wasm.to_string_lossy(),
+        "sdk": sdk_path.to_string_lossy(),
+        "dsl_source": dsl_source,
+        "meta_module": meta_module,
+    });
+    let script = format!(
+        r#"
+import fs from "node:fs";
+import {{ createTeloraNodeCompiler }} from {driver_url:?};
+const cfg = {cfg};
+
+async function testCompiler(label, compilerPath, expectWasmDisabled) {{
+  const c = createTeloraNodeCompiler({{
+    compilerWasm: fs.readFileSync(compilerPath),
+    hostWasm: fs.readFileSync(cfg.host),
+  }});
+  const sdkSummary = c.loadSdk(fs.readFileSync(cfg.sdk));
+  if (!sdkSummary.ok || sdkSummary.crate_name !== "mini_sdk" || sdkSummary.bundled_data_count !== 1) {{
+    throw new Error(`${{label}}: bad sdk summary: ` + JSON.stringify(sdkSummary));
+  }}
+  const res = c.compileMetaModuleToJs({{
+    root_module: "rules",
+    dsl_source_name: "rules.dari",
+    dsl_source: cfg.dsl_source,
+    meta_module: cfg.meta_module,
+    exports: ["rule_a", "rule_b", "bad_rule"],
+    source_map: "inline",
+    provenance: true,
+  }});
+  if (!res.ok) throw new Error(`${{label}}: multi-export failed: ` + JSON.stringify(res));
+  if (JSON.stringify(res.exports) !== JSON.stringify(["rule_a", "rule_b", "bad_rule"])) {{
+    throw new Error(`${{label}}: unexpected exports: ` + JSON.stringify(res.exports));
+  }}
+  const mod = await c.instantiateJs(res.js);
+  const a = mod.call("rule_a", 10);
+  const b = mod.call("rule_b", 10);
+  const bad = mod.call("bad_rule");
+  if (!a.ok || a.value !== 21 || !b.ok || b.value !== 22) {{
+    throw new Error(`${{label}}: bad call results: ` + JSON.stringify({{ a, b }}));
+  }}
+  if (bad.ok || bad.error !== "boom" || bad.loc?.source !== "rules.dari" || bad.loc?.line !== 4) {{
+    throw new Error(`${{label}}: bad runtime error: ` + JSON.stringify(bad));
+  }}
+
+  // Also test calling SDK abi_export from a Telora snippet compiled to JS.
+  const chk = c.checkTelora({{
+    root_module: "use_sdk",
+    source: "use mini_sdk::{{ tax_pct }};\npub def answer: Int = tax_pct();",
+  }});
+  if (!chk.ok) throw new Error(`${{label}}: checkTelora with sdk failed: ` + JSON.stringify(chk));
+
+  if (expectWasmDisabled) {{
+    const wr = c.compileTeloraToWasm({{ root_module: "app", source: "pub def answer: Int = 1;" }});
+    if (wr.ok || !String(wr.error || "").includes("js-only")) {{
+      throw new Error(`${{label}}: expected js-only stub error, got ` + JSON.stringify(wr));
+    }}
+  }}
+}}
+
+await testCompiler("full", cfg.full_compiler, false);
+if (cfg.has_js_only) {{
+  await testCompiler("js-only", cfg.js_only_compiler, true);
+  console.log("multi_export_and_js_only_ok");
+}} else {{
+  console.log("multi_export_full_ok (js-only artifact not built yet)");
+}}
+"#,
+        driver_url = format!("file://{}", driver_mjs.display()),
+        cfg = serde_json::to_string(&cfg).unwrap(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("spawn node");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "multi_export_meta_module_js_bundle_and_js_only_compiler_e2e failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
