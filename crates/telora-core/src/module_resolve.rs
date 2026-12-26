@@ -14,6 +14,624 @@ pub struct ModuleSpec {
     pub implicit_imports: Vec<String>,
 }
 
+/// Reusable Pass 1 cache storing normalized parsed+lowered source modules so
+/// repeated compilations avoid re-lexing, re-parsing, rebuilding `LineIndex`,
+/// and re-lowering unchanged `std/*` or SDK interface modules.
+#[derive(Default)]
+pub struct ParsedModuleCache {
+    entries: BTreeMap<String, CachedParsedModule>,
+}
+
+struct CachedParsedModule {
+    text_len: usize,
+    text_hash: u64,
+    source_file: crate::source::SourceFile,
+    syntax_valid: bool,
+    diagnostics: Vec<crate::source::Diagnostic>,
+    hir: Vec<HirNode>,
+    resolve_slot_count: usize,
+    body: HirId,
+    static_roots: Vec<String>,
+    import_requests: Vec<(Option<HirId>, String)>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn cached_text_matches(entry: &CachedParsedModule, text: &str) -> bool {
+    if entry.text_len != text.len() || entry.text_hash != fnv1a_64(text.as_bytes()) {
+        return false;
+    }
+    let mut rem = text;
+    for chunk in entry.source_file.text().chunks() {
+        if !rem.starts_with(chunk) {
+            return false;
+        }
+        rem = &rem[chunk.len()..];
+    }
+    rem.is_empty()
+}
+
+fn collect_static_roots(hir_slice: &[HirNode], id: ModuleId) -> Vec<String> {
+    hir_slice
+        .iter()
+        .filter(|node| node.module == id)
+        .flat_map(|node| match &node.kind {
+            HirKind::StaticPath(path) if path.first().is_some_and(|part| part == "std") => {
+                let mut roots = vec!["std".to_owned()];
+                if let Some(module) = path.get(1) {
+                    roots.push(format!("std/{module}"));
+                }
+                roots
+            }
+            HirKind::StaticPath(path)
+                if !matches!(
+                    path.first().map(String::as_str),
+                    Some("crate" | "self" | "super")
+                ) =>
+            {
+                path.first().cloned().into_iter().collect()
+            }
+            _ => vec![],
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn collect_import_requests(mir: &Mir, body: HirId) -> Vec<(Option<HirId>, String)> {
+    let mut requests = Vec::new();
+    for edge in &mir.hir[body.index()].children {
+        if edge.role != Role::Binding {
+            continue;
+        }
+        let binding = &mir.hir[edge.node.index()];
+        if !matches!(
+            binding.kind,
+            HirKind::Binding {
+                kind: BindingKind::Import,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let value = binding
+            .children
+            .iter()
+            .find(|edge| edge.role == Role::Value)
+            .expect("binding value");
+        if let HirKind::String(request) = &mir.hir[value.node.index()].kind {
+            requests.push((Some(edge.node), request.clone()));
+        }
+    }
+    requests
+}
+
+fn capture_cached_module(
+    mir: &Mir,
+    id: ModuleId,
+    source: crate::source::SourceId,
+    text: &str,
+    hir_start: usize,
+    slot_start: usize,
+    diag_start: usize,
+    body: HirId,
+    syntax_valid: bool,
+) -> CachedParsedModule {
+    let hir_base = hir_start as u32;
+    let slot_base = slot_start as u32;
+    let hir = mir.hir[hir_start..]
+        .iter()
+        .map(|node| HirNode {
+            module: id,
+            origin: None,
+            location: node.location,
+            kind: node.kind.clone(),
+            children: node
+                .children
+                .iter()
+                .map(|edge| Edge {
+                    role: edge.role,
+                    node: HirId(edge.node.0 - hir_base),
+                })
+                .collect(),
+            resolution: node.resolution.map(|s| ResolveSlotId(s.0 - slot_base)),
+        })
+        .collect();
+    let static_roots = collect_static_roots(&mir.hir[hir_start..], id);
+    let import_requests = collect_import_requests(mir, body)
+        .into_iter()
+        .map(|(syn, req)| (syn.map(|h| HirId(h.0 - hir_base)), req))
+        .collect();
+    CachedParsedModule {
+        text_len: text.len(),
+        text_hash: fnv1a_64(text.as_bytes()),
+        source_file: mir.sources.get(source).clone(),
+        syntax_valid,
+        diagnostics: mir.diagnostics[diag_start..].to_vec(),
+        hir,
+        resolve_slot_count: mir.resolve_slots.len() - slot_start,
+        body: HirId(body.0 - hir_base),
+        static_roots,
+        import_requests,
+    }
+}
+
+fn splice_cached_module(
+    mir: &mut Mir,
+    id: ModuleId,
+    entry: &CachedParsedModule,
+) -> Result<(HirId, Vec<String>, Vec<(Option<HirId>, String)>), String> {
+    let source = mir
+        .sources
+        .try_add_cloned(&entry.source_file)
+        .map_err(|e| e.to_string())?;
+    let hir_base = mir.hir.len() as u32;
+    let slot_base = mir.resolve_slots.len() as u32;
+    mir.hir.reserve(entry.hir.len());
+    mir.ty_slots.reserve(entry.hir.len());
+    mir.resolve_slots.reserve(entry.resolve_slot_count);
+    for node in &entry.hir {
+        mir.hir.push(HirNode {
+            module: id,
+            origin: None,
+            location: crate::source::Location {
+                source,
+                start: node.location.start,
+                end: node.location.end,
+            },
+            kind: node.kind.clone(),
+            children: node
+                .children
+                .iter()
+                .map(|edge| Edge {
+                    role: edge.role,
+                    node: HirId(edge.node.0 + hir_base),
+                })
+                .collect(),
+            resolution: node.resolution.map(|s| ResolveSlotId(s.0 + slot_base)),
+        });
+        mir.ty_slots.push(TypeState::Unknown);
+    }
+    mir.resolve_slots.resize(
+        mir.resolve_slots.len() + entry.resolve_slot_count,
+        ResolveState::Pending,
+    );
+    for diag in &entry.diagnostics {
+        let mut d = diag.clone();
+        for loc in &mut d.locs {
+            loc.source = source;
+        }
+        mir.diagnostics.push(d);
+    }
+    let body = HirId(entry.body.0 + hir_base);
+    mir.modules[id.index()].state = ModuleState::Source {
+        source,
+        syntax_valid: entry.syntax_valid,
+        cst: Default::default(),
+        body,
+    };
+    let import_requests = entry
+        .import_requests
+        .iter()
+        .map(|(syn, req)| (syn.map(|h| HirId(h.0 + hir_base)), req.clone()))
+        .collect();
+    Ok((body, entry.static_roots.clone(), import_requests))
+}
+
+/// Resolve a base module graph (e.g., `std/prelude` + SDK interfaces) while
+/// populating and reusing `cache` for source modules.
+pub fn resolve_base_with_cache(
+    mut inventory: Vec<ModuleSpec>,
+    roots: &[String],
+    mut read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+    cache: &mut ParsedModuleCache,
+) -> Mir {
+    inventory.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut mir = Mir::default();
+    let mut names = BTreeMap::<String, Vec<ModuleId>>::new();
+    for spec in &inventory {
+        let id = ModuleId(mir.modules.len().try_into().expect("module capacity"));
+        names.entry(spec.name.clone()).or_default().push(id);
+        mir.modules.push(Module {
+            native: spec.native.clone(),
+            name: spec.name.clone(),
+            kind: spec.kind,
+            state: ModuleState::Unloaded,
+            imports: vec![],
+        });
+    }
+    let implicit_map: BTreeMap<String, Vec<String>> = inventory
+        .iter()
+        .map(|s| (s.name.clone(), s.implicit_imports.clone()))
+        .collect();
+    mir.roots = roots
+        .iter()
+        .map(|root| lookup(&names, root.clone()))
+        .collect();
+    for root in &mir.roots {
+        if !matches!(root, ModuleTarget::Bound(_)) {
+            mir.diagnostics.push(crate::source::Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: match root {
+                    ModuleTarget::Unresolved(name) if name.starts_with("std/") => {
+                        format!("unknown built-in module {name:?}")
+                    }
+                    ModuleTarget::Unresolved(name) => format!("module {name:?} not found"),
+                    ModuleTarget::Conflicted(_) => {
+                        format!("module root has multiple inventory entries: {root:?}")
+                    }
+                    ModuleTarget::Bound(_) => unreachable!(),
+                },
+                locs: vec![],
+            });
+        }
+    }
+    let mut pending = mir.roots.iter().filter_map(bound).collect::<BTreeSet<_>>();
+    let mut demanded = BTreeSet::<String>::new();
+    let mut empty_meta = BTreeMap::new();
+    let mut newly_loaded = Vec::new();
+    run_worklist_cached(
+        &mut mir,
+        &mut names,
+        &implicit_map,
+        &mut pending,
+        &mut demanded,
+        &mut empty_meta,
+        &mut read,
+        cache,
+        &mut newly_loaded,
+    );
+    mir
+}
+
+/// Extend a cloned Pass-2 `Mir` snapshot with extra modules, `MetaModule`s, and
+/// root modules, returning a checkpoint for `symbol_resolve::resolve_incremental`.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_mir_with_roots(
+    mir: &mut Mir,
+    base_implicit_imports: &BTreeMap<String, Vec<String>>,
+    extra_inventory: Vec<ModuleSpec>,
+    roots: &[String],
+    mut meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
+    extra_sources: &BTreeMap<String, String>,
+    mut read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+    cache: &mut ParsedModuleCache,
+) -> crate::symbol_resolve::SymbolResolveCheckpoint {
+    let hir_start = mir.hir.len();
+    let resolve_slot_start = mir.resolve_slots.len();
+    let symbol_start = mir.symbols.len();
+    let scope_start = mir.scopes.len();
+    let import_start = mir.imports.len();
+
+    let mut names = BTreeMap::<String, Vec<ModuleId>>::new();
+    for (idx, module) in mir.modules.iter().enumerate() {
+        names
+            .entry(module.name.clone())
+            .or_default()
+            .push(ModuleId(idx as u32));
+    }
+    let mut implicit_map = BTreeMap::<String, Vec<String>>::new();
+    for spec in extra_inventory {
+        let id = ModuleId(mir.modules.len().try_into().expect("module capacity"));
+        names.entry(spec.name.clone()).or_default().push(id);
+        implicit_map.insert(spec.name.clone(), spec.implicit_imports);
+        mir.modules.push(Module {
+            native: spec.native,
+            name: spec.name,
+            kind: spec.kind,
+            state: ModuleState::Unloaded,
+            imports: vec![],
+        });
+    }
+    for (name, imports) in base_implicit_imports {
+        implicit_map
+            .entry(name.clone())
+            .or_insert_with(|| imports.clone());
+    }
+    for (src_name, src_text) in extra_sources {
+        if let Err(error) = mir.sources.try_add(src_name.clone(), src_text.clone()) {
+            mir.diagnostics.push(crate::source::Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: format!("cannot register DSL source {src_name}: {error}"),
+                locs: vec![],
+            });
+        }
+    }
+    mir.roots = roots
+        .iter()
+        .map(|root| lookup(&names, root.clone()))
+        .collect();
+    for root in &mir.roots {
+        if !matches!(root, ModuleTarget::Bound(_)) {
+            mir.diagnostics.push(crate::source::Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: match root {
+                    ModuleTarget::Unresolved(name) if name.starts_with("std/") => {
+                        format!("unknown built-in module {name:?}")
+                    }
+                    ModuleTarget::Unresolved(name) => format!("module {name:?} not found"),
+                    ModuleTarget::Conflicted(_) => {
+                        format!("module root has multiple inventory entries: {root:?}")
+                    }
+                    ModuleTarget::Bound(_) => unreachable!(),
+                },
+                locs: vec![],
+            });
+        }
+    }
+    let mut pending = mir.roots.iter().filter_map(bound).collect::<BTreeSet<_>>();
+    let mut demanded = BTreeSet::<String>::new();
+    let mut newly_loaded_modules = Vec::new();
+    run_worklist_cached(
+        mir,
+        &mut names,
+        &implicit_map,
+        &mut pending,
+        &mut demanded,
+        &mut meta_modules,
+        &mut read,
+        cache,
+        &mut newly_loaded_modules,
+    );
+    crate::symbol_resolve::SymbolResolveCheckpoint {
+        hir_start,
+        resolve_slot_start,
+        symbol_start,
+        scope_start,
+        import_start,
+        newly_loaded_modules,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worklist_cached(
+    mir: &mut Mir,
+    names: &mut BTreeMap<String, Vec<ModuleId>>,
+    implicit_map: &BTreeMap<String, Vec<String>>,
+    pending: &mut BTreeSet<ModuleId>,
+    demanded: &mut BTreeSet<String>,
+    meta_modules: &mut BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
+    read: &mut impl FnMut(ModuleId, &str) -> Result<String, String>,
+    cache: &mut ParsedModuleCache,
+    newly_loaded_modules: &mut Vec<ModuleId>,
+) {
+    while let Some(id) = pending.pop_first() {
+        if !matches!(mir.modules[id.index()].state, ModuleState::Unloaded) {
+            continue;
+        }
+        newly_loaded_modules.push(id);
+        let spec_name = mir.modules[id.index()].name.clone();
+        let spec_kind = mir.modules[id.index()].kind;
+        let implicit_imports = implicit_map.get(&spec_name).cloned().unwrap_or_default();
+        let mut meta_extra_modules = BTreeSet::<String>::new();
+        let (body, static_roots, explicit_requests) =
+            if let Some((dsl_source_name, dsl_source_text, meta_module)) =
+                meta_modules.remove(&spec_name)
+            {
+                let hir_start = mir.hir.len();
+                let source = if let Some(existing) = mir
+                    .sources
+                    .files()
+                    .find(|f| f.name.as_ref() == dsl_source_name)
+                    .map(|f| f.id())
+                {
+                    existing
+                } else {
+                    match mir.sources.try_add(dsl_source_name, dsl_source_text) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            let message =
+                                format!("cannot register meta module {spec_name}: {error}");
+                            mir.diagnostics.push(crate::source::Diagnostic {
+                                severity: crate::source::Severity::Error,
+                                message: message.clone(),
+                                locs: vec![],
+                            });
+                            mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                            continue;
+                        }
+                    }
+                };
+                meta_extra_modules = meta_module.referenced_modules(&spec_name);
+                let (body, diags) =
+                    crate::meta_lower::lower_meta_module(mir, id, source, meta_module);
+                let syntax_valid = diags.is_empty();
+                mir.diagnostics.extend(diags);
+                mir.modules[id.index()].state = ModuleState::Source {
+                    source,
+                    syntax_valid,
+                    cst: Default::default(),
+                    body,
+                };
+                let sroots = collect_static_roots(&mir.hir[hir_start..], id);
+                let reqs = collect_import_requests(mir, body);
+                (body, sroots, reqs)
+            } else if spec_kind == ModuleKind::Data {
+                let text = "use std::value::{ Value }; decl data: Value; pub use self::{ data };";
+                let source = match mir
+                    .sources
+                    .try_add(format!("{spec_name} (static contract)"), text)
+                {
+                    Ok(source) => source,
+                    Err(error) => {
+                        let message = format!("cannot register module {spec_name}: {error}");
+                        mir.diagnostics.push(crate::source::Diagnostic {
+                            severity: crate::source::Severity::Error,
+                            message: message.clone(),
+                            locs: vec![],
+                        });
+                        mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                        continue;
+                    }
+                };
+                let hir_start = mir.hir.len();
+                let parsed = crate::syntax::telora::parse_document(
+                    source,
+                    mir.sources.get(source).text().document().expect("code source"),
+                );
+                let lowered = hir_lower::lower_module(mir, id, source, &parsed.syntax);
+                mir.diagnostics.extend(parsed.diagnostics);
+                mir.diagnostics.extend(lowered.diagnostics);
+                let body = lowered.body;
+                mir.modules[id.index()].state = ModuleState::Data { body };
+                let sroots = collect_static_roots(&mir.hir[hir_start..], id);
+                let reqs = collect_import_requests(mir, body);
+                (body, sroots, reqs)
+            } else {
+                let text = match read(id, &spec_name) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        mir.diagnostics.push(crate::source::Diagnostic {
+                            severity: crate::source::Severity::Error,
+                            message: format!("cannot read module {spec_name}: {message}"),
+                            locs: vec![],
+                        });
+                        mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                        continue;
+                    }
+                };
+                if let Some(entry) = cache
+                    .entries
+                    .get(&spec_name)
+                    .filter(|e| cached_text_matches(e, &text))
+                {
+                    match splice_cached_module(mir, id, entry) {
+                        Ok(res) => res,
+                        Err(error) => {
+                            let message = format!("cannot register module {spec_name}: {error}");
+                            mir.diagnostics.push(crate::source::Diagnostic {
+                                severity: crate::source::Severity::Error,
+                                message: message.clone(),
+                                locs: vec![],
+                            });
+                            mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                            continue;
+                        }
+                    }
+                } else {
+                    let source = match mir.sources.try_add(spec_name.clone(), &text) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            let message = format!("cannot register module {spec_name}: {error}");
+                            mir.diagnostics.push(crate::source::Diagnostic {
+                                severity: crate::source::Severity::Error,
+                                message: message.clone(),
+                                locs: vec![],
+                            });
+                            mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                            continue;
+                        }
+                    };
+                    let hir_start = mir.hir.len();
+                    let slot_start = mir.resolve_slots.len();
+                    let diag_start = mir.diagnostics.len();
+                    let parsed = crate::syntax::telora::parse_document(
+                        source,
+                        mir.sources.get(source).text().document().expect("code source"),
+                    );
+                    let lowered = hir_lower::lower_module(mir, id, source, &parsed.syntax);
+                    let syntax_valid =
+                        parsed.diagnostics.is_empty() && lowered.diagnostics.is_empty();
+                    mir.diagnostics.extend(parsed.diagnostics);
+                    mir.diagnostics.extend(lowered.diagnostics);
+                    let body = lowered.body;
+                    mir.modules[id.index()].state = ModuleState::Source {
+                        source,
+                        syntax_valid,
+                        cst: Default::default(),
+                        body,
+                    };
+                    let entry = capture_cached_module(
+                        mir,
+                        id,
+                        source,
+                        &text,
+                        hir_start,
+                        slot_start,
+                        diag_start,
+                        body,
+                        syntax_valid,
+                    );
+                    let sroots = entry.static_roots.clone();
+                    let reqs = collect_import_requests(mir, body);
+                    cache.entries.insert(spec_name.clone(), entry);
+                    (body, sroots, reqs)
+                }
+            };
+        let mut requests = implicit_imports
+            .into_iter()
+            .map(|name| (None, name))
+            .collect::<Vec<_>>();
+        requests.extend(explicit_requests);
+        for extra in meta_extra_modules {
+            demanded.insert(extra.clone());
+            if let Some(target) = names
+                .get(&extra)
+                .and_then(|targets| (targets.len() == 1).then_some(targets[0]))
+            {
+                pending.insert(target);
+            }
+        }
+        for root in static_roots {
+            demanded.insert(root.clone());
+            if let Some(target) = names
+                .get(&root)
+                .and_then(|targets| (targets.len() == 1).then_some(targets[0]))
+            {
+                pending.insert(target);
+            }
+        }
+        for (syntax, request) in requests {
+            let resolved = canonical_request(&spec_name, &request);
+            let demanded_target = resolved
+                .as_ref()
+                .is_some_and(|name| demanded.contains(name));
+            let target = resolved
+                .as_ref()
+                .map(|name| lookup(names, name.clone()))
+                .unwrap_or_else(|| ModuleTarget::Unresolved(request.clone()));
+            if !matches!(target, ModuleTarget::Bound(_)) {
+                let location = mir.hir[syntax.unwrap_or(body).index()].location;
+                mir.diagnostics.push(crate::source::Diagnostic::error(
+                    format!("module import {request:?} is not resolved: {target:?}"),
+                    location,
+                ));
+            }
+            let lazy_std_child = spec_name == "std"
+                && syntax.is_some_and(|binding| {
+                    matches!(
+                        mir.hir[binding.index()].kind,
+                        HirKind::Binding {
+                            kind: BindingKind::Import,
+                            imported: None,
+                            ..
+                        }
+                    )
+                });
+            if let Some(target) = bound(&target)
+                && (!lazy_std_child || demanded_target)
+            {
+                pending.insert(target);
+            }
+            let edge = mir.imports.len();
+            mir.imports.push(Import {
+                owner: id,
+                syntax,
+                request,
+                target,
+            });
+            mir.modules[id.index()].imports.push(edge);
+        }
+    }
+}
+
 /// Inventory is independent of reachability. IDs are allocated before any read.
 pub fn resolve(
     inventory: Vec<ModuleSpec>,

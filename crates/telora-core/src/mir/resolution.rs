@@ -12,7 +12,7 @@ pub enum ResolveTask {
 
 /// `None` means not yet queried or waiting, not a negative semantic result.
 /// The graph keeps these facts so debug consumers never need to rerun queries.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct ResolutionFacts {
     pub namespaces: Vec<Option<Option<ModuleId>>>,
     pub constructors: Vec<Option<bool>>,

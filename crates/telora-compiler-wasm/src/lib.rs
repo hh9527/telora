@@ -32,9 +32,15 @@ struct LoadedSdk {
     stage0_wasms: BTreeMap<String, Vec<u8>>,
 }
 
+const MAX_BASE_SNAPSHOTS: usize = 4;
+
 struct CompilerState {
     sdk: Option<LoadedSdk>,
     stage0_cache: Stage0Cache,
+    parsed_cache: module_resolve::ParsedModuleCache,
+    base_snapshots: BTreeMap<Vec<String>, Mir>,
+    base_snapshot_order: Vec<Vec<String>>,
+    base_implicit_imports: BTreeMap<String, Vec<String>>,
     out: Vec<u8>,
     out_wasm: Vec<u8>,
 }
@@ -44,9 +50,19 @@ impl CompilerState {
         Self {
             sdk: None,
             stage0_cache: Stage0Cache::default(),
+            parsed_cache: module_resolve::ParsedModuleCache::default(),
+            base_snapshots: BTreeMap::new(),
+            base_snapshot_order: Vec::new(),
+            base_implicit_imports: BTreeMap::new(),
             out: Vec::new(),
             out_wasm: Vec::new(),
         }
+    }
+
+    fn clear_base_snapshots(&mut self) {
+        self.base_snapshots.clear();
+        self.base_snapshot_order.clear();
+        self.base_implicit_imports.clear();
     }
 
     fn set_out_json<T: Serialize>(&mut self, val: &T) -> u32 {
@@ -368,54 +384,137 @@ struct BundledDataMeta {
     format: String,
 }
 
-fn build_inventory_and_texts(
-    sdk: Option<&LoadedSdk>,
-    root_module: &str,
-    extra_meta_modules: &BTreeMap<String, MetaModule>,
-) -> (Vec<ModuleSpec>, BTreeMap<String, String>) {
+fn build_base_inventory(sdk: Option<&LoadedSdk>) -> (Vec<ModuleSpec>, BTreeMap<String, Vec<String>>) {
     let mut inventory = Vec::new();
-    let mut texts = BTreeMap::new();
-    for &(name, text) in BUILTINS {
+    let mut implicits = BTreeMap::new();
+    for &(name, _) in BUILTINS {
+        let imp = if name == "std/prelude" {
+            vec![]
+        } else {
+            vec!["std/prelude".into()]
+        };
+        implicits.insert(name.to_owned(), imp.clone());
         inventory.push(ModuleSpec {
             native: native_module(name),
             name: name.to_owned(),
             kind: ModuleKind::Source,
-            implicit_imports: if name == "std/prelude" {
-                vec![]
-            } else {
-                vec!["std/prelude".into()]
-            },
+            implicit_imports: imp,
         });
-        texts.insert(name.to_owned(), text.to_owned());
     }
     if let Some(sdk) = sdk {
         for iface in &sdk.meta.modules {
+            let imp = vec!["std/prelude".into()];
+            implicits.insert(iface.name.clone(), imp.clone());
             inventory.push(ModuleSpec {
                 native: None,
                 name: iface.name.clone(),
                 kind: ModuleKind::Source,
-                implicit_imports: vec!["std/prelude".into()],
-            });
-            texts.insert(iface.name.clone(), iface.source.clone());
-        }
-    }
-    for name in extra_meta_modules.keys() {
-        if name != root_module && !inventory.iter().any(|m| m.name == *name) {
-            inventory.push(ModuleSpec {
-                native: None,
-                name: name.clone(),
-                kind: ModuleKind::Source,
-                implicit_imports: vec!["std/prelude".into()],
+                implicit_imports: imp,
             });
         }
     }
-    inventory.push(ModuleSpec {
-        native: None,
-        name: root_module.to_owned(),
-        kind: ModuleKind::Source,
-        implicit_imports: vec!["std/prelude".into()],
-    });
-    (inventory, texts)
+    (inventory, implicits)
+}
+
+fn read_base_source(sdk: Option<&LoadedSdk>, name: &str) -> Result<String, String> {
+    if let Some(&(_, text)) = BUILTINS.iter().find(|&&(n, _)| n == name) {
+        return Ok(text.to_owned());
+    }
+    if let Some(sdk) = sdk
+        && let Some(iface) = sdk.meta.modules.iter().find(|m| m.name == name)
+    {
+        return Ok(iface.source.clone());
+    }
+    Err(format!("missing module {name:?}"))
+}
+
+fn is_builtin_module(name: &str) -> bool {
+    name != "std/prelude" && BUILTINS.iter().any(|&(n, _)| n == name)
+}
+
+fn collect_std_hints(
+    root_module: &str,
+    root_input: &RootInput<'_>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
+) -> Vec<String> {
+    let mut hints = BTreeSet::new();
+    let mut add_if_builtin = |name: String| {
+        if is_builtin_module(&name) {
+            hints.insert(name);
+        }
+    };
+    match root_input {
+        RootInput::Telora { source } => {
+            let mut rest = source.as_str();
+            while let Some(pos) = rest.find("std::") {
+                rest = &rest[pos + 5..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    add_if_builtin(format!("std/{}", &rest[..end]));
+                }
+            }
+        }
+        RootInput::Meta { meta_module, .. } => {
+            for m in meta_module.referenced_modules(root_module) {
+                add_if_builtin(m);
+            }
+        }
+    }
+    for (name, mm) in extra_meta_modules {
+        for m in mm.referenced_modules(name) {
+            add_if_builtin(m);
+        }
+    }
+    hints.into_iter().collect()
+}
+
+fn ensure_base_snapshot<'a>(
+    sdk: Option<&LoadedSdk>,
+    parsed_cache: &mut module_resolve::ParsedModuleCache,
+    base_snapshots: &'a mut BTreeMap<Vec<String>, Mir>,
+    base_snapshot_order: &mut Vec<Vec<String>>,
+    base_implicit_imports: &mut BTreeMap<String, Vec<String>>,
+    extra_std_roots: &[String],
+) -> &'a Mir {
+    let key = extra_std_roots.to_vec();
+    if let Some(pos) = base_snapshot_order.iter().position(|k| k == &key) {
+        let entry = base_snapshot_order.remove(pos);
+        base_snapshot_order.push(entry);
+    } else {
+        let (inventory, implicits) = build_base_inventory(sdk);
+        if base_implicit_imports.is_empty() {
+            *base_implicit_imports = implicits;
+        }
+        let mut roots = vec!["std/prelude".to_owned()];
+        if let Some(sdk) = sdk {
+            for iface in &sdk.meta.modules {
+                roots.push(iface.name.clone());
+            }
+        }
+        for name in extra_std_roots {
+            if !roots.iter().any(|r| r == name) {
+                roots.push(name.clone());
+            }
+        }
+        let mut mir = module_resolve::resolve_base_with_cache(
+            inventory,
+            &roots,
+            |_, name| read_base_source(sdk, name),
+            parsed_cache,
+        );
+        symbol_resolve::resolve(&mut mir);
+        if base_snapshots.len() >= MAX_BASE_SNAPSHOTS
+            && let Some(oldest) = base_snapshot_order.iter().position(|k| !k.is_empty())
+        {
+            let evicted = base_snapshot_order.remove(oldest);
+            base_snapshots.remove(&evicted);
+        }
+        base_snapshots.insert(key.clone(), mir);
+        base_snapshot_order.push(key.clone());
+    }
+    base_snapshots.get(&key).expect("base snapshot inserted")
 }
 
 fn check_module_conflict(sdk: Option<&LoadedSdk>, root_module: &str) -> Result<(), String> {
@@ -477,21 +576,35 @@ enum RootInput<'a> {
 }
 
 fn resolve_root_mir(
-    sdk: Option<&LoadedSdk>,
-    stage0_cache: &mut Stage0Cache,
+    state: &mut CompilerState,
     root_module: &str,
     root_input: RootInput<'_>,
     extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> Result<(Mir, Stage0Stats), ErrorResponse> {
-    if let Err(msg) = check_module_conflict(sdk, root_module) {
+    if let Err(msg) = check_module_conflict(state.sdk.as_ref(), root_module) {
         return Err(error_json(msg, vec![]));
     }
+    let std_hints = collect_std_hints(root_module, &root_input, extra_meta_modules);
+    let base_snapshot = ensure_base_snapshot(
+        state.sdk.as_ref(),
+        &mut state.parsed_cache,
+        &mut state.base_snapshots,
+        &mut state.base_snapshot_order,
+        &mut state.base_implicit_imports,
+        &std_hints,
+    );
+    let sdk = state.sdk.as_ref();
     let sdk_sha256 = sdk.map(|s| s.sdk_sha256.as_str()).unwrap_or("");
-    let before_stats = stage0_cache.stats.clone();
+    let before_stats = state.stage0_cache.stats.clone();
+    let base_implicit_imports = &state.base_implicit_imports;
+    let parsed_cache = &mut state.parsed_cache;
 
     struct WasmHost<'a> {
         sdk: Option<&'a LoadedSdk>,
         sdk_sha256: &'a str,
+        base_snapshot: &'a Mir,
+        base_implicit_imports: &'a BTreeMap<String, Vec<String>>,
+        parsed_cache: &'a mut module_resolve::ParsedModuleCache,
         root_module: String,
         root_source: Option<String>,
         meta_spec: Option<(String, String, BTreeMap<String, String>, &'a MetaModule)>,
@@ -505,63 +618,71 @@ fn resolve_root_mir(
             expanded: &BTreeSet<(String, String)>,
             cache: &mut Stage0Cache,
         ) -> Mir {
-            let (inventory, mut texts) =
-                build_inventory_and_texts(self.sdk, &self.root_module, self.extra_meta_modules);
-            let mut mir = if self.meta_spec.is_some() || !self.extra_meta_modules.is_empty() {
-                let mut meta_map: BTreeMap<String, (String, String, &MetaModule)> = BTreeMap::new();
-                for (name, mm) in self.extra_meta_modules {
-                    meta_map.insert(name.clone(), (format!("{name} (meta)"), String::new(), mm));
+            let mut mir = self.base_snapshot.clone_symbol_snapshot();
+            let mut extra_inventory = Vec::new();
+            for name in self.extra_meta_modules.keys() {
+                if name != &self.root_module && !mir.modules.iter().any(|m| m.name == *name) {
+                    extra_inventory.push(ModuleSpec {
+                        native: None,
+                        name: name.clone(),
+                        kind: ModuleKind::Source,
+                        implicit_imports: vec!["std/prelude".into()],
+                    });
                 }
-                let empty_sources = BTreeMap::new();
-                let extra_sources = if let Some((ref dsl_name, ref dsl_text, ref dsl_sources, meta_mod)) =
-                    self.meta_spec
-                {
-                    meta_map.insert(
-                        self.root_module.clone(),
-                        (dsl_name.clone(), dsl_text.clone(), meta_mod),
-                    );
-                    dsl_sources
-                } else {
-                    texts.insert(
-                        self.root_module.clone(),
-                        self.root_source.clone().unwrap_or_default(),
-                    );
-                    &empty_sources
-                };
-                let mut m = module_resolve::resolve_with_meta_modules_and_sources(
-                    inventory,
-                    &[self.root_module.clone()],
-                    meta_map,
-                    extra_sources,
-                    |_, name| {
-                        texts
-                            .get(name)
-                            .cloned()
-                            .ok_or_else(|| format!("missing module {name:?}"))
-                    },
-                );
-                if self.meta_spec.is_some()
-                    && let ModuleTarget::Bound(root_id) = m.roots[0]
-                {
-                    append_stage0_snippets_to_meta_root(&mut m, root_id, &self.meta_snippets);
-                }
-                m
-            } else {
-                texts.insert(
+            }
+            if !mir.modules.iter().any(|m| m.name == self.root_module) {
+                extra_inventory.push(ModuleSpec {
+                    native: None,
+                    name: self.root_module.clone(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: vec!["std/prelude".into()],
+                });
+            }
+            let mut meta_map: BTreeMap<String, (String, String, &MetaModule)> = BTreeMap::new();
+            for (name, mm) in self.extra_meta_modules {
+                meta_map.insert(name.clone(), (format!("{name} (meta)"), String::new(), mm));
+            }
+            let empty_sources = BTreeMap::new();
+            let extra_sources = if let Some((ref dsl_name, ref dsl_text, ref dsl_sources, meta_mod)) =
+                self.meta_spec
+            {
+                meta_map.insert(
                     self.root_module.clone(),
-                    self.root_source.clone().unwrap_or_default(),
+                    (dsl_name.clone(), dsl_text.clone(), meta_mod),
                 );
-                module_resolve::resolve(inventory, &[self.root_module.clone()], |_, name| {
-                    texts
-                        .get(name)
-                        .cloned()
-                        .ok_or_else(|| format!("missing module {name:?}"))
-                })
+                dsl_sources
+            } else {
+                &empty_sources
             };
+            let root_name = self.root_module.as_str();
+            let root_source = self.root_source.as_deref();
+            let sdk = self.sdk;
+            let cp = module_resolve::extend_mir_with_roots(
+                &mut mir,
+                self.base_implicit_imports,
+                extra_inventory,
+                &[self.root_module.clone()],
+                meta_map,
+                extra_sources,
+                |_, name| {
+                    if name == root_name
+                        && let Some(src) = root_source
+                    {
+                        return Ok(src.to_owned());
+                    }
+                    read_base_source(sdk, name)
+                },
+                self.parsed_cache,
+            );
+            if self.meta_spec.is_some()
+                && let ModuleTarget::Bound(root_id) = mir.roots[0]
+            {
+                append_stage0_snippets_to_meta_root(&mut mir, root_id, &self.meta_snippets);
+            }
             if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
                 return mir;
             }
-            symbol_resolve::resolve(&mut mir);
+            symbol_resolve::resolve_incremental(&mut mir, cp);
             if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
                 return mir;
             }
@@ -613,6 +734,9 @@ fn resolve_root_mir(
         RootInput::Telora { source } => WasmHost {
             sdk,
             sdk_sha256,
+            base_snapshot,
+            base_implicit_imports,
+            parsed_cache,
             root_module: root_module.to_owned(),
             root_source: Some(source),
             meta_spec: None,
@@ -627,6 +751,9 @@ fn resolve_root_mir(
         } => WasmHost {
             sdk,
             sdk_sha256,
+            base_snapshot,
+            base_implicit_imports,
+            parsed_cache,
             root_module: root_module.to_owned(),
             root_source: None,
             meta_spec: Some((dsl_source_name, dsl_source, dsl_sources, meta_module)),
@@ -635,14 +762,16 @@ fn resolve_root_mir(
         },
     };
 
-    let res = expand_auto_impls_wasm(sdk_sha256, stage0_cache, &mut host);
+    let res = expand_auto_impls_wasm(sdk_sha256, &mut state.stage0_cache, &mut host);
     let delta_stats = Stage0Stats {
-        rounds: stage0_cache.stats.rounds,
-        executions: stage0_cache
+        rounds: state.stage0_cache.stats.rounds,
+        executions: state
+            .stage0_cache
             .stats
             .executions
             .saturating_sub(before_stats.executions),
-        cache_hits: stage0_cache
+        cache_hits: state
+            .stage0_cache
             .stats
             .cache_hits
             .saturating_sub(before_stats.cache_hits),
@@ -730,8 +859,7 @@ fn compile_to_js_inner(
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
-        state.sdk.as_ref(),
-        &mut state.stage0_cache,
+        state,
         root_module,
         root_input,
         extra_meta_modules,
@@ -821,8 +949,7 @@ fn compile_to_wasm_inner(
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
-        state.sdk.as_ref(),
-        &mut state.stage0_cache,
+        state,
         root_module,
         root_input,
         extra_meta_modules,
@@ -917,6 +1044,7 @@ pub fn compiler_reset_sdk() {
         let mut st = s.borrow_mut();
         st.sdk = None;
         st.stage0_cache.clear();
+        st.clear_base_snapshots();
         st.out.clear();
         st.out_wasm.clear();
     });
@@ -944,6 +1072,7 @@ pub fn compiler_load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.stage0_cache.clear();
+        st.clear_base_snapshots();
         st.sdk = Some(LoadedSdk {
             meta: artifact.meta,
             sdk_sha256,
@@ -1094,8 +1223,7 @@ fn check_inner(
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
-        state.sdk.as_ref(),
-        &mut state.stage0_cache,
+        state,
         root_module,
         root_input,
         extra_meta_modules,

@@ -271,3 +271,198 @@ fn constructor_patterns_use_source_declarations_without_type_evaluation() {
     );
     assert!(!mir.resolve_slots.contains(&ResolveState::Pending));
 }
+
+#[test]
+fn incremental_base_snapshot_matches_full_resolution() {
+    use crate::mir_query::MirQuery;
+    use crate::static_sources::{BUILTINS, native_module};
+    use std::collections::BTreeMap;
+
+    let base_inventory = || -> (Vec<ModuleSpec>, BTreeMap<String, Vec<String>>) {
+        let mut inv = Vec::new();
+        let mut imps = BTreeMap::new();
+        for &(name, _) in BUILTINS {
+            let imp = if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            };
+            imps.insert(name.to_owned(), imp.clone());
+            inv.push(ModuleSpec {
+                native: native_module(name),
+                name: name.to_owned(),
+                kind: ModuleKind::Source,
+                implicit_imports: imp,
+            });
+        }
+        (inv, imps)
+    };
+    let read_builtin = |name: &str| -> Result<String, String> {
+        BUILTINS
+            .iter()
+            .find(|&&(n, _)| n == name)
+            .map(|&(_, s)| s.to_owned())
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    let summarize = |mir: &Mir| -> (Vec<String>, Vec<(String, Option<String>)>) {
+        let diags = mir.diagnostics.iter().map(|d| d.message.clone()).collect();
+        let mut exports = Vec::new();
+        if let Some(ModuleTarget::Bound(root_id)) = mir.roots.first() {
+            let q = MirQuery::new(mir);
+            for &sym in &mir.exports[root_id.index()] {
+                exports.push((mir.symbols[sym.index()].name.clone(), q.symbol_signature(sym)));
+            }
+        }
+        (diags, exports)
+    };
+
+    let mut cache = module_resolve::ParsedModuleCache::default();
+    let (inv, imps) = base_inventory();
+    let mut base = module_resolve::resolve_base_with_cache(
+        inv,
+        &["std/prelude".into()],
+        |_, n| read_builtin(n),
+        &mut cache,
+    );
+    resolve(&mut base);
+
+    // 1. Plain Telora root + on-demand unloaded stdlib module (std/regex)
+    let regex_src = "use std::regex as re;\npub def answer: Bool = re::compile(\"a+\").is_match(\"aaa\");";
+    let run_full_telora = |src: &str| {
+        let (mut inv, _) = base_inventory();
+        inv.push(ModuleSpec {
+            native: None,
+            name: "app".into(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        });
+        let mut m = module_resolve::resolve(inv, &["app".into()], |_, n| {
+            if n == "app" {
+                Ok(src.to_owned())
+            } else {
+                read_builtin(n)
+            }
+        });
+        resolve(&mut m);
+        crate::type_resolve::resolve(&mut m);
+        summarize(&m)
+    };
+    let run_inc_telora = |src: &str, cache: &mut module_resolve::ParsedModuleCache| {
+        let mut m = base.clone_symbol_snapshot();
+        let cp = module_resolve::extend_mir_with_roots(
+            &mut m,
+            &imps,
+            vec![ModuleSpec {
+                native: None,
+                name: "app".into(),
+                kind: ModuleKind::Source,
+                implicit_imports: vec!["std/prelude".into()],
+            }],
+            &["app".into()],
+            BTreeMap::new(),
+            &BTreeMap::new(),
+            |_, n| {
+                if n == "app" {
+                    Ok(src.to_owned())
+                } else {
+                    read_builtin(n)
+                }
+            },
+            cache,
+        );
+        resolve_incremental(&mut m, cp);
+        crate::type_resolve::resolve(&mut m);
+        summarize(&m)
+    };
+    assert_eq!(run_full_telora(regex_src), run_inc_telora(regex_src, &mut cache));
+    // Second run hits ParsedModuleCache for std/regex too.
+    assert_eq!(run_full_telora(regex_src), run_inc_telora(regex_src, &mut cache));
+
+    // 2. Unknown binding + static type error diagnostics match exactly
+    let bad_bind = "pub def answer: Int = no_such_var;";
+    assert_eq!(run_full_telora(bad_bind), run_inc_telora(bad_bind, &mut cache));
+    let bad_ty = "pub def answer: Int = \"oops\";";
+    assert_eq!(run_full_telora(bad_ty), run_inc_telora(bad_ty, &mut cache));
+
+    // 3. MetaModule root + extra_meta_modules + multi-file dsl_sources
+    let extra_mm: crate::meta_lower::MetaModule = serde_json::from_value(serde_json::json!({
+        "defs": [{
+            "name": "bonus",
+            "is_pub": true,
+            "ty": "Int",
+            "body": { "LitInt": 7 }
+        }]
+    }))
+    .unwrap();
+    let root_mm: crate::meta_lower::MetaModule = serde_json::from_value(serde_json::json!({
+        "defs": [{
+            "name": "answer",
+            "is_pub": true,
+            "ty": "Int",
+            "body": {
+                "Binary": [
+                    "+",
+                    { "SymRef": [{ "module": "extra_fe", "name": "bonus" }, []] },
+                    {
+                        "Spanned": [
+                            { "source": "other.dsl", "start": 0, "end": 2 },
+                            { "LitInt": 35 }
+                        ]
+                    }
+                ]
+            }
+        }]
+    }))
+    .unwrap();
+    let dsl_sources = BTreeMap::from([("other.dsl".into(), "35\n".into())]);
+    let (mut full_inv, _) = base_inventory();
+    for name in ["extra_fe", "dsl_root"] {
+        full_inv.push(ModuleSpec {
+            native: None,
+            name: name.into(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        });
+    }
+    let full_meta = BTreeMap::from([
+        ("extra_fe".into(), ("extra_fe (meta)".into(), String::new(), &extra_mm)),
+        ("dsl_root".into(), ("main.dsl".into(), "".into(), &root_mm)),
+    ]);
+    let mut full_m = module_resolve::resolve_with_meta_modules_and_sources(
+        full_inv,
+        &["dsl_root".into()],
+        full_meta,
+        &dsl_sources,
+        |_, n| read_builtin(n),
+    );
+    resolve(&mut full_m);
+    crate::type_resolve::resolve(&mut full_m);
+
+    let mut inc_m = base.clone_symbol_snapshot();
+    let inc_meta = BTreeMap::from([
+        ("extra_fe".into(), ("extra_fe (meta)".into(), String::new(), &extra_mm)),
+        ("dsl_root".into(), ("main.dsl".into(), "".into(), &root_mm)),
+    ]);
+    let cp = module_resolve::extend_mir_with_roots(
+        &mut inc_m,
+        &imps,
+        ["extra_fe", "dsl_root"]
+            .into_iter()
+            .map(|n| ModuleSpec {
+                native: None,
+                name: n.into(),
+                kind: ModuleKind::Source,
+                implicit_imports: vec!["std/prelude".into()],
+            })
+            .collect(),
+        &["dsl_root".into()],
+        inc_meta,
+        &dsl_sources,
+        |_, n| read_builtin(n),
+        &mut cache,
+    );
+    resolve_incremental(&mut inc_m, cp);
+    crate::type_resolve::resolve(&mut inc_m);
+    assert_eq!(summarize(&full_m), summarize(&inc_m));
+    assert!(summarize(&inc_m).0.is_empty(), "{:?}", summarize(&inc_m).0);
+}

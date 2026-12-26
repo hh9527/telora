@@ -11,9 +11,113 @@ use schedule::Scheduler;
 #[cfg(test)]
 mod tests;
 
+/// Checkpoint returned by `module_resolve::extend_mir_with_roots` so
+/// `resolve_incremental` only indexes and resolves newly appended entities.
+#[derive(Clone, Debug)]
+pub struct SymbolResolveCheckpoint {
+    pub hir_start: usize,
+    pub resolve_slot_start: usize,
+    pub symbol_start: usize,
+    pub scope_start: usize,
+    pub import_start: usize,
+    pub newly_loaded_modules: Vec<ModuleId>,
+}
+
 /// All names come from declarations and imports, including the prelude.
 pub fn resolve(mir: &mut Mir) {
     resolve_with_scheduler(mir, Scheduler::default());
+}
+
+/// Incrementally resolve newly appended modules/HIR nodes on top of a closed
+/// Pass-2 `Mir` snapshot produced by `resolve`.
+pub fn resolve_incremental(mir: &mut Mir, cp: SymbolResolveCheckpoint) {
+    assert!(
+        mir.symbols_closed,
+        "incremental symbol pass requires a closed base snapshot"
+    );
+    mir.symbols_closed = false;
+    mir.hir_scopes.resize(mir.hir.len(), None);
+    mir.hir_symbols.resize(mir.hir.len(), None);
+    mir.module_scopes.resize(mir.modules.len(), None);
+    mir.exports.resize_with(mir.modules.len(), Vec::new);
+    let mut pass = Pass {
+        mir,
+        scheduler: Scheduler::default(),
+        import_edges: BTreeMap::new(),
+    };
+    for (id, edge) in pass.mir.imports.iter().enumerate() {
+        if let Some(syntax) = edge.syntax {
+            pass.import_edges.insert(syntax, id);
+        }
+    }
+    for &module in &cp.newly_loaded_modules {
+        let index = module.index();
+        match pass.mir.modules[index].state {
+            ModuleState::Source { body, .. } | ModuleState::Data { body } => {
+                let scope = pass.scope(module, None);
+                pass.mir.module_scopes[index] = Some(scope);
+                pass.index_block(body, scope);
+                let implicit = pass.mir.modules[index]
+                    .imports
+                    .iter()
+                    .copied()
+                    .filter(|edge| pass.mir.imports[*edge].syntax.is_none())
+                    .collect::<Vec<_>>();
+                pass.mir.scopes[scope.index()].open_imports.extend(implicit);
+                pass.index_exports(module, body);
+            }
+            _ => {}
+        }
+    }
+    if pass.mir.symbols[cp.symbol_start..]
+        .iter()
+        .any(|s| s.kind == SymbolKind::Declaration(BindingKind::NativeType))
+    {
+        pass.link_native_types_from(cp.symbol_start);
+    }
+    let scope_range = cp.scope_start..pass.mir.scopes.len();
+    pass.diagnose_duplicates_in(false, scope_range.clone(), &cp.newly_loaded_modules);
+    pass.mir
+        .resolution_facts
+        .namespaces
+        .resize(pass.mir.symbols.len(), None);
+    pass.mir
+        .resolution_facts
+        .constructors
+        .resize(pass.mir.symbols.len(), None);
+    pass.mir
+        .resolution_facts
+        .constructor_namespaces
+        .resize(pass.mir.hir.len(), None);
+    for id in cp.symbol_start..pass.mir.symbols.len() {
+        pass.scheduler
+            .enqueue(ResolveTask::Symbol(SymbolId(id as u32)));
+    }
+    pass.drain();
+    pass.emit_unresolved_import_export_diags(cp.symbol_start..pass.mir.symbols.len());
+    pass.diagnose_duplicates_in(true, scope_range, &[]);
+    for id in cp.hir_start..pass.mir.hir.len() {
+        if pass.mir.hir[id].resolution.is_some() {
+            pass.scheduler
+                .enqueue(ResolveTask::Reference(HirId(id as u32)));
+        }
+    }
+    pass.drain();
+    let suppressed = pass.compute_suppressed_from(cp.hir_start);
+    pass.emit_unresolved_reference_diags(cp.hir_start..pass.mir.hir.len(), &suppressed);
+    assert!(
+        pass.mir.symbols[cp.symbol_start..]
+            .iter()
+            .all(|symbol| symbol.resolution != ResolveState::Pending)
+    );
+    pass.mir.symbols_closed = true;
+    pass.mir.diagnostics.sort_by(|a, b| {
+        a.locs
+            .first()
+            .cmp(&b.locs.first())
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    pass.mir.diagnostics.dedup();
 }
 
 fn resolve_with_scheduler(mir: &mut Mir, scheduler: Scheduler) {
@@ -74,37 +178,7 @@ fn resolve_with_scheduler(mir: &mut Mir, scheduler: Scheduler) {
             .enqueue(ResolveTask::Symbol(SymbolId(id as u32)));
     }
     pass.drain();
-    for id in 0..pass.mir.symbols.len() {
-        let state = pass.mir.symbols[id].resolution.clone();
-        let symbol = &pass.mir.symbols[id];
-        if state == ResolveState::Unresolved
-            && matches!(symbol.kind, SymbolKind::Import | SymbolKind::Export)
-        {
-            let declaration = symbol.declarations[0];
-            let location = pass.mir.hir[declaration.index()].location;
-            let message = if symbol.kind == SymbolKind::Import {
-                let imported = match &pass.mir.hir[declaration.index()].kind {
-                    HirKind::Binding {
-                        imported: Some(name),
-                        ..
-                    } => name,
-                    _ => &symbol.name,
-                };
-                match pass.import_edges.get(&declaration) {
-                    Some(edge) => format!(
-                        "unknown imported binding {imported:?} from {:?}",
-                        pass.mir.imports[*edge].request
-                    ),
-                    None => format!("unknown imported binding {imported:?}"),
-                }
-            } else {
-                format!("unknown exported binding {:?}", symbol.name)
-            };
-            pass.mir
-                .diagnostics
-                .push(Diagnostic::error(message, location));
-        }
-    }
+    pass.emit_unresolved_import_export_diags(0..pass.mir.symbols.len());
     pass.diagnose_duplicates(true);
     for id in 0..pass.mir.hir.len() {
         if pass.mir.hir[id].resolution.is_some() {
@@ -113,55 +187,8 @@ fn resolve_with_scheduler(mir: &mut Mir, scheduler: Scheduler) {
         }
     }
     pass.drain();
-    let mut suppressed = pass.mir.quote_template_nodes();
-    for node in &pass.mir.hir {
-        if matches!(node.kind, HirKind::TraitAttribute { .. }) {
-            for edge in &node.children {
-                if edge.role == Role::Decorator {
-                    for arg_edge in &pass.mir.hir[edge.node.index()].children {
-                        if arg_edge.role == Role::Argument {
-                            if let HirKind::Variable(name) = &pass.mir.hir[arg_edge.node.index()].kind
-                                && matches!(name.as_str(), "Type" | "Field" | "Variant")
-                            {
-                                suppressed[arg_edge.node.index()] = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (index, node) in pass.mir.hir.iter().enumerate() {
-        if suppressed[index] {
-            continue;
-        }
-        if let Some(slot) = node.resolution {
-            assert_ne!(pass.mir.resolve_slots[slot.index()], ResolveState::Pending);
-            if pass.mir.resolve_slots[slot.index()] == ResolveState::Unresolved {
-                let name = match &node.kind {
-                    HirKind::Variable(name) | HirKind::PatternName(name) | HirKind::Name(name) => {
-                        Some(name.as_str())
-                    }
-                    HirKind::StaticPath(path) => path.last().map(String::as_str),
-                    HirKind::Field | HirKind::MethodTarget => node
-                        .children
-                        .iter()
-                        .find(|edge| edge.role == Role::Name)
-                        .and_then(|edge| match &pass.mir.hir[edge.node.index()].kind {
-                            HirKind::Name(name) => Some(name.as_str()),
-                            _ => None,
-                        }),
-                    _ => None,
-                };
-                if let Some(name) = name {
-                    pass.mir.diagnostics.push(Diagnostic::error(
-                        format!("unknown binding {name:?}"),
-                        node.location,
-                    ));
-                }
-            }
-        }
-    }
+    let suppressed = pass.compute_suppressed_from(0);
+    pass.emit_unresolved_reference_diags(0..pass.mir.hir.len(), &suppressed);
     assert!(
         pass.mir
             .symbols
@@ -194,8 +221,18 @@ type IndexTask = (HirId, ScopeId, IndexPass);
 
 impl Pass<'_> {
     fn link_native_types(&mut self) {
+        self.link_native_types_from(0);
+    }
+
+    fn link_native_types_from(&mut self, start: usize) {
         let mut slots = BTreeMap::<NativeTypeId, Vec<SymbolId>>::new();
-        for index in 0..self.mir.symbols.len() {
+        for index in 0..start {
+            if let Some(id) = self.mir.symbols[index].native_type {
+                slots.entry(id).or_default().push(SymbolId(index as u32));
+            }
+        }
+        let mut touched_slots = std::collections::BTreeSet::new();
+        for index in start..self.mir.symbols.len() {
             let symbol = &self.mir.symbols[index];
             if symbol.kind != SymbolKind::Declaration(BindingKind::NativeType) {
                 continue;
@@ -220,6 +257,7 @@ impl Pass<'_> {
             if let Some(id) = registered {
                 self.mir.symbols[index].native_type = Some(id);
                 slots.entry(id).or_default().push(SymbolId(index as u32));
+                touched_slots.insert(id);
             } else {
                 self.mir.symbols[index].resolution = ResolveState::Unresolved;
                 self.mir.diagnostics.push(Diagnostic::error(
@@ -229,7 +267,7 @@ impl Pass<'_> {
             }
         }
         for (native, symbols) in slots {
-            if symbols.len() < 2 {
+            if !touched_slots.contains(&native) || symbols.len() < 2 {
                 continue;
             }
             let conflict = ConflictId(self.mir.resolve_conflicts.len() as u32);
@@ -246,6 +284,140 @@ impl Pass<'_> {
                     "duplicate native type slot",
                     self.mir.hir[declaration.index()].location,
                 ));
+            }
+        }
+    }
+
+    fn emit_unresolved_import_export_diags(&mut self, range: std::ops::Range<usize>) {
+        for id in range {
+            let state = self.mir.symbols[id].resolution.clone();
+            let symbol = &self.mir.symbols[id];
+            if state == ResolveState::Unresolved
+                && matches!(symbol.kind, SymbolKind::Import | SymbolKind::Export)
+            {
+                let declaration = symbol.declarations[0];
+                let location = self.mir.hir[declaration.index()].location;
+                let message = if symbol.kind == SymbolKind::Import {
+                    let imported = match &self.mir.hir[declaration.index()].kind {
+                        HirKind::Binding {
+                            imported: Some(name),
+                            ..
+                        } => name,
+                        _ => &symbol.name,
+                    };
+                    match self.import_edges.get(&declaration) {
+                        Some(edge) => format!(
+                            "unknown imported binding {imported:?} from {:?}",
+                            self.mir.imports[*edge].request
+                        ),
+                        None => format!("unknown imported binding {imported:?}"),
+                    }
+                } else {
+                    format!("unknown exported binding {:?}", symbol.name)
+                };
+                self.mir
+                    .diagnostics
+                    .push(Diagnostic::error(message, location));
+            }
+        }
+    }
+
+    fn compute_suppressed_from(&self, hir_start: usize) -> Vec<bool> {
+        let len = self.mir.hir.len();
+        let mut suppressed = vec![false; len];
+        let mut stack: Vec<(HirId, bool)> = self.mir.hir[hir_start..]
+            .iter()
+            .filter_map(|n| {
+                if matches!(n.kind, HirKind::Quote) {
+                    n.children
+                        .iter()
+                        .find(|e| e.role == Role::Template)
+                        .map(|e| (e.node, true))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        while let Some((node, in_quote)) = stack.pop() {
+            if !in_quote {
+                continue;
+            }
+            let idx = node.index();
+            match &self.mir.hir[idx].kind {
+                HirKind::Splice | HirKind::SpliceSpread | HirKind::SplicePath(_) => {
+                    suppressed[idx] = true;
+                }
+                HirKind::SpliceField => {
+                    suppressed[idx] = true;
+                    for edge in &self.mir.hir[idx].children {
+                        if edge.role == Role::Receiver {
+                            stack.push((edge.node, true));
+                        }
+                    }
+                }
+                _ => {
+                    suppressed[idx] = true;
+                    for edge in &self.mir.hir[idx].children {
+                        stack.push((edge.node, true));
+                    }
+                }
+            }
+        }
+        for node in &self.mir.hir[hir_start..] {
+            if matches!(node.kind, HirKind::TraitAttribute { .. }) {
+                for edge in &node.children {
+                    if edge.role == Role::Decorator {
+                        for arg_edge in &self.mir.hir[edge.node.index()].children {
+                            if arg_edge.role == Role::Argument
+                                && let HirKind::Variable(name) =
+                                    &self.mir.hir[arg_edge.node.index()].kind
+                                && matches!(name.as_str(), "Type" | "Field" | "Variant")
+                            {
+                                suppressed[arg_edge.node.index()] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        suppressed
+    }
+
+    fn emit_unresolved_reference_diags(
+        &mut self,
+        range: std::ops::Range<usize>,
+        suppressed: &[bool],
+    ) {
+        for index in range {
+            if suppressed[index] {
+                continue;
+            }
+            let node = &self.mir.hir[index];
+            if let Some(slot) = node.resolution {
+                assert_ne!(self.mir.resolve_slots[slot.index()], ResolveState::Pending);
+                if self.mir.resolve_slots[slot.index()] == ResolveState::Unresolved {
+                    let name = match &node.kind {
+                        HirKind::Variable(name)
+                        | HirKind::PatternName(name)
+                        | HirKind::Name(name) => Some(name.as_str()),
+                        HirKind::StaticPath(path) => path.last().map(String::as_str),
+                        HirKind::Field | HirKind::MethodTarget => node
+                            .children
+                            .iter()
+                            .find(|edge| edge.role == Role::Name)
+                            .and_then(|edge| match &self.mir.hir[edge.node.index()].kind {
+                                HirKind::Name(name) => Some(name.as_str()),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            format!("unknown binding {name:?}"),
+                            node.location,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -495,7 +667,19 @@ impl Pass<'_> {
         ResolveState::Conflicted(id)
     }
     fn diagnose_duplicates(&mut self, patterns: bool) {
-        for scope in 0..self.mir.scopes.len() {
+        let all_modules: Vec<ModuleId> = (0..self.mir.exports.len())
+            .map(|i| ModuleId(i as u32))
+            .collect();
+        self.diagnose_duplicates_in(patterns, 0..self.mir.scopes.len(), &all_modules);
+    }
+
+    fn diagnose_duplicates_in(
+        &mut self,
+        patterns: bool,
+        scope_range: std::ops::Range<usize>,
+        export_modules: &[ModuleId],
+    ) {
+        for scope in scope_range {
             let mut groups = BTreeMap::<String, Vec<SymbolId>>::new();
             for binding in &self.mir.scopes[scope].bindings {
                 let symbol = &self.mir.symbols[binding.symbol.index()];
@@ -545,7 +729,8 @@ impl Pass<'_> {
             }
         }
         if !patterns {
-            for module in 0..self.mir.exports.len() {
+            for &module_id in export_modules {
+                let module = module_id.index();
                 let mut groups = BTreeMap::<String, Vec<SymbolId>>::new();
                 for &id in &self.mir.exports[module] {
                     groups

@@ -245,7 +245,7 @@ pub struct NativeModule {
     pub types: Vec<(u32, NativeTypeRule)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Import {
     pub owner: ModuleId,
     /// None for a configured implicit dependency, such as the prelude.
@@ -277,7 +277,7 @@ pub enum SymbolKind {
     Export,
     Namespace(ModuleId),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Symbol {
     pub native_type: Option<NativeTypeId>,
     pub module: Option<ModuleId>,
@@ -292,14 +292,14 @@ pub struct ScopeBinding {
     pub symbol: SymbolId,
     pub after: Option<HirId>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Scope {
     pub parent: Option<ScopeId>,
     pub module: ModuleId,
     pub bindings: Vec<ScopeBinding>,
     pub open_imports: Vec<usize>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ResolveConflict {
     DuplicateDefinition {
         name: String,
@@ -592,7 +592,7 @@ pub enum ResolveFailure {
 
 /// Syntax-owned type slots use the HIR node's index; additional inference slots
 /// may be appended later without changing those identities.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HirNode {
     pub module: ModuleId,
     /// Logical reference into this module's CST; synthesized nodes can share
@@ -672,7 +672,7 @@ pub enum TypeOperation {
 
 /// Each operation retains its syntax payload and explicitly labelled child
 /// edges. No node owns another HIR node or contains a resolved type descriptor.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum HirKind {
     /// A required semantic position for which syntax supplied no information.
     /// It contributes no evidence and cannot be sealed or evaluated.
@@ -883,6 +883,62 @@ impl Mir {
         });
         self.ty_slots.push(TypeState::Unknown);
         id
+    }
+
+    /// Clone Pass 1 + Pass 2 state so incremental callers can extend a closed
+    /// symbol snapshot without re-parsing or re-resolving base modules.
+    /// CST payloads are omitted on cloned `ModuleState::Source` entries.
+    pub fn clone_symbol_snapshot(&self) -> Self {
+        assert!(
+            !self.types_solved && self.type_terms.is_empty(),
+            "symbol snapshot must be taken before type_resolve"
+        );
+        let modules = self
+            .modules
+            .iter()
+            .map(|m| Module {
+                native: m.native.clone(),
+                name: m.name.clone(),
+                kind: m.kind,
+                state: match &m.state {
+                    ModuleState::Unloaded => ModuleState::Unloaded,
+                    ModuleState::Source {
+                        source,
+                        syntax_valid,
+                        body,
+                        ..
+                    } => ModuleState::Source {
+                        source: *source,
+                        syntax_valid: *syntax_valid,
+                        cst: CstData::default(),
+                        body: *body,
+                    },
+                    ModuleState::Data { body } => ModuleState::Data { body: *body },
+                    ModuleState::Unavailable(msg) => ModuleState::Unavailable(msg.clone()),
+                },
+                imports: m.imports.clone(),
+            })
+            .collect();
+        Self {
+            sources: self.sources.clone(),
+            modules,
+            roots: self.roots.clone(),
+            imports: self.imports.clone(),
+            hir: self.hir.clone(),
+            resolve_slots: self.resolve_slots.clone(),
+            symbols: self.symbols.clone(),
+            scopes: self.scopes.clone(),
+            hir_scopes: self.hir_scopes.clone(),
+            hir_symbols: self.hir_symbols.clone(),
+            module_scopes: self.module_scopes.clone(),
+            exports: self.exports.clone(),
+            resolve_conflicts: self.resolve_conflicts.clone(),
+            resolution_facts: self.resolution_facts.clone(),
+            symbols_closed: self.symbols_closed,
+            ty_slots: self.ty_slots.clone(),
+            diagnostics: self.diagnostics.clone(),
+            ..Self::default()
+        }
     }
 
     /// A read-only dump: never resolves a name, shortens a proxy or evaluates code.
