@@ -212,6 +212,14 @@ let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1")
 
 生成的代码实现 `telora_core::cst::SyntaxSchema`，可通过 `compiled_frontend()` 直接在 Rust 中构造 `telora_core::cst::CompiledFrontend<MyDsl>`，复用强类型 `TokenKind` / `NodeKind` / `LexMode` 枚举。
 
+### LSP / 编辑器底座（`LineIndex` + 偏移导航 + 友好诊断）
+
+`std::parser` 内置完整的 LSP / 编辑器支持（Rust `telora_core::cst` 提供同名对应 API）：
+
+- **`LineIndex`**：`par::line_index(src)` 支持 O(log L) byte offset ↔ 1-based `LineCol`（Unicode 标量列）及 0-based `LspPos` / `LspRange`（UTF-16 代码单元，正确处理 CJK / 4 字节 emoji 代理对与 `\r\n`），并提供反向 `li.offset_of(lsp_pos)`（不拆分代理对）。
+- **偏移导航**：`tree.token_at_offset(off)`、`tree.token_covering_offset(off)`（边界优先非 trivia）、`tree.ancestors_at_offset(off)`、`tree.node_at_offset(off)`、`tree.enclosing_of(off, kind_id)`、`tree.covering_node(start, end)`（`SyntaxNode` 同名方法可用于任意子树）。
+- **友好诊断**：`g.diagnostics(tree, src) -> Array(ParseDiagnostic)` 与 `g.format_diagnostics(filename, tree, src) -> String`，把 `(tok_pos, expected, actual)` 渲染为带行列号、固定字面量名（如 `';'`）、`expression` / `end of file` 与 `^^^` 指示符的诊断片段。
+
 ### 与 `quote!` / `std::meta` 联动（零源码前端）
 
 `par::emit_precompiled_meta_module(g)` 会直接产出包含完整强类型前端（`TLX2_TABLE` / `TPX1_TABLE` 经 `meta::Expr::LitBytes` 嵌入、`TokenKind` / `NodeKind` / `LexMode` 枚举、`*Node` 包装 struct 及 `inherent_impls`、`parse` / `parse_view` / `parse_root`）的 JSON 安全 `std::meta::Module`。在 `telora-compiler-wasm` 中可通过 `extra_meta_modules` 直接挂载并被用户脚本 `use my_fe as fe;` 导入，无需携带生成源码。

@@ -1943,3 +1943,144 @@ pub def answer: (Array(String), Int, Bool, Bool, Bool) = {
     assert_eq!(uf[3], GcValue::Bool(true));
     assert_eq!(uf[4], GcValue::Bool(true));
 }
+
+#[test]
+fn lsp_line_index_offset_nav_and_diagnostics_parity() {
+    let source = r#"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "lsp_mini",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr").req(),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [par::n_infix_left(10, "Plus", "BinaryExpr")],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (Int, String, Int, Int, Int, Int, Int, Int, String, String, String, String, String, Int, String) = {
+    # 1) LineIndex with CRLF, CJK (3B, UTF-16=1), and Emoji (4B, UTF-16=2)
+    let sample = "let a = 甲😀;\r\nlet b = 1;";
+    let li = par::line_index(sample);
+    let after_emoji = 15; # "let a = "(8) + "甲"(3) + "😀"(4)
+    let lc = li.line_col(after_emoji);
+    let lp = li.lsp_pos(after_emoji);
+    let inv_exact = li.offset_of(lp);
+    let inv_mid = li.offset_of({ line: 0, character: 10 }); # inside surrogate pair -> clamp to byte 11
+    let inv_l2 = li.offset_of({ line: 1, character: 4 }); # "let " on line 2 -> byte 14 + 4 = 18
+
+    # 2) Offset navigation
+    let ok_src = "let foo = 1 + 2;\n";
+    let tree = g.parse(ok_src);
+    let tok_inside = match tree.token_at_offset(5) { Some(tk) => tk.text(), None => "" };
+    let tok_left_edge = match tree.token_covering_offset(4) { Some(tk) => tk.text(), None => "" };
+    let tok_right_edge = match tree.token_covering_offset(7) { Some(tk) => tk.text(), None => "" };
+    let tok_eof = match tree.token_covering_offset(17) { Some(tk) => tk.text(), None => "" };
+    let anc = tree.ancestors_at_offset(10); # "1" inside BinaryExpr inside Expr inside LetStmt inside Program
+    let inner_name = g.node_name(tree.node_at_offset(10).kind());
+    let enc_stmt = match tree.enclosing_of(10, g.node_id("LetStmt")) {
+        Some(sn) => g.node_name(sn.kind()),
+        None => "",
+    };
+    let cov_name = g.node_name(tree.covering_node(10, 15).kind());
+
+    # 3) Friendly diagnostics & snippet rendering
+    let bad_src = "let x = 1\nlet y = ;";
+    let bad_tree = g.parse(bad_src);
+    let diags = g.diagnostics(bad_tree, bad_src);
+    let formatted = g.format_diagnostics("demo.mini", bad_tree, bad_src);
+    (
+        li.line_count(),
+        li.line_text(0),
+        lc.line,
+        lc.col,
+        lp.character,
+        inv_exact,
+        inv_mid,
+        inv_l2,
+        tok_inside,
+        tok_left_edge,
+        tok_right_edge,
+        tok_eof,
+        enc_stmt,
+        array::length(anc),
+        formatted,
+    )
+};
+"#;
+    let w_val = eval_val(source);
+    let GcValue::Tuple(f) = &w_val else {
+        panic!("expected tuple, got {w_val:?}");
+    };
+    assert_eq!(f[0], GcValue::Int(2)); // line_count
+    assert_eq!(f[1], GcValue::String("let a = 甲😀;".into())); // line_text(0) strips \r\n
+    assert_eq!(f[2], GcValue::Int(1)); // lc.line
+    assert_eq!(f[3], GcValue::Int(11)); // lc.col (8 + 1 + 1 + 1)
+    assert_eq!(f[4], GcValue::Int(11)); // lsp utf-16 character (8 + 1 + 2)
+    assert_eq!(f[5], GcValue::Int(15)); // inv_exact
+    assert_eq!(f[6], GcValue::Int(11)); // inv_mid clamps before surrogate pair
+    assert_eq!(f[7], GcValue::Int(22)); // "let a = 甲😀;\r\n"(18) + 4 = 22
+    assert_eq!(f[8], GcValue::String("foo".into())); // token_at_offset(5)
+    assert_eq!(f[9], GcValue::String("foo".into())); // |foo
+    assert_eq!(f[10], GcValue::String("foo".into())); // foo| (prefers non-trivia left)
+    assert_eq!(f[11], GcValue::String("\n".into())); // EOF covers trailing newline token
+    assert_eq!(f[12], GcValue::String("LetStmt".into())); // enclosing_of
+    let anc_len = match f[13] { GcValue::Int(n) => n, ref v => panic!("anc_len: {v:?}") };
+    assert!(anc_len >= 3, "expected ancestor chain depth >= 3, got {anc_len}");
+    let GcValue::String(formatted) = &f[14] else {
+        panic!("expected formatted string");
+    };
+    assert!(formatted.contains("demo.mini:"), "missing filename: {formatted}");
+    assert!(formatted.contains("error:"), "missing error header: {formatted}");
+    assert!(formatted.contains("';'"), "expected quoted fixed token: {formatted}");
+    assert!(formatted.contains("^"), "missing caret underline: {formatted}");
+
+    let j_val = run_js_answer(source);
+    let ja = j_val.as_array().expect("js tuple");
+    assert_eq!(ja[0].as_i64(), Some(2));
+    assert_eq!(ja[1].as_str(), Some("let a = 甲😀;"));
+    assert_eq!(ja[2].as_i64(), Some(1));
+    assert_eq!(ja[3].as_i64(), Some(11));
+    assert_eq!(ja[4].as_i64(), Some(11));
+    assert_eq!(ja[5].as_i64(), Some(15));
+    assert_eq!(ja[6].as_i64(), Some(11));
+    assert_eq!(ja[7].as_i64(), Some(22));
+    assert_eq!(ja[8].as_str(), Some("foo"));
+    assert_eq!(ja[9].as_str(), Some("foo"));
+    assert_eq!(ja[10].as_str(), Some("foo"));
+    assert_eq!(ja[11].as_str(), Some("\n"));
+    assert_eq!(ja[12].as_str(), Some("LetStmt"));
+    assert_eq!(ja[13].as_i64(), Some(anc_len));
+    assert_eq!(ja[14].as_str(), Some(formatted.as_str()), "WasmGC vs JS formatted diagnostic mismatch");
+}

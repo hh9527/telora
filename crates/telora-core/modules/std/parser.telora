@@ -2161,6 +2161,24 @@ impl CstTree {
         }
     };
     pub def reconstruct: Fn(Self) -> String = fn(tree) { reconstruct_tree(tree) };
+    pub def token_at_offset: Fn(Self, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+        token_at_offset(tree, byte_off)
+    };
+    pub def token_covering_offset: Fn(Self, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+        token_covering_offset(tree, byte_off)
+    };
+    pub def ancestors_at_offset: Fn(Self, Int) -> Array(SyntaxNode) = fn(tree, byte_off) {
+        ancestors_at_offset(tree.root_view(), byte_off)
+    };
+    pub def node_at_offset: Fn(Self, Int) -> SyntaxNode = fn(tree, byte_off) {
+        node_at_offset(tree.root_view(), byte_off)
+    };
+    pub def enclosing_of: Fn(Self, Int, Int) -> Option(SyntaxNode) = fn(tree, byte_off, kind_id) {
+        enclosing_of(tree.root_view(), byte_off, kind_id)
+    };
+    pub def covering_node: Fn(Self, Int, Int) -> SyntaxNode = fn(tree, start_off, end_off) {
+        covering_node(tree.root_view(), start_off, end_off)
+    };
 };
 
 impl SyntaxToken {
@@ -2271,6 +2289,18 @@ impl SyntaxNode {
     pub def fold_children_of: for(A) Fn(Self, Int, A, Fn(A, SyntaxNode) -> A) -> A = fn(sn, k, init, f) {
         fold_child_nodes_of(sn.node, k, init, fn(acc, sub) { f(acc, { tree: sn.tree, node: sub }) })
     };
+    pub def ancestors_at_offset: Fn(Self, Int) -> Array(SyntaxNode) = fn(sn, byte_off) {
+        ancestors_at_offset(sn, byte_off)
+    };
+    pub def node_at_offset: Fn(Self, Int) -> SyntaxNode = fn(sn, byte_off) {
+        node_at_offset(sn, byte_off)
+    };
+    pub def enclosing_of: Fn(Self, Int, Int) -> Option(SyntaxNode) = fn(sn, byte_off, kind_id) {
+        enclosing_of(sn, byte_off, kind_id)
+    };
+    pub def covering_node: Fn(Self, Int, Int) -> SyntaxNode = fn(sn, start_off, end_off) {
+        covering_node(sn, start_off, end_off)
+    };
 };
 
 impl CompiledGrammar {
@@ -2284,7 +2314,573 @@ impl CompiledGrammar {
     pub def node_name: Fn(Self, Int) -> String = fn(g, id) { node_name(g, id) };
     pub def tlx2: Fn(Self) -> Bytes = fn(g) { grammar_tlx2(g) };
     pub def tpx1: Fn(Self) -> Bytes = fn(g) { grammar_tpx1(g) };
+    pub def diagnostics: Fn(Self, CstTree, String) -> Array(ParseDiagnostic) = fn(g, tree, src) {
+        grammar_diagnostics(g, tree, src)
+    };
+    pub def format_diagnostics: Fn(Self, String, CstTree, String) -> String = fn(g, filename, tree, src) {
+        format_diagnostics(filename, g, tree, src)
+    };
 };
+
+# ============================================================================
+# LSP / Editor Foundation (`LineIndex`, Offset Navigation, Friendly Diagnostics)
+# ============================================================================
+
+type LineCol = struct { line: Int, col: Int };
+type LspPos = struct { line: Int, character: Int };
+type LspRange = struct { start: LspPos, end: LspPos };
+type LineIndex = struct { src: String, line_starts: Array(Int), byte_len: Int };
+
+type ParseDiagnostic = struct {
+    message: String,
+    start: Int,
+    end: Int,
+    line_col: LineCol,
+    range: LspRange,
+    expected_id: Int,
+    actual_id: Int,
+    expected_label: String,
+    actual_label: String,
+};
+
+def clamp_int: Fn(Int, Int, Int) -> Int = fn(v, lo, hi) {
+    if v < lo { lo } else if v > hi { hi } else { v }
+};
+
+def scan_line_starts_loop: Fn(String, Int, Int, Array(Int)) -> Array(Int) =
+    fn(src, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = if string::byte_at(src, i) == 10 {
+                array::push(acc, i + 1)
+            } else {
+                acc
+            };
+            scan_line_starts_loop(src, i + 1, n, next_acc)
+        }
+    };
+
+def line_index: Fn(String) -> LineIndex = fn(src) {
+    let n = string::byte_len(src);
+    {
+        src: src,
+        line_starts: scan_line_starts_loop(src, 0, n, [0]),
+        byte_len: n,
+    }
+};
+
+def line_of_offset_bsearch: Fn(Array(Int), Int, Int, Int) -> Int =
+    fn(starts, off, lo, hi) {
+        if lo >= hi {
+            lo
+        } else {
+            let mid = (lo + hi + 1) / 2;
+            let s = match array::get(starts, mid) {
+                Some(v) => v,
+                None => off + 1,
+            };
+            if s <= off {
+                line_of_offset_bsearch(starts, off, mid, hi)
+            } else {
+                line_of_offset_bsearch(starts, off, lo, mid - 1)
+            }
+        }
+    };
+
+def line_of_offset: Fn(LineIndex, Int) -> Int = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let n = array::length(li.line_starts);
+    if n <= 1 { 0 } else { line_of_offset_bsearch(li.line_starts, off, 0, n - 1) }
+};
+
+def line_span: Fn(LineIndex, Int) -> (Int, Int) = fn(li, line_0) {
+    let n = array::length(li.line_starts);
+    if n == 0 {
+        (0, 0)
+    } else {
+        let l = clamp_int(line_0, 0, n - 1);
+        let start = match array::get(li.line_starts, l) {
+            Some(v) => v,
+            None => 0,
+        };
+        let raw_end = if l + 1 < n {
+            match array::get(li.line_starts, l + 1) {
+                Some(v) => v,
+                None => li.byte_len,
+            }
+        } else {
+            li.byte_len
+        };
+        let e1 = if raw_end > start && string::byte_at(li.src, raw_end - 1) == 10 {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        let e2 = if e1 > start && string::byte_at(li.src, e1 - 1) == 13 {
+            e1 - 1
+        } else {
+            e1
+        };
+        (start, e2)
+    }
+};
+
+def line_text: Fn(LineIndex, Int) -> String = fn(li, line_0) {
+    let sp = line_span(li, line_0);
+    match string::slice_bytes(li.src, sp.0, sp.1) {
+        Some(s) => s,
+        None => "",
+    }
+};
+
+def utf8_counts_loop: Fn(String, Int, Int, Int, Int) -> (Int, Int) =
+    fn(src, i, limit, chars, utf16) {
+        if i >= limit {
+            (chars, utf16)
+        } else {
+            let b = string::byte_at(src, i);
+            if b < 128 {
+                utf8_counts_loop(src, i + 1, limit, chars + 1, utf16 + 1)
+            } else if b < 192 {
+                # Defensive: skip continuation byte if offset landed mid-character.
+                utf8_counts_loop(src, i + 1, limit, chars, utf16)
+            } else if b < 224 {
+                let ni = if i + 2 <= limit { i + 2 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 1)
+            } else if b < 240 {
+                let ni = if i + 3 <= limit { i + 3 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 1)
+            } else {
+                let ni = if i + 4 <= limit { i + 4 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 2)
+            }
+        }
+    };
+
+def line_col: Fn(LineIndex, Int) -> LineCol = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let l = line_of_offset(li, off);
+    let lstart = match array::get(li.line_starts, l) {
+        Some(v) => v,
+        None => 0,
+    };
+    let counts = utf8_counts_loop(li.src, lstart, off, 0, 0);
+    { line: l + 1, col: counts.0 + 1 }
+};
+
+def lsp_pos: Fn(LineIndex, Int) -> LspPos = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let l = line_of_offset(li, off);
+    let lstart = match array::get(li.line_starts, l) {
+        Some(v) => v,
+        None => 0,
+    };
+    let counts = utf8_counts_loop(li.src, lstart, off, 0, 0);
+    { line: l, character: counts.1 }
+};
+
+def lsp_range: Fn(LineIndex, Int, Int) -> LspRange = fn(li, start_off, end_off) {
+    let lo = if start_off <= end_off { start_off } else { end_off };
+    let hi = if start_off <= end_off { end_off } else { start_off };
+    { start: lsp_pos(li, lo), end: lsp_pos(li, hi) }
+};
+
+def offset_of_utf16_loop: Fn(String, Int, Int, Int, Int) -> Int =
+    fn(src, i, limit, u16_acc, target) {
+        if i >= limit || u16_acc >= target {
+            i
+        } else {
+            let b = string::byte_at(src, i);
+            let step = if b < 128 { 1 } else if b < 192 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 };
+            let u16_step = if b >= 240 { 2 } else if b >= 128 && b < 192 { 0 } else { 1 };
+            if u16_acc + u16_step > target {
+                i
+            } else {
+                let ni = if i + step <= limit { i + step } else { limit };
+                offset_of_utf16_loop(src, ni, limit, u16_acc + u16_step, target)
+            }
+        }
+    };
+
+def offset_of_lsp_pos: Fn(LineIndex, LspPos) -> Int = fn(li, pos) {
+    let n = array::length(li.line_starts);
+    if pos.line < 0 || n == 0 {
+        0
+    } else if pos.line >= n {
+        li.byte_len
+    } else {
+        let sp = line_span(li, pos.line);
+        if pos.character <= 0 {
+            sp.0
+        } else {
+            offset_of_utf16_loop(li.src, sp.0, sp.1, 0, pos.character)
+        }
+    }
+};
+
+impl LineIndex {
+    pub def line_count: Fn(Self) -> Int = fn(li) { array::length(li.line_starts) };
+    pub def line_span: Fn(Self, Int) -> (Int, Int) = fn(li, l) { line_span(li, l) };
+    pub def line_text: Fn(Self, Int) -> String = fn(li, l) { line_text(li, l) };
+    pub def line_col: Fn(Self, Int) -> LineCol = fn(li, off) { line_col(li, off) };
+    pub def lsp_pos: Fn(Self, Int) -> LspPos = fn(li, off) { lsp_pos(li, off) };
+    pub def lsp_range: Fn(Self, Int, Int) -> LspRange = fn(li, s, e) { lsp_range(li, s, e) };
+    pub def offset_of: Fn(Self, LspPos) -> Int = fn(li, p) { offset_of_lsp_pos(li, p) };
+};
+
+# --- O(log T) Offset Navigation ---
+
+def lower_bound_tok_end: Fn(Array(CstToken), Int, Int, Int) -> Int =
+    fn(tokens, byte_off, lo, hi) {
+        if lo >= hi {
+            lo
+        } else {
+            let mid = (lo + hi) / 2;
+            let tend = match array::get(tokens, mid) {
+                Some(tk) => tk.end,
+                None => byte_off + 1,
+            };
+            if tend > byte_off {
+                lower_bound_tok_end(tokens, byte_off, lo, mid)
+            } else {
+                lower_bound_tok_end(tokens, byte_off, mid + 1, hi)
+            }
+        }
+    };
+
+def token_idx_at_offset: Fn(CstTree, Int) -> Option(Int) = fn(tree, byte_off) {
+    let n = array::length(tree.tokens);
+    if n == 0 || byte_off < 0 {
+        None
+    } else {
+        let idx = lower_bound_tok_end(tree.tokens, byte_off, 0, n);
+        match array::get(tree.tokens, idx) {
+            Some(tk) => if tk.start <= byte_off && byte_off < tk.end { Some(idx) } else { None },
+            None => None,
+        }
+    }
+};
+
+def token_at_offset: Fn(CstTree, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+    match token_idx_at_offset(tree, byte_off) {
+        Some(idx) => Some({ tree: tree, index: idx }),
+        None => None,
+    }
+};
+
+def scan_left_nonempty_tok: Fn(Array(CstToken), Int) -> Option(Int) = fn(tokens, idx) {
+    if idx < 0 {
+        None
+    } else {
+        match array::get(tokens, idx) {
+            Some(tk) => if tk.end > tk.start { Some(idx) } else { scan_left_nonempty_tok(tokens, idx - 1) },
+            None => None,
+        }
+    }
+};
+
+def tok_is_non_trivia: Fn(CstTree, Option(Int)) -> Bool = fn(tree, opt_idx) {
+    match opt_idx {
+        Some(idx) => match array::get(tree.tokens, idx) {
+            Some(tk) => !is_trivia_kind(tree, tk.kind),
+            None => False,
+        },
+        None => False,
+    }
+};
+
+def token_idx_covering_offset: Fn(CstTree, Int) -> Option(Int) = fn(tree, byte_off) {
+    let n = array::length(tree.tokens);
+    if n == 0 {
+        None
+    } else {
+        let off = if byte_off < 0 { 0 } else { byte_off };
+        let total_end = match array::get(tree.tokens, n - 1) {
+            Some(tk) => tk.end,
+            None => 0,
+        };
+        let ridx = lower_bound_tok_end(tree.tokens, off, 0, n);
+        let strictly_inside = match array::get(tree.tokens, ridx) {
+            Some(tk) => tk.start < off && off < tk.end,
+            None => False,
+        };
+        if strictly_inside {
+            Some(ridx)
+        } else {
+            let right_ok = match array::get(tree.tokens, ridx) {
+                Some(tk) => if tk.start == off && tk.end > off { Some(ridx) } else { None },
+                None => None,
+            };
+            let left_cand = scan_left_nonempty_tok(tree.tokens, ridx - 1);
+            let left_ok = match left_cand {
+                Some(li) => match array::get(tree.tokens, li) {
+                    Some(tk) => if tk.end == off || off >= total_end { Some(li) } else { None },
+                    None => None,
+                },
+                None => None,
+            };
+            if tok_is_non_trivia(tree, right_ok) {
+                right_ok
+            } else if tok_is_non_trivia(tree, left_ok) {
+                left_ok
+            } else {
+                match right_ok {
+                    Some(r) => Some(r),
+                    None => left_ok,
+                }
+            }
+        }
+    }
+};
+
+def token_covering_offset: Fn(CstTree, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+    match token_idx_covering_offset(tree, byte_off) {
+        Some(idx) => Some({ tree: tree, index: idx }),
+        None => None,
+    }
+};
+
+def find_covering_child_node: Fn(Array(CstChild), Int, Int, Int, Int) -> Option(CstNode) =
+    fn(children, i, n, s, e) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => {
+                        let covers = sub.start <= s && e <= sub.end && (s < e || sub.start < sub.end);
+                        if covers {
+                            Some(sub)
+                        } else {
+                            find_covering_child_node(children, i + 1, n, s, e)
+                        }
+                    },
+                    CstChild::Token(_) => find_covering_child_node(children, i + 1, n, s, e),
+                },
+                None => None,
+            }
+        }
+    };
+
+def ancestors_for_span_loop: Fn(CstTree, CstNode, Int, Int, Array(SyntaxNode)) -> Array(SyntaxNode) =
+    fn(tree, nd, s, e, acc) {
+        let next_acc = array::push(acc, { tree: tree, node: nd });
+        match find_covering_child_node(nd.children, 0, array::length(nd.children), s, e) {
+            Some(sub) => ancestors_for_span_loop(tree, sub, s, e, next_acc),
+            None => next_acc,
+        }
+    };
+
+def ancestors_at_span: Fn(SyntaxNode, Int, Int) -> Array(SyntaxNode) = fn(sn, start_off, end_off) {
+    let lo = if start_off <= end_off { start_off } else { end_off };
+    let hi = if start_off <= end_off { end_off } else { start_off };
+    ancestors_for_span_loop(sn.tree, sn.node, lo, hi, [].ty!(Array(SyntaxNode)))
+};
+
+def ancestors_at_offset: Fn(SyntaxNode, Int) -> Array(SyntaxNode) = fn(sn, byte_off) {
+    let sp = match token_idx_covering_offset(sn.tree, byte_off) {
+        Some(idx) => match array::get(sn.tree.tokens, idx) {
+            Some(tk) => (tk.start, tk.end),
+            None => (byte_off, byte_off),
+        },
+        None => (byte_off, byte_off),
+    };
+    ancestors_at_span(sn, sp.0, sp.1)
+};
+
+def node_at_offset: Fn(SyntaxNode, Int) -> SyntaxNode = fn(sn, byte_off) {
+    let chain = ancestors_at_offset(sn, byte_off);
+    let n = array::length(chain);
+    if n == 0 {
+        sn
+    } else {
+        match array::get(chain, n - 1) {
+            Some(inner) => inner,
+            None => sn,
+        }
+    }
+};
+
+def enclosing_of_loop: Fn(Array(SyntaxNode), Int, Int) -> Option(SyntaxNode) =
+    fn(chain, i, kind_id) {
+        if i < 0 {
+            None
+        } else {
+            match array::get(chain, i) {
+                Some(sn) => if sn.node.kind == kind_id {
+                    Some(sn)
+                } else {
+                    enclosing_of_loop(chain, i - 1, kind_id)
+                },
+                None => None,
+            }
+        }
+    };
+
+def enclosing_of: Fn(SyntaxNode, Int, Int) -> Option(SyntaxNode) = fn(sn, byte_off, kind_id) {
+    let chain = ancestors_at_offset(sn, byte_off);
+    enclosing_of_loop(chain, array::length(chain) - 1, kind_id)
+};
+
+def covering_node: Fn(SyntaxNode, Int, Int) -> SyntaxNode = fn(sn, start_off, end_off) {
+    let chain = ancestors_at_span(sn, start_off, end_off);
+    let n = array::length(chain);
+    if n == 0 {
+        sn
+    } else {
+        match array::get(chain, n - 1) {
+            Some(inner) => inner,
+            None => sn,
+        }
+    }
+};
+
+# --- Friendly Diagnostics & Snippet Formatting ---
+
+def write_repeat_str: Fn(fmt::Fmt, String, Int) -> fmt::Fmt = fn(f, unit, count) {
+    if count <= 0 { f } else { write_repeat_str(fmt::write_str(f, unit), unit, count - 1) }
+};
+
+def escape_diag_lit_loop: Fn(fmt::Fmt, String, Int, Int) -> fmt::Fmt = fn(f, s, i, n) {
+    if i >= n {
+        f
+    } else {
+        let b = string::byte_at(s, i);
+        let f1 = if b == 10 {
+            fmt::write_str(f, "\\n")
+        } else if b == 13 {
+            fmt::write_str(f, "\\r")
+        } else if b == 9 {
+            fmt::write_str(f, "\\t")
+        } else {
+            let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 };
+            let end = if i + step <= n { i + step } else { n };
+            let ch = match string::slice_bytes(s, i, end) {
+                Some(u) => u,
+                None => "",
+            };
+            fmt::write_str(f, ch)
+        };
+        let next_i = if b < 128 { i + 1 } else if b < 224 { i + 2 } else if b < 240 { i + 3 } else { i + 4 };
+        escape_diag_lit_loop(f1, s, next_i, n)
+    }
+};
+
+def describe_token_id: Fn(Array(String), Array(lex::TokenRepr), Int) -> String =
+    fn(tokens, reprs, tid) {
+        if tid < 0 {
+            "end of file"
+        } else {
+            match array::get(reprs, tid) {
+                Some(lex::TokenRepr::Fixed(s)) => {
+                    let f1 = fmt::write_str(fmt::empty(), "'");
+                    let f2 = escape_diag_lit_loop(f1, s, 0, string::byte_len(s));
+                    fmt::render(fmt::write_str(f2, "'"))
+                },
+                _ => match array::get(tokens, tid) {
+                    Some(nm) => nm,
+                    None => "token",
+                },
+            }
+        }
+    };
+
+def find_err_tok_span_loop: Fn(CstTree, Int, Int, Int) -> (Int, Int) =
+    fn(tree, idx, n, end_off) {
+        if idx >= n {
+            (end_off, end_off)
+        } else {
+            match array::get(tree.tokens, idx) {
+                Some(tk) => if is_trivia_kind(tree, tk.kind) {
+                    find_err_tok_span_loop(tree, idx + 1, n, end_off)
+                } else {
+                    (tk.start, tk.end)
+                },
+                None => (end_off, end_off),
+            }
+        }
+    };
+
+def error_token_span: Fn(CstTree, Int, Int, Int) -> (Int, Int) =
+    fn(tree, tok_pos, actual, end_off) {
+        if actual < 0 {
+            (end_off, end_off)
+        } else {
+            let start_idx = if tok_pos < 0 { 0 } else { tok_pos };
+            find_err_tok_span_loop(tree, start_idx, array::length(tree.tokens), end_off)
+        }
+    };
+
+def grammar_diagnostics: Fn(CompiledGrammar, CstTree, String) -> Array(ParseDiagnostic) =
+    fn(g, tree, src) {
+        let li = line_index(src);
+        array::map(tree.errors, fn(err) {
+            let tok_pos = err.0;
+            let exp = err.1;
+            let act = err.2;
+            let exp_label = if exp >= 0 {
+                describe_token_id(g.tokens, tree.reprs, exp)
+            } else if exp == -3 {
+                "expression"
+            } else {
+                ""
+            };
+            let act_label = describe_token_id(g.tokens, tree.reprs, act);
+            let msg = if exp >= 0 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), "expected "), exp_label), ", found "), act_label))
+            } else if exp == -3 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "expected expression, found "), act_label))
+            } else if exp == -2 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "unexpected "), act_label))
+            } else {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "syntax error near "), act_label))
+            };
+            let sp = error_token_span(tree, tok_pos, act, li.byte_len);
+            {
+                message: msg,
+                start: sp.0,
+                end: sp.1,
+                line_col: line_col(li, sp.0),
+                range: lsp_range(li, sp.0, sp.1),
+                expected_id: exp,
+                actual_id: act,
+                expected_label: exp_label,
+                actual_label: act_label,
+            }
+        })
+    };
+
+def format_diagnostic: Fn(String, LineIndex, ParseDiagnostic) -> String =
+    fn(filename, li, d) {
+        let ln = d.line_col.line;
+        let sc = d.line_col.col;
+        let l0 = ln - 1;
+        let lspan = line_span(li, l0);
+        let ltext = line_text(li, l0);
+        let lchars = utf8_counts_loop(li.src, lspan.0, lspan.1, 0, 0).0;
+        let end_lc = line_col(li, d.end);
+        let raw_len = if end_lc.line == ln { end_lc.col - sc } else { lchars - sc + 1 };
+        let max_len = if lchars >= sc { lchars - sc + 1 } else { 1 };
+        let caret_len = if raw_len <= 0 { 1 } else if raw_len > max_len { max_len } else { raw_len };
+        let ln_str = fmt::render(fmt::write_int(fmt::empty(), ln));
+        let f0 = fmt::write_str(fmt::empty(), filename);
+        let f1 = fmt::write_str(fmt::write_int(fmt::write_str(f0, ":"), ln), ":");
+        let f2 = fmt::write_str(fmt::write_int(f1, sc), ": error: ");
+        let f3 = fmt::write_str(fmt::write_str(f2, d.message), "\n  ");
+        let f4 = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(f3, ln_str), " | "), ltext), "\n  ");
+        let f5 = fmt::write_str(write_repeat_str(f4, " ", string::byte_len(ln_str)), " | ");
+        let f6 = write_repeat_str(f5, " ", if sc > 1 { sc - 1 } else { 0 });
+        fmt::render(write_repeat_str(f6, "^", caret_len))
+    };
+
+def format_diagnostics: Fn(String, CompiledGrammar, CstTree, String) -> String =
+    fn(filename, g, tree, src) {
+        let li = line_index(src);
+        let ds = grammar_diagnostics(g, tree, src);
+        let parts = array::map(ds, fn(d) { format_diagnostic(filename, li, d) });
+        string::join(parts, "\n")
+    };
 
 # ============================================================================
 # AOT Precompiled Pure-Telora Typed CST Module Generator
@@ -3136,6 +3732,11 @@ pub use self::{
     CompiledParser, ParseOutput,
     CstToken, CstNode, CstChild, CstTree,
     SyntaxToken, SyntaxNode, SyntaxElement,
+    LineCol, LspPos, LspRange, LineIndex, ParseDiagnostic,
+    line_index, line_of_offset, line_span, line_text, line_col, lsp_pos, lsp_range, offset_of_lsp_pos,
+    token_idx_at_offset, token_at_offset, token_idx_covering_offset, token_covering_offset,
+    ancestors_at_span, ancestors_at_offset, node_at_offset, enclosing_of, covering_node,
+    describe_token_id, error_token_span, grammar_diagnostics, format_diagnostic, format_diagnostics,
     NamedAction, NamedLexRule, NamedPrefixRule, NamedInfixRule, NamedPostfixRule,
     NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, AutoGrammarSpec,
     ChildSlot, RuleShape, PrecompiledGrammarSpec, CompiledGrammar,
