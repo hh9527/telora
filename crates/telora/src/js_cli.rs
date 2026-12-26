@@ -207,6 +207,7 @@ pub fn compile_js(args: CompileJsArgs) -> Result<i32, String> {
             .and_then(|s| s.to_str())
             .map(|s| s.to_owned()),
         root_source_name,
+        provenance: false,
     };
 
     let bundle = compile_with_host(&mut host, &root_module, &source, &args.exports, &options)?;
