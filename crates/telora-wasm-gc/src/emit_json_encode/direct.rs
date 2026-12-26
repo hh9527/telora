@@ -8,7 +8,7 @@ use crate::{
     host_abi::*,
     plan::{Key, Plan, native_identity, symbol},
     types::{
-        TY_BOOL, TY_BYTES, TY_FLOAT, TY_HANDLE, TY_INT, TY_JSON_BUF, TY_STR, TypeRegistry,
+        TY_BOOL, TY_BYTES, TY_FLOAT, TY_INT, TY_JSON_BUF, TY_STR, TypeRegistry,
         ref_concrete,
     },
 };
@@ -895,19 +895,12 @@ impl Emitter<'_> {
             I::StructGet { struct_type_index: owner_w, field_index: f_idx as u32 + 1 },
             I::LocalSet(cb),
         ]);
-        let h0 = self.local(ValType::I32);
-        self.extend([I::Call(IMP_FMT_EMPTY), I::LocalSet(h0)]);
-        let fmt_arg = self.scalar_handle_from(self.key.node, h0)?;
+        let fmt_arg = self.emit_fmt_empty(self.key.node)?;
         let formatted = self.invoke_closure(self.key.node, cb, &[input, fmt_arg], fmt_fn_ty)?;
-        let h1 = self.local(ValType::I32);
-        self.push_local(formatted);
-        self.extend([
-            I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 },
-            I::LocalSet(h1),
-        ]);
-        self.emit(I::LocalGet(h1));
+        let txt = self.local(ref_concrete(true, TY_STR));
+        self.push_local_raw(formatted);
         self.push_call_loc();
-        self.emit(I::Call(IMP_FMT_RENDER));
-        Ok(self.make_str_from_cast())
+        self.extend([I::Call(self.plan.fn_fmt_render), I::LocalSet(txt)]);
+        Ok(txt)
     }
 }

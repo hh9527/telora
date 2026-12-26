@@ -80,7 +80,10 @@ impl Emitter<'_> {
                 self.needs_uri = true;
                 self.native_uri(name)
             }
-            (41, _) => self.native_map(name),
+            (41, _) => {
+                self.needs_map = true;
+                self.native_map(name)
+            }
             (43, _) => {
                 self.needs_lexer = true;
                 self.native_lexer(name)
@@ -99,6 +102,9 @@ impl Emitter<'_> {
             "length" => "(_a) => _a.length".into(),
             "get" => "(_a, _i) => (_i >= 0 && _i < _a.length) ? { tag: \"Some\", value: _a[_i] } : { tag: \"None\" }".into(),
             "push" => "(_a, _x) => [..._a, _x]".into(),
+            "slice" => "(_a, _s, _e) => { const _n = _a.length; const _a0 = _s < 0 ? 0 : _s > _n ? _n : _s; const _b0 = _e < _a0 ? _a0 : _e > _n ? _n : _e; return _a.slice(_a0, _b0); }".into(),
+            "set" => "(_a, _i, _v) => (_i >= 0 && _i < _a.length) ? { tag: \"Some\", value: (() => { const _o = _a.slice(); _o[_i] = _v; return _o; })() } : { tag: \"None\" }".into(),
+            "init" => "(_n, _f) => { const _o = []; for (let _i = 0; _i < _n; _i++) _o.push(_f(_i)); return _o; }".into(),
             "enumerate" => "(_a) => _a.map((_x, _i) => [_i, _x])".into(),
             "zip" => "(_a, _b) => _a.length !== _b.length ? { tag: \"None\" } : { tag: \"Some\", value: _a.map((_x, _i) => [_x, _b[_i]]) }".into(),
             "concat" => "(_a) => { const _o = []; for (const _s of _a) _o.push(..._s); return _o; }".into(),
@@ -145,11 +151,14 @@ impl Emitter<'_> {
             "keys" => "(_m) => _m.map((_p) => _p[0])".into(),
             "values" => "(_m) => _m.map((_p) => _p[1])".into(),
             "pairs" => "(_m) => _m.map((_p) => [_p[0], _p[1]])".into(),
-            "rt_get" => "(_m, _k) => { for (const [_ek, _ev] of _m) if (__eq(_ek, _k)) return { tag: \"Some\", value: _ev }; return { tag: \"None\" }; }".into(),
+            "rt_get" => "(_m, _k) => __mapGet(_m, _k)".into(),
             "rt_merge" => "(_a, _b) => __mapMerge(_a, _b)".into(),
             "rt_insert" => "(_m, _k, _v) => __mapInsert(_m, _k, _v)".into(),
             "rt_from_pairs" => "(_ps) => __mapFromPairs(_ps)".into(),
             "rt_remove" => "(_m, _k) => __mapRemove(_m, _k)".into(),
+            "rt_fold" => "(_m, _init, _f) => { let _acc = _init; for (let _i = 0; _i < _m.length; _i++) _acc = _f(_acc, _m[_i][0], _m[_i][1]); return _acc; }".into(),
+            "rt_map_values" => "(_m, _f) => _m.map((_p) => [_p[0], _f(_p[1])])".into(),
+            "rt_filter" => "(_m, _f) => _m.filter((_p) => _f(_p[1]))".into(),
             _ => return Err(format!("telora-js: unknown Map native {name:?}")),
         })
     }

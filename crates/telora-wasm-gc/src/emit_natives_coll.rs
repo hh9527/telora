@@ -57,8 +57,70 @@ impl Emitter<'_> {
     pub fn native_array(&mut self, name: &str) -> Result<u32, String> {
         let node = self.key.node;
         let args = self.mir.types[self.ty(node)?.index()].arguments.clone();
-        let arr_ty = args[0];
         let output = *args.last().unwrap();
+
+        if name == "init" {
+            let out_elem = self.mir.types[output.index()].arguments[0];
+            let d_arr = self.types.layouts[output.index()].backing_arr.unwrap();
+            let n_v = self.param(0);
+            let cb = self.param(1);
+            let cb_ty = args[1];
+            let n64 = self.local(ValType::I64);
+            let len = self.local(ValType::I32);
+            self.push_local(n_v);
+            self.extend([
+                I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                I::LocalTee(n64),
+                I::I64Const(0),
+                I::I64LeS,
+                I::If(BlockType::Result(ValType::I32)),
+                I::I32Const(0),
+                I::Else,
+                I::LocalGet(n64),
+                I::I32WrapI64,
+                I::End,
+                I::LocalSet(len),
+            ]);
+            let dback = self.local(ref_concrete(true, d_arr));
+            self.extend([I::LocalGet(len), I::ArrayNewDefault(d_arr), I::LocalSet(dback)]);
+            let i = self.local(ValType::I32);
+            self.extend([I::I32Const(0), I::LocalSet(i)]);
+            self.emit(I::LocalGet(len));
+            self.emit(I::If(BlockType::Empty));
+            let prep_cb = self.prepare_closure(node, cb, cb_ty)?;
+            self.extend([
+                I::Block(BlockType::Empty),
+                I::Loop(BlockType::Empty),
+                I::LocalGet(i),
+                I::LocalGet(len),
+                I::I32GeU,
+                I::BrIf(1),
+            ]);
+            let i64_l = self.local(ValType::I64);
+            self.extend([I::LocalGet(i), I::I64ExtendI32U, I::LocalSet(i64_l)]);
+            let idx_s = self.scalar_int_from(node, i64_l)?;
+            let res = self.invoke_prepared_closure(node, &prep_cb, &[idx_s])?;
+            let adapted = self.adapt(node, self.mir.types[cb_ty.index()].arguments[1], out_elem, res)?;
+            self.push_local(dback);
+            self.emit(I::LocalGet(i));
+            self.push_local(adapted);
+            self.extend([
+                I::ArraySet(d_arr),
+                I::LocalGet(i),
+                I::I32Const(1),
+                I::I32Add,
+                I::LocalSet(i),
+                I::Br(0),
+                I::End,
+                I::End,
+                I::End,
+            ]);
+            let z = self.local(ValType::I32);
+            self.extend([I::I32Const(0), I::LocalSet(z)]);
+            return self.finish_array_view(node, output, dback, z, len);
+        }
+
+        let arr_ty = args[0];
         let elem = self.mir.types[arr_ty.index()].arguments[0];
         let input = self.param(0);
         let (view_w, arr_w, start, len) = self.array_len_parts(input, arr_ty);
@@ -68,6 +130,118 @@ impl Emitter<'_> {
                 let len64 = self.local(ValType::I64);
                 self.extend([I::LocalGet(len), I::I64ExtendI32U, I::LocalSet(len64)]);
                 self.scalar_int_from(node, len64)
+            }
+            "slice" => {
+                // O(1) zero-copy view slice. tail_used = -1 disables in-place push aliasing!
+                let s_raw = self.local(ValType::I64);
+                let e_raw = self.local(ValType::I64);
+                let len64 = self.local(ValType::I64);
+                let s_clamped = self.local(ValType::I32);
+                let e_clamped = self.local(ValType::I32);
+                self.extend([I::LocalGet(len), I::I64ExtendI32U, I::LocalSet(len64)]);
+                self.push_local(self.param(1));
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalTee(s_raw),
+                    I::I64Const(0),
+                    I::I64LtS,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::I32Const(0),
+                    I::Else,
+                    I::LocalGet(s_raw),
+                    I::LocalGet(len64),
+                    I::I64GtS,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::LocalGet(len),
+                    I::Else,
+                    I::LocalGet(s_raw),
+                    I::I32WrapI64,
+                    I::End,
+                    I::End,
+                    I::LocalSet(s_clamped),
+                ]);
+                self.push_local(self.param(2));
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalTee(e_raw),
+                    I::LocalGet(s_clamped),
+                    I::I64ExtendI32U,
+                    I::I64LtS,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::LocalGet(s_clamped),
+                    I::Else,
+                    I::LocalGet(e_raw),
+                    I::LocalGet(len64),
+                    I::I64GtS,
+                    I::If(BlockType::Result(ValType::I32)),
+                    I::LocalGet(len),
+                    I::Else,
+                    I::LocalGet(e_raw),
+                    I::I32WrapI64,
+                    I::End,
+                    I::End,
+                    I::LocalSet(e_clamped),
+                ]);
+                let back = self.local(ref_concrete(true, arr_w));
+                let out = self.local_val(output);
+                self.push_local(input);
+                self.extend([
+                    I::StructGet { struct_type_index: view_w, field_index: 1 },
+                    I::LocalSet(back),
+                ]);
+                self.push_node_loc(node)?;
+                self.push_local(back);
+                self.extend([
+                    I::LocalGet(start),
+                    I::LocalGet(s_clamped),
+                    I::I32Add,
+                    I::LocalGet(start),
+                    I::LocalGet(e_clamped),
+                    I::I32Add,
+                    I::I32Const(-1),
+                    I::StructNew(view_w),
+                    I::LocalSet(out),
+                ]);
+                Ok(out)
+            }
+            "set" => {
+                // Bounds-checked persistent element replacement returning Option(Array(A)).
+                let idx64 = self.local(ValType::I64);
+                self.push_local(self.param(1));
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalTee(idx64),
+                    I::LocalGet(len),
+                    I::I64ExtendI32U,
+                    I::I64GeU,
+                    I::If(BlockType::Empty),
+                ]);
+                let none_v = self.enum_value(node, output, 0, None)?;
+                self.push_local(none_v);
+                self.extend([I::Return, I::End]);
+                let nback = self.local(ref_concrete(true, arr_w));
+                let sback = self.local(ref_concrete(true, arr_w));
+                self.push_local(input);
+                self.extend([
+                    I::StructGet { struct_type_index: view_w, field_index: 1 },
+                    I::LocalSet(sback),
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(arr_w),
+                    I::LocalTee(nback),
+                    I::I32Const(0),
+                    I::LocalGet(sback),
+                    I::LocalGet(start),
+                    I::LocalGet(len),
+                    I::ArrayCopy { array_type_index_dst: arr_w, array_type_index_src: arr_w },
+                ]);
+                self.push_local(nback);
+                self.extend([I::LocalGet(idx64), I::I32WrapI64]);
+                self.push_local(self.param(2));
+                self.emit(I::ArraySet(arr_w));
+                let z = self.local(ValType::I32);
+                self.extend([I::I32Const(0), I::LocalSet(z)]);
+                let res_arr = self.finish_array_view(node, arr_ty, nback, z, len)?;
+                self.enum_value(node, output, 1, Some(res_arr))
             }
             "get" => {
                 let idx_v = self.param(1);
@@ -1142,6 +1316,7 @@ impl Emitter<'_> {
                 self.dict_merge_sorted(node, map_ty, input, single)
             }
             "rt_from_pairs" => {
+                // O(N log N) bottom-up stable merge sort + single-pass dedup (first key, last value).
                 let map_ty = output;
                 let lay = self.types.layouts[map_ty.index()].clone();
                 let map_w = lay.wasm_type.unwrap();
@@ -1153,26 +1328,30 @@ impl Emitter<'_> {
                 let val_ty = self.mir.types[map_ty.index()].arguments[0];
                 let (view_w, arr_w, start, len) = self.array_len_parts(input, args[0]);
 
-                let empty_k = self.local(ref_concrete(true, k_w));
-                let empty_v = self.local(ref_concrete(true, v_w));
-                let acc = self.local_val(map_ty);
+                let src_k = self.local(ref_concrete(true, k_w));
+                let src_v = self.local(ref_concrete(true, v_w));
                 self.extend([
-                    I::I32Const(0),
+                    I::LocalGet(len),
                     I::ArrayNewDefault(k_w),
-                    I::LocalSet(empty_k),
-                    I::I32Const(0),
+                    I::LocalSet(src_k),
+                    I::LocalGet(len),
                     I::ArrayNewDefault(v_w),
-                    I::LocalSet(empty_v),
+                    I::LocalSet(src_v),
                 ]);
+
+                let out = self.local_val(map_ty);
+                self.extend([I::LocalGet(len), I::I32Eqz, I::If(BlockType::Empty)]);
                 self.push_node_loc(node)?;
-                self.push_local(empty_k);
-                self.push_local(empty_v);
-                self.extend([I::I32Const(0), I::StructNew(map_w), I::LocalSet(acc)]);
+                self.push_local(src_k);
+                self.push_local(src_v);
+                self.extend([I::I32Const(0), I::StructNew(map_w), I::Return, I::End]);
+
+                let in_arr = self.local(ref_concrete(true, arr_w));
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: view_w, field_index: 1 }, I::LocalSet(in_arr)]);
 
                 let i = self.local(ValType::I32);
                 let pair = self.local_val(pair_ty);
-                let kl = self.local_val(key_ty);
-                let vl = self.local_val(val_ty);
                 self.extend([
                     I::I32Const(0),
                     I::LocalSet(i),
@@ -1183,9 +1362,8 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                self.push_local(input);
+                self.push_local(in_arr);
                 self.extend([
-                    I::StructGet { struct_type_index: view_w, field_index: 1 },
                     I::LocalGet(start),
                     I::LocalGet(i),
                     I::I32Add,
@@ -1193,25 +1371,16 @@ impl Emitter<'_> {
                     I::RefAsNonNull,
                     I::LocalSet(pair),
                 ]);
+                self.push_local(src_k);
+                self.emit(I::LocalGet(i));
                 self.push_local(pair);
-                self.extend([I::StructGet { struct_type_index: p_w, field_index: 1 }, I::LocalSet(kl)]);
+                self.extend([I::StructGet { struct_type_index: p_w, field_index: 1 }, I::ArraySet(k_w)]);
+                self.push_local(src_v);
+                self.emit(I::LocalGet(i));
                 self.push_local(pair);
-                self.extend([I::StructGet { struct_type_index: p_w, field_index: 2 }, I::LocalSet(vl)]);
-                let sk = self.local(ref_concrete(true, k_w));
-                let sv = self.local(ref_concrete(true, v_w));
-                let single = self.local_val(map_ty);
-                self.push_local(kl);
-                self.extend([I::ArrayNewFixed { array_type_index: k_w, array_size: 1 }, I::LocalSet(sk)]);
-                self.push_local(vl);
-                self.extend([I::ArrayNewFixed { array_type_index: v_w, array_size: 1 }, I::LocalSet(sv)]);
-                self.push_node_loc(node)?;
-                self.push_local(sk);
-                self.push_local(sv);
-                self.extend([I::I32Const(1), I::StructNew(map_w), I::LocalSet(single)]);
-                let merged = self.dict_merge_sorted(node, map_ty, acc, single)?;
-                self.push_local(merged);
                 self.extend([
-                    I::LocalSet(acc),
+                    I::StructGet { struct_type_index: p_w, field_index: 2 },
+                    I::ArraySet(v_w),
                     I::LocalGet(i),
                     I::I32Const(1),
                     I::I32Add,
@@ -1220,7 +1389,461 @@ impl Emitter<'_> {
                     I::End,
                     I::End,
                 ]);
-                Ok(acc)
+
+                // Iterative bottom-up stable merge sort (only when len > 1).
+                let dst_k = self.local(ref_concrete(true, k_w));
+                let dst_v = self.local(ref_concrete(true, v_w));
+                let width = self.local(ValType::I32);
+                let lo = self.local(ValType::I32);
+                let mid = self.local(ValType::I32);
+                let hi = self.local(ValType::I32);
+                let ia = self.local(ValType::I32);
+                let ib = self.local(ValType::I32);
+                let ic = self.local(ValType::I32);
+                let tmp_k = self.local(ref_concrete(true, k_w));
+                let tmp_v = self.local(ref_concrete(true, v_w));
+                let ka = self.local_val(key_ty);
+                let kb = self.local_val(key_ty);
+
+                self.extend([I::LocalGet(len), I::I32Const(1), I::I32GtU, I::If(BlockType::Empty)]);
+                self.extend([
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(k_w),
+                    I::LocalSet(dst_k),
+                    I::LocalGet(len),
+                    I::ArrayNewDefault(v_w),
+                    I::LocalSet(dst_v),
+                    I::I32Const(1),
+                    I::LocalSet(width),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(width),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                    I::I32Const(0),
+                    I::LocalSet(lo),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(lo),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                    // mid = min(lo + width, len)
+                    I::LocalGet(lo),
+                    I::LocalGet(width),
+                    I::I32Add,
+                    I::LocalTee(mid),
+                    I::LocalGet(len),
+                    I::I32GtU,
+                    I::If(BlockType::Empty),
+                    I::LocalGet(len),
+                    I::LocalSet(mid),
+                    I::End,
+                    // hi = min(mid + width, len)
+                    I::LocalGet(mid),
+                    I::LocalGet(width),
+                    I::I32Add,
+                    I::LocalTee(hi),
+                    I::LocalGet(len),
+                    I::I32GtU,
+                    I::If(BlockType::Empty),
+                    I::LocalGet(len),
+                    I::LocalSet(hi),
+                    I::End,
+                    // If mid == hi, copy single tail run directly.
+                    I::LocalGet(mid),
+                    I::LocalGet(hi),
+                    I::I32Eq,
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(dst_k);
+                self.emit(I::LocalGet(lo));
+                self.push_local(src_k);
+                self.extend([
+                    I::LocalGet(lo),
+                    I::LocalGet(hi),
+                    I::LocalGet(lo),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(dst_v);
+                self.emit(I::LocalGet(lo));
+                self.push_local(src_v);
+                self.extend([
+                    I::LocalGet(lo),
+                    I::LocalGet(hi),
+                    I::LocalGet(lo),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                    I::Else,
+                    // Merge [lo..mid) and [mid..hi) stably (left wins ties).
+                    I::LocalGet(lo),
+                    I::LocalSet(ia),
+                    I::LocalGet(mid),
+                    I::LocalSet(ib),
+                    I::LocalGet(lo),
+                    I::LocalSet(ic),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(ia),
+                    I::LocalGet(mid),
+                    I::I32GeU,
+                    I::LocalGet(ib),
+                    I::LocalGet(hi),
+                    I::I32GeU,
+                    I::I32Or,
+                    I::BrIf(1),
+                ]);
+                self.push_local(src_k);
+                self.extend([I::LocalGet(ia), I::ArrayGet(k_w), I::RefAsNonNull, I::LocalSet(ka)]);
+                self.push_local(src_k);
+                self.extend([I::LocalGet(ib), I::ArrayGet(k_w), I::RefAsNonNull, I::LocalSet(kb)]);
+                self.emit_compare_key_order(key_ty, ka, kb)?;
+                self.extend([I::I32Const(0), I::I32LeS, I::If(BlockType::Empty)]);
+                self.push_local(dst_k);
+                self.emit(I::LocalGet(ic));
+                self.push_local(ka);
+                self.emit(I::ArraySet(k_w));
+                self.push_local(dst_v);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_v);
+                self.extend([
+                    I::LocalGet(ia),
+                    I::ArrayGet(v_w),
+                    I::ArraySet(v_w),
+                    I::LocalGet(ia),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(ia),
+                    I::Else,
+                ]);
+                self.push_local(dst_k);
+                self.emit(I::LocalGet(ic));
+                self.push_local(kb);
+                self.emit(I::ArraySet(k_w));
+                self.push_local(dst_v);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_v);
+                self.extend([
+                    I::LocalGet(ib),
+                    I::ArrayGet(v_w),
+                    I::ArraySet(v_w),
+                    I::LocalGet(ib),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(ib),
+                    I::End,
+                    I::LocalGet(ic),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(ic),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    // Copy remainder of left or right run.
+                    I::LocalGet(ia),
+                    I::LocalGet(mid),
+                    I::I32LtU,
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(dst_k);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_k);
+                self.extend([
+                    I::LocalGet(ia),
+                    I::LocalGet(mid),
+                    I::LocalGet(ia),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(dst_v);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_v);
+                self.extend([
+                    I::LocalGet(ia),
+                    I::LocalGet(mid),
+                    I::LocalGet(ia),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                    I::Else,
+                    I::LocalGet(ib),
+                    I::LocalGet(hi),
+                    I::I32LtU,
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(dst_k);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_k);
+                self.extend([
+                    I::LocalGet(ib),
+                    I::LocalGet(hi),
+                    I::LocalGet(ib),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(dst_v);
+                self.emit(I::LocalGet(ic));
+                self.push_local(src_v);
+                self.extend([
+                    I::LocalGet(ib),
+                    I::LocalGet(hi),
+                    I::LocalGet(ib),
+                    I::I32Sub,
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                    I::End,
+                    I::End,
+                    I::End,
+                    I::LocalGet(hi),
+                    I::LocalSet(lo),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    // Swap src <-> dst
+                    I::LocalGet(src_k),
+                    I::LocalSet(tmp_k),
+                    I::LocalGet(dst_k),
+                    I::LocalSet(src_k),
+                    I::LocalGet(tmp_k),
+                    I::LocalSet(dst_k),
+                    I::LocalGet(src_v),
+                    I::LocalSet(tmp_v),
+                    I::LocalGet(dst_v),
+                    I::LocalSet(src_v),
+                    I::LocalGet(tmp_v),
+                    I::LocalSet(dst_v),
+                    I::LocalGet(width),
+                    I::I32Const(1),
+                    I::I32Shl,
+                    I::LocalSet(width),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    I::End,
+                ]);
+
+                // Single-pass in-place dedup keeping first key representative and last value.
+                let used = self.local(ValType::I32);
+                let prev_k = self.local_val(key_ty);
+                let cur_k = self.local_val(key_ty);
+                let cur_v = self.local_val(val_ty);
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalSet(used),
+                    I::I32Const(0),
+                    I::LocalSet(i),
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(i),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                ]);
+                self.push_local(src_k);
+                self.extend([I::LocalGet(i), I::ArrayGet(k_w), I::RefAsNonNull, I::LocalSet(cur_k)]);
+                self.push_local(src_v);
+                self.extend([I::LocalGet(i), I::ArrayGet(v_w), I::LocalSet(cur_v)]);
+                self.extend([I::LocalGet(used), I::I32Const(0), I::I32GtU, I::If(BlockType::Empty)]);
+                self.push_local(src_k);
+                self.extend([
+                    I::LocalGet(used),
+                    I::I32Const(1),
+                    I::I32Sub,
+                    I::ArrayGet(k_w),
+                    I::RefAsNonNull,
+                    I::LocalSet(prev_k),
+                ]);
+                self.emit_compare_key_order(key_ty, prev_k, cur_k)?;
+                self.extend([I::I32Eqz, I::If(BlockType::Empty)]);
+                self.push_local(src_v);
+                self.extend([I::LocalGet(used), I::I32Const(1), I::I32Sub]);
+                self.push_local(cur_v);
+                self.extend([I::ArraySet(v_w), I::Else]);
+                self.push_local(src_k);
+                self.emit(I::LocalGet(used));
+                self.push_local(cur_k);
+                self.emit(I::ArraySet(k_w));
+                self.push_local(src_v);
+                self.emit(I::LocalGet(used));
+                self.push_local(cur_v);
+                self.extend([
+                    I::ArraySet(v_w),
+                    I::LocalGet(used),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(used),
+                    I::End,
+                    I::Else,
+                ]);
+                self.push_local(src_k);
+                self.emit(I::LocalGet(used));
+                self.push_local(cur_k);
+                self.emit(I::ArraySet(k_w));
+                self.push_local(src_v);
+                self.emit(I::LocalGet(used));
+                self.push_local(cur_v);
+                self.extend([
+                    I::ArraySet(v_w),
+                    I::LocalGet(used),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(used),
+                    I::End,
+                    I::LocalGet(i),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(i),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                ]);
+
+                self.push_node_loc(node)?;
+                self.push_local(src_k);
+                self.push_local(src_v);
+                self.extend([I::LocalGet(used), I::StructNew(map_w), I::LocalSet(out)]);
+                Ok(out)
+            }
+            "rt_map_values" | "rt_filter" | "rt_fold" => {
+                let map_ty = args[0];
+                let m_lay = self.types.layouts[map_ty.index()].clone();
+                let m_w = m_lay.wasm_type.unwrap();
+                let sk_w = m_lay.backing_arr.unwrap();
+                let sv_w = m_lay.backing_val_arr.unwrap();
+                let key_ty = self.mir.types[map_ty.index()].arguments[1];
+                let val_ty = self.mir.types[map_ty.index()].arguments[0];
+                let cb_idx = if name == "rt_fold" { 2 } else { 1 };
+                let cb = self.param(cb_idx as u32);
+                let cb_ty = args[cb_idx];
+
+                let len = self.local(ValType::I32);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: m_w, field_index: 3 }, I::LocalSet(len)]);
+                let acc = if name == "rt_fold" {
+                    let a = self.local_val(args[1]);
+                    self.push_local(self.param(1));
+                    self.emit(I::LocalSet(a));
+                    Some(a)
+                } else {
+                    None
+                };
+
+                let (dk_w, dv_w, d_out_w) = if name == "rt_fold" {
+                    (sk_w, sv_w, m_w)
+                } else {
+                    let ol = &self.types.layouts[output.index()];
+                    (ol.backing_arr.unwrap(), ol.backing_val_arr.unwrap(), ol.wasm_type.unwrap())
+                };
+                let dk = self.local(ref_concrete(true, dk_w));
+                let dv = self.local(ref_concrete(true, dv_w));
+                if name != "rt_fold" {
+                    self.extend([
+                        I::LocalGet(len),
+                        I::ArrayNewDefault(dk_w),
+                        I::LocalSet(dk),
+                        I::LocalGet(len),
+                        I::ArrayNewDefault(dv_w),
+                        I::LocalSet(dv),
+                    ]);
+                }
+                let used = self.local(ValType::I32);
+                let i = self.local(ValType::I32);
+                let ks = self.local_val(key_ty);
+                let vs = self.local_val(val_ty);
+                let sk_arr = self.local(ref_concrete(true, sk_w));
+                let sv_arr = self.local(ref_concrete(true, sv_w));
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalSet(i),
+                    I::I32Const(0),
+                    I::LocalSet(used),
+                    I::LocalGet(len),
+                    I::If(BlockType::Empty),
+                ]);
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: m_w, field_index: 1 });
+                self.emit(I::LocalSet(sk_arr));
+                self.push_local(input);
+                self.emit(I::StructGet { struct_type_index: m_w, field_index: 2 });
+                self.emit(I::LocalSet(sv_arr));
+                let prep_cb = self.prepare_closure(node, cb, cb_ty)?;
+                self.extend([
+                    I::Block(BlockType::Empty),
+                    I::Loop(BlockType::Empty),
+                    I::LocalGet(i),
+                    I::LocalGet(len),
+                    I::I32GeU,
+                    I::BrIf(1),
+                ]);
+                self.push_local(sk_arr);
+                self.extend([I::LocalGet(i), I::ArrayGet(sk_w), I::RefAsNonNull, I::LocalSet(ks)]);
+                self.push_local(sv_arr);
+                self.extend([I::LocalGet(i), I::ArrayGet(sv_w), I::RefAsNonNull, I::LocalSet(vs)]);
+                let cb_args = if let Some(a) = acc {
+                    vec![a, ks, vs]
+                } else {
+                    vec![vs]
+                };
+                let res = self.invoke_prepared_closure(node, &prep_cb, &cb_args)?;
+                match name {
+                    "rt_fold" => {
+                        self.push_local(res);
+                        self.emit(I::LocalSet(acc.unwrap()));
+                    }
+                    "rt_map_values" => {
+                        self.push_local(dk);
+                        self.emit(I::LocalGet(i));
+                        self.push_local(ks);
+                        self.emit(I::ArraySet(dk_w));
+                        self.push_local(dv);
+                        self.emit(I::LocalGet(i));
+                        self.push_local(res);
+                        self.emit(I::ArraySet(dv_w));
+                    }
+                    "rt_filter" => {
+                        self.push_local(res);
+                        self.extend([
+                            I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
+                            I::If(BlockType::Empty),
+                        ]);
+                        self.push_local(dk);
+                        self.emit(I::LocalGet(used));
+                        self.push_local(ks);
+                        self.emit(I::ArraySet(dk_w));
+                        self.push_local(dv);
+                        self.emit(I::LocalGet(used));
+                        self.push_local(vs);
+                        self.extend([
+                            I::ArraySet(dv_w),
+                            I::LocalGet(used),
+                            I::I32Const(1),
+                            I::I32Add,
+                            I::LocalSet(used),
+                            I::End,
+                        ]);
+                    }
+                    _ => unreachable!(),
+                }
+                self.extend([
+                    I::LocalGet(i),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(i),
+                    I::Br(0),
+                    I::End,
+                    I::End,
+                    I::End,
+                ]);
+                if let Some(a) = acc {
+                    return Ok(a);
+                }
+                let final_len = if name == "rt_filter" { used } else { len };
+                let out = self.local_val(output);
+                self.push_node_loc(node)?;
+                self.push_local(dk);
+                self.push_local(dv);
+                self.extend([I::LocalGet(final_len), I::StructNew(d_out_w), I::LocalSet(out)]);
+                Ok(out)
             }
             "rt_remove" => {
                 let map_ty = args[0];

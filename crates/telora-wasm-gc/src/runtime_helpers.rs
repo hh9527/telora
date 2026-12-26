@@ -2,7 +2,7 @@
 //! Emitted before exported helpers and never exported.
 use crate::{
     emit::Emitter,
-    types::{TY_BOOL, TY_BYTES, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
+    types::{TY_BOOL, TY_BYTES, TY_FMT, TY_STR, TypeRegistry, ref_abstract, ref_concrete},
 };
 use telora_core::mir::{HirId, HirKind, Role, TypeConstructor as T};
 use wasm_encoder::{AbstractHeapType, BlockType, Function, Instruction as I, ValType};
@@ -12,9 +12,12 @@ pub(crate) struct InternalHelper {
     pub func: Function,
 }
 
-/// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat, int_dec_len, write_int_bytes]`
-/// in fixed order matching `Plan`.
-pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelper; 6] {
+/// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat, int_dec_len, write_int_bytes,
+/// fmt_fill, fmt_render, fmt_json_escape]` in fixed order matching `Plan`.
+pub(crate) fn build_internal_helpers(
+    types: &mut TypeRegistry,
+    fn_fmt_fill_idx: u32,
+) -> [InternalHelper; 9] {
     [
         build_bytes_eq(types),
         build_bytes_cmp(types),
@@ -22,7 +25,311 @@ pub(crate) fn build_internal_helpers(types: &mut TypeRegistry) -> [InternalHelpe
         build_bytes_concat(types),
         build_int_dec_len(types),
         build_write_int_bytes(types),
+        build_fmt_fill(types, fn_fmt_fill_idx),
+        build_fmt_render(types, fn_fmt_fill_idx),
+        build_fmt_json_escape(types),
     ]
+}
+
+// (node: (ref null $TY_FMT), out: (ref null $TY_BYTES), end_pos: i32) -> i32
+// Walks `prev` iteratively (O(1) stack for arbitrarily long write chains);
+// recurses only on non-null `other` (`write_fmt`).
+fn build_fmt_fill(types: &mut TypeRegistry, self_fn_idx: u32) -> InternalHelper {
+    let f_ref = ref_concrete(true, TY_FMT);
+    let b_ref = ref_concrete(true, TY_BYTES);
+    let ty_idx = types.alloc_fn_type(vec![f_ref, b_ref, ValType::I32], vec![ValType::I32]);
+    // locals: 0=node, 1=out, 2=end_pos, 3=cur_len, 4=other
+    let mut f = Function::new([(1, ValType::I32), (1, f_ref)]);
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::BrIf(1));
+
+    // If node.other != null: end_pos = fill(node.other, out, end_pos)
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 6 });
+    f.instruction(&I::LocalTee(4));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::Call(self_fn_idx));
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::End);
+
+    // If node.len > 0: end_pos -= node.len; array.copy(out, end_pos, node.bytes, node.start, node.len)
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 5 });
+    f.instruction(&I::LocalTee(3));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 3 });
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 4 });
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::ArrayCopy {
+        array_type_index_dst: TY_BYTES,
+        array_type_index_src: TY_BYTES,
+    });
+    f.instruction(&I::End);
+
+    // node = node.prev
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 2 });
+    f.instruction(&I::LocalSet(0));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
+}
+
+// (node: (ref null $TY_FMT), loc: i64) -> (ref $TY_STR)
+fn build_fmt_render(types: &mut TypeRegistry, fn_fmt_fill_idx: u32) -> InternalHelper {
+    let f_ref = ref_concrete(true, TY_FMT);
+    let out_ty = ref_concrete(false, TY_STR);
+    let ty_idx = types.alloc_fn_type(vec![f_ref, ValType::I64], vec![out_ty]);
+    // locals: 0=node, 1=loc, 2=total_len, 3=out_bytes
+    let mut f = Function::new([(1, ValType::I32), (1, ref_concrete(true, TY_BYTES))]);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 1 });
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::ArrayNewDefault(TY_BYTES));
+    f.instruction(&I::LocalSet(3));
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::Call(fn_fmt_fill_idx));
+    f.instruction(&I::Drop);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::StructNew(TY_STR));
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
+}
+
+// (bytes: (ref null $TY_BYTES), start: i32, end: i32) -> (ref $TY_BYTES)
+// 2-pass exact-size JSON string escaping with surrounding quotes.
+fn build_fmt_json_escape(types: &mut TypeRegistry) -> InternalHelper {
+    let b_ref = ref_concrete(true, TY_BYTES);
+    let out_ty = ref_concrete(false, TY_BYTES);
+    let ty_idx = types.alloc_fn_type(vec![b_ref, ValType::I32, ValType::I32], vec![out_ty]);
+    // locals: 0=bytes, 1=start, 2=end, 3=i, 4=b, 5=out_len, 6=pos, 7=nib, 8=out
+    let mut f = Function::new([(5, ValType::I32), (1, b_ref)]);
+
+    // Pass 1: compute exact output byte length (starts at 2 for opening/closing quotes)
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::ArrayGetU(TY_BYTES));
+    f.instruction(&I::LocalSet(4));
+    // b == '"' || b == '\\' || b == '\b' || b == '\f' || b == '\n' || b == '\r' || b == '\t'
+    for (k, &ch) in [0x22i32, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09].iter().enumerate() {
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(ch));
+        f.instruction(&I::I32Eq);
+        if k > 0 {
+            f.instruction(&I::I32Or);
+        }
+    }
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(0x20));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(6));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // Allocate output & write surrounding quotes
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::ArrayNewDefault(TY_BYTES));
+    f.instruction(&I::LocalSet(8));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Const(0x22));
+    f.instruction(&I::ArraySet(TY_BYTES));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(0x22));
+    f.instruction(&I::ArraySet(TY_BYTES));
+
+    let write_byte = |f: &mut Function, byte_val: i32| {
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(byte_val));
+        f.instruction(&I::ArraySet(TY_BYTES));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(6));
+    };
+    let write_hex_nib = |f: &mut Function, shift: i32| {
+        f.instruction(&I::LocalGet(4));
+        if shift > 0 {
+            f.instruction(&I::I32Const(shift));
+            f.instruction(&I::I32ShrU);
+        }
+        f.instruction(&I::I32Const(15));
+        f.instruction(&I::I32And);
+        f.instruction(&I::LocalTee(7));
+        f.instruction(&I::I32Const(10));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::If(BlockType::Result(ValType::I32)));
+        f.instruction(&I::LocalGet(7));
+        f.instruction(&I::I32Const(b'0' as i32));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::Else);
+        f.instruction(&I::LocalGet(7));
+        f.instruction(&I::I32Const(b'a' as i32 - 10));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalSet(7));
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::LocalGet(7));
+        f.instruction(&I::ArraySet(TY_BYTES));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(6));
+    };
+
+    // Pass 2: write escaped bytes
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::LocalSet(6));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::ArrayGetU(TY_BYTES));
+    f.instruction(&I::LocalSet(4));
+
+    let escapes: [(i32, i32); 7] = [
+        (0x22, 0x22),
+        (0x5C, 0x5C),
+        (0x08, b'b' as i32),
+        (0x0C, b'f' as i32),
+        (0x0A, b'n' as i32),
+        (0x0D, b'r' as i32),
+        (0x09, b't' as i32),
+    ];
+    for (raw, esc) in escapes {
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(raw));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::If(BlockType::Empty));
+        write_byte(&mut f, 0x5C);
+        write_byte(&mut f, esc);
+        f.instruction(&I::Else);
+    }
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(0x20));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    write_byte(&mut f, 0x5C);
+    write_byte(&mut f, b'u' as i32);
+    write_byte(&mut f, b'0' as i32);
+    write_byte(&mut f, b'0' as i32);
+    write_hex_nib(&mut f, 4);
+    write_hex_nib(&mut f, 0);
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::ArraySet(TY_BYTES));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(6));
+    f.instruction(&I::End);
+    for _ in escapes {
+        f.instruction(&I::End);
+    }
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
 }
 
 // (a: (ref null $TY_BYTES), as: i32, ae: i32, b: (ref null $TY_BYTES), bs: i32, be: i32) -> i32

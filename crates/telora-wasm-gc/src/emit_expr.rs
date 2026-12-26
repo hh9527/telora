@@ -548,6 +548,12 @@ impl Emitter<'_> {
                     }
                     HirKind::TupleProjection(idx) => {
                         if let Some(v) = self.try_emit_fused_pair_proj(current, idx)? { prepared = Some(v); break; }
+                        if let Ok(recv) = child(self.mir, current, Role::Receiver)
+                            && let Some(v) = self.try_emit_sroa_field_boxed(current, recv, "", Some(idx))?
+                        {
+                            prepared = Some(v);
+                            break;
+                        }
                         pending.push(Pending::Projection(current, idx));
                         current = child(self.mir, current, Role::Receiver)?;
                     }
@@ -860,12 +866,17 @@ impl Emitter<'_> {
             }
         }
 
-        for edge in &self.mir.hir[node.index()].children {
-            if edge.role != Role::Binding {
-                continue;
-            }
+        let block_bindings_list: Vec<HirId> = self.mir.hir[node.index()]
+            .children
+            .iter()
+            .filter(|e| e.role == Role::Binding)
+            .map(|e| e.node)
+            .collect();
+        let block_result_node = child(self.mir, node, Role::Result).ok();
+        let mut added_fbip: Vec<SymbolId> = Vec::new();
+        for (bi, &b_node) in block_bindings_list.iter().enumerate() {
             if matches!(
-                self.mir.hir[edge.node.index()].kind,
+                self.mir.hir[b_node.index()].kind,
                 HirKind::Binding {
                     kind: BindingKind::Type | BindingKind::Trait,
                     ..
@@ -873,22 +884,22 @@ impl Emitter<'_> {
             ) {
                 continue;
             }
-            if let Some(sym) = self.mir.hir_symbols[edge.node.index()]
+            if let Some(sym) = self.mir.hir_symbols[b_node.index()]
                 && !self.mir.symbol_generics[sym.index()].is_empty()
             {
                 if matches!(
-                    self.mir.hir[edge.node.index()].kind,
+                    self.mir.hir[b_node.index()].kind,
                     HirKind::Binding { kind: BindingKind::Decl, .. }
                 ) {
                     continue;
                 }
-                let body = child(self.mir, edge.node, Role::Value)?;
+                let body = child(self.mir, b_node, Role::Value)?;
                 let instances = self.selected_local_instances(sym);
                 let prev = self.key;
                 for inst in instances {
                     self.key.instance = Some(inst);
                     let val_res = self.expression(body);
-                    let ty_res = self.key.ty(self.mir, edge.node);
+                    let ty_res = self.key.ty(self.mir, b_node);
                     self.key = prev;
                     let val = val_res?;
                     let ty = ty_res?;
@@ -905,8 +916,30 @@ impl Emitter<'_> {
                 }
                 continue;
             }
-            self.expression(edge.node)?;
+            self.expression(b_node)?;
+            if let HirKind::Binding { kind: BindingKind::Let, .. } = self.mir.hir[b_node.index()].kind
+                && let Some(sym) = self.mir.hir_symbols[b_node.index()]
+                && self.mir.value_adjustments[b_node.index()].is_none()
+                && let Ok(rhs) = child(self.mir, b_node, Role::Value)
+                && let Ok(b_ty) = self.effective_ty(b_node)
+                && let lay = &self.types.layouts[b_ty.index()]
+                && lay.variant_types.is_empty()
+                && lay.wasm_type.is_some_and(|w| w >= crate::types::REC_BASE)
+                && !crate::emit_tco::has_construction_checks(self.plan, self.mir, b_ty)
+                && crate::emit_tco::is_fresh_struct_expr(self.mir, self.types, rhs, b_ty)
+            {
+                let mut rest: Vec<HirId> = block_bindings_list[bi + 1..].to_vec();
+                if let Some(rn) = block_result_node {
+                    rest.push(rn);
+                }
+                if crate::emit_tco::is_unique_fbip_let(self.mir, sym, &rest) {
+                    self.fbip_unique_structs.insert(sym);
+                    added_fbip.push(sym);
+                }
+            }
         }
+        // Note: any consumed symbols were already removed in `struct_update_left`.
+        let _ = added_fbip;
         Ok(())
     }
 
@@ -1015,6 +1048,7 @@ impl Emitter<'_> {
             }
             HirKind::Variable(_) | HirKind::TypeApply => {
                 if let Some(v) = self.try_read_unboxed_var(node)? { return Ok(v); }
+                if let Some(v) = self.try_read_sroa_var(node)? { return Ok(v); }
                 let (actual_ty, raw) = if let Some(instance) = self.key.reference(self.mir, node) {
                     if let Some(&v) = self.local_instances.get(&instance) {
                         (self.mir.generic_instances[instance.index()].signature, v)
@@ -1242,6 +1276,12 @@ impl Emitter<'_> {
         {
             return Ok(Some((k.result_type(self.mir)?, self.call_demand(k)?)));
         }
+        if let (Ok(recv), Ok(name_node)) = (child(self.mir, node, Role::Receiver), child(self.mir, node, Role::Name))
+            && let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind
+            && let Some(v) = self.try_emit_sroa_field_boxed(node, recv, name, None)?
+        {
+            return Ok(Some((self.effective_ty(node)?, v)));
+        }
         Ok(None)
     }
 
@@ -1433,8 +1473,52 @@ impl Emitter<'_> {
     pub fn struct_update_left(&mut self, node: HirId, value: u32) -> Result<u32, String> {
         let left = child(self.mir, node, Role::Left)?;
         let right = child(self.mir, node, Role::Right)?;
-        if self.effective_ty(left)? != self.effective_ty(node)? {
+        let owner_ty = self.effective_ty(node)?;
+        if self.effective_ty(left)? != owner_ty {
             return Err("WasmGC: struct update changed owner identity".into());
+        }
+        // Local FBIP: mutate freshly allocated or uniquely owned structs in-place via StructSet.
+        let is_unique_left = if matches!(self.mir.hir[left.index()].kind, HirKind::Variable(_))
+            && self.key.reference(self.mir, left).is_none()
+            && let Ok(sym) = symbol(self.mir, left)
+        {
+            self.fbip_unique_structs.remove(&sym)
+                || self
+                    .self_tco
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.sroa_by_sym.contains_key(&sym))
+        } else {
+            crate::emit_tco::is_fresh_struct_expr(self.mir, self.types, left, owner_ty)
+        };
+        if is_unique_left
+            && self.mir.value_adjustments[node.index()].is_none()
+            && !crate::emit_tco::has_construction_checks(self.plan, self.mir, owner_ty)
+            && let Some(patches) = crate::emit_tco::plain_dict_fields(self.mir, right)
+            && let Some(w_idx) = self.types.wasm_type(owner_ty)
+            && w_idx >= crate::types::REC_BASE
+        {
+            let lay = self.types.layouts[owner_ty.index()].clone();
+            // Phase 1: evaluate all patched field values before mutating (safe for swaps!).
+            let mut updates: Vec<(u32, u32)> = Vec::with_capacity(patches.len());
+            for (fname, fexpr) in patches {
+                let Some(fidx) = lay.field_names.iter().position(|n| n == &fname) else {
+                    return Err("WasmGC: FBIP update field missing".into());
+                };
+                let fty = lay.field_types[fidx];
+                let raw = self.expression(fexpr)?;
+                let adapted = self.adapt(fexpr, self.effective_ty(fexpr)?, fty, raw)?;
+                updates.push((fidx as u32 + 1, adapted));
+            }
+            // Phase 2: apply StructSet directly onto the owned struct.
+            for (field_index, val) in updates {
+                self.push_local(value);
+                self.push_local(val);
+                self.emit(I::StructSet {
+                    struct_type_index: w_idx,
+                    field_index,
+                });
+            }
+            return Ok(value);
         }
         let mut fields = self.record_value(left, value)?;
         fields.extend(self.record_inputs(right, 0)?);
@@ -1572,8 +1656,7 @@ impl Emitter<'_> {
             return Err("WasmGC: interpolation result is not sealed String".into());
         }
         if let Some(fast) = self.try_interpolate_fast(node)? { return Ok(fast); }
-        let acc = self.local(ValType::I32);
-        self.extend([I::Call(IMP_FMT_EMPTY), I::LocalSet(acc)]);
+        let mut acc = self.emit_fmt_empty(node)?;
         let children: Vec<_> = self.mir.hir[node.index()]
             .children
             .iter()
@@ -1584,21 +1667,17 @@ impl Emitter<'_> {
             let val = self.expression(part)?;
             let kind = &self.mir.types[self.effective_ty(part)?.index()].constructor;
             if *kind == T::String {
-                self.emit(I::LocalGet(acc));
-                self.push_str_slice(val);
-                self.extend([I::Call(IMP_FMT_WRITE_STR), I::LocalSet(acc)]);
+                acc = self.emit_fmt_append_str(node, acc, val)?;
             } else if matches!(kind, T::Native(id) if (id.module, id.slot) == (20, 1)) {
-                self.emit(I::LocalGet(acc));
-                self.push_local(val);
-                self.emit(I::StructGet { struct_type_index: TY_HANDLE, field_index: 1 });
-                self.extend([I::Call(IMP_FMT_WRITE_FMT), I::LocalSet(acc)]);
+                acc = self.emit_fmt_append_fmt(node, acc, val)?;
             } else {
                 return Err("WasmGC: interpolation part lacks String/Fmt type".into());
             }
         }
-        self.emit(I::LocalGet(acc));
+        let out = self.local(ref_concrete(true, TY_STR));
+        self.push_local_raw(acc);
         self.push_node_loc(node)?;
-        self.emit(I::Call(IMP_FMT_RENDER));
-        Ok(self.make_str_from_cast())
+        self.extend([I::Call(self.plan.fn_fmt_render), I::LocalSet(out)]);
+        Ok(out)
     }
 }

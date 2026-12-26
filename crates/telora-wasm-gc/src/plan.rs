@@ -216,11 +216,15 @@ pub struct Plan {
     pub fn_bytes_concat: u32,
     pub fn_int_dec_len: u32,
     pub fn_write_int_bytes: u32,
+    pub fn_fmt_fill: u32,
+    pub fn_fmt_render: u32,
+    pub fn_fmt_json_escape: u32,
     pub fn_json_parse_val: Option<u32>,
     pub fn_json_parse: Option<u32>,
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
     pub fn_regex_dfa_match: Option<u32>,
     pub direct_def_fns: BTreeMap<Key, u32>,
+    pub closure_owner_def: BTreeMap<Key, Key>,
     pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
     pub json_direct_decoders: BTreeMap<TypeId, u32>,
     pub json_decode_closures: BTreeMap<Key, (TypeId, TypeId, u32)>,
@@ -292,11 +296,15 @@ impl Plan {
             fn_bytes_concat: 0,
             fn_int_dec_len: 0,
             fn_write_int_bytes: 0,
+            fn_fmt_fill: 0,
+            fn_fmt_render: 0,
+            fn_fmt_json_escape: 0,
             fn_json_parse_val: None,
             fn_json_parse: None,
             regex_dfas: Vec::new(),
             fn_regex_dfa_match: None,
             direct_def_fns: BTreeMap::new(),
+            closure_owner_def: BTreeMap::new(),
             unboxed_def_fns: BTreeMap::new(),
             json_direct_decoders: BTreeMap::new(),
             json_decode_closures: BTreeMap::new(),
@@ -1060,7 +1068,10 @@ impl Plan {
         plan.fn_bytes_concat = helper_base + 3;
         plan.fn_int_dec_len = helper_base + 4;
         plan.fn_write_int_bytes = helper_base + 5;
-        let mut next_helper = helper_base + 6;
+        plan.fn_fmt_fill = helper_base + 6;
+        plan.fn_fmt_render = helper_base + 7;
+        plan.fn_fmt_json_escape = helper_base + 8;
+        let mut next_helper = helper_base + 9;
 
         let mut has_json_parse = false;
         let mut has_json_stringify = false;
@@ -1226,6 +1237,9 @@ impl Plan {
                     && let Some(&fn_idx) = plan.functions.get(&actual)
                 {
                     plan.direct_def_fns.insert(k, fn_idx);
+                    if matches!(mir.hir[actual.node.index()].kind, HirKind::Closure) {
+                        plan.closure_owner_def.insert(actual, k);
+                    }
                 }
             }
         }

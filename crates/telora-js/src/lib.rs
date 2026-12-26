@@ -17,7 +17,7 @@ use crate::{
     emit::Emitter,
     layout::JsTypeRegistry,
     plan::JsPlan,
-    runtime::{HASH_PREAMBLE, LEXER_PREAMBLE, PARSE_PREAMBLE, PARSER_PREAMBLE, PATH_PREAMBLE, REGEX_PREAMBLE, RUNTIME_PREAMBLE, URI_PREAMBLE},
+    runtime::{HASH_PREAMBLE, LEXER_PREAMBLE, MAP_PREAMBLE, PARSE_PREAMBLE, PARSER_PREAMBLE, PATH_PREAMBLE, REGEX_PREAMBLE, RUNTIME_PREAMBLE, URI_PREAMBLE},
     sourcemap::{EmittedLine, base64_encode, build_source_map},
 };
 use telora_core::mir::{SealedExecutable, TypeConstructor as T};
@@ -120,6 +120,14 @@ pub fn compile_exports_with_options(
             text: line.to_owned(),
             loc: None,
         });
+    }
+    if emitter.needs_map {
+        for line in MAP_PREAMBLE.trim().lines() {
+            body_lines.push(EmittedLine {
+                text: line.to_owned(),
+                loc: None,
+            });
+        }
     }
     if emitter.needs_regex {
         for line in REGEX_PREAMBLE.trim().lines() {

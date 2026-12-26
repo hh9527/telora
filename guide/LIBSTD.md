@@ -24,7 +24,7 @@ use std::value::{Value, ScalarValue};
 
 - `std/prelude`：基础类型、enum 成员与 property 定义。每个源码模块在名称解析时
   获得可遮蔽的 prelude fallback；这不是运行时导入。
-- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠和查找。
+- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠、查找、O(1) 零拷贝 `slice`、`set` 与批量预分配 `init`；WasmGC 与 JS 后端均会对 `map`/`filter`/`fold`/`enumerate`/`init`/`any`/`all`/`find` 链自动融合成单循环。
 - `std/dict`：不可变 Dict 的读取、键值枚举、构造、合并、映射、过滤和折叠。
 - `std/map`：不可变有序 `Map(K, V)`（`Dict(V)` 为 `Map(String, V)` 的透明别名）。
 - `std/seq` / `std/sink`：不可变流水线组合与终结规约。
@@ -133,6 +133,6 @@ telora query at std/meta -p TypeData
 文档中复制维护。
 
 自定义 `Display::fmt` 与 `@fmt::Display::by` 都使用 `Fn(value, Fmt) -> Fmt` 的不可变
-累加器接口。Wasm 后端默认对可证明的线性追加链做整段 writer 特化，包括 helper、
-插值及 codec Display 桥接；保留旧版本、比较、分叉或捕获累加器时自动回退。
-程序不需要也不能通过这一优化获得可修改的 Fmt/String 对象。
+累加器接口。WasmGC 后端以纯 guest 侧不可变 byte rope（`$Fmt`）执行 `write_str` /
+`write_int` / `encode_json_string` / `write_fmt` / `concat` / `render`，消除宿主跨边界
+开销并支持单次精确分配渲染；程序不需要也不能通过这一优化获得可修改的 Fmt/String 对象。

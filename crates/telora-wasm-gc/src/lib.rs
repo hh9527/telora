@@ -22,6 +22,7 @@ pub mod emit_quote;
 mod emit_regex_dfa;
 pub mod emit_seq;
 pub mod emit_staged;
+mod emit_tco;
 mod emit_unboxed;
 #[cfg(feature = "runtime")]
 pub mod host;

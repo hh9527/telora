@@ -80,39 +80,6 @@ const __dictLookup = (d, k) => {
   if (!Object.hasOwn(d, k)) __fail("missing dictionary key: " + k);
   return d[k];
 };
-const __mapLookup = (m, k) => {
-  for (const [ek, ev] of m) if (__eq(ek, k)) return ev;
-  __fail("missing map key");
-};
-const __mapCmpKey = (a, b) => {
-  if (a === b) return 0;
-  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
-  if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1;
-  if (typeof a === "string" && typeof b === "string") return __cmpStr(a, b);
-  if (a instanceof Uint8Array && b instanceof Uint8Array) return __cmpBytes(a, b);
-  return __eq(a, b) ? 0 : -1;
-};
-const __mapMerge = (a, b) => {
-  let out = a.map(([k, v]) => [k, v]);
-  for (const [k, v] of b) out = __mapInsert(out, k, v);
-  return out;
-};
-const __mapInsert = (m, k, v) => {
-  const out = [];
-  let replaced = false;
-  for (const [ek, ev] of m) {
-    if (__eq(ek, k)) { out.push([k, v]); replaced = true; }
-    else out.push([ek, ev]);
-  }
-  if (!replaced) out.push([k, v]);
-  return out;
-};
-const __mapFromPairs = (pairs) => {
-  let out = [];
-  for (const [k, v] of pairs) out = __mapInsert(out, k, v);
-  return out;
-};
-const __mapRemove = (m, k) => m.filter(([ek]) => !__eq(ek, k));
 const __fmtRender = (parts) => parts.join("");
 const __strChars = (s) => Array.from(s);
 const __strLines = (s) => {
@@ -169,6 +136,104 @@ const __sdkCall = (op, plan, args) => {
     __fail("ctx.wasmModel.callOp is required for staged operation " + op);
   }
   return ctx.wasmModel.callOp(op, plan, args);
+};
+"#;
+
+pub const MAP_PREAMBLE: &str = r#"
+const __mapCmpKey = (a, b) => {
+  if (a === b) return 0;
+  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "boolean" && typeof b === "boolean") return a === b ? 0 : a ? 1 : -1;
+  if (typeof a === "string" && typeof b === "string") return __cmpStr(a, b);
+  if (a instanceof Uint8Array && b instanceof Uint8Array) return __cmpBytes(a, b);
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+      const c = __mapCmpKey(a[i], b[i]);
+      if (c !== 0) return c;
+    }
+    return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    const n = Math.min(ka.length, kb.length);
+    for (let i = 0; i < n; i++) {
+      const c = __mapCmpKey(a[ka[i]], b[kb[i]]);
+      if (c !== 0) return c;
+    }
+    return ka.length < kb.length ? -1 : ka.length > kb.length ? 1 : 0;
+  }
+  return __eq(a, b) ? 0 : -1;
+};
+const __mapBSearch = (m, k) => {
+  let lo = 0, hi = m.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const c = __mapCmpKey(m[mid][0], k);
+    if (c < 0) lo = mid + 1;
+    else if (c > 0) hi = mid;
+    else return mid;
+  }
+  return ~lo;
+};
+const __mapGet = (m, k) => {
+  const i = __mapBSearch(m, k);
+  return i >= 0 ? { tag: "Some", value: m[i][1] } : { tag: "None" };
+};
+const __mapLookup = (m, k) => {
+  const i = __mapBSearch(m, k);
+  if (i < 0) __fail("missing map key");
+  return m[i][1];
+};
+const __mapInsert = (m, k, v) => {
+  const i = __mapBSearch(m, k);
+  if (i >= 0) {
+    const out = m.slice();
+    out[i] = [m[i][0], v];
+    return out;
+  }
+  const pos = ~i;
+  const out = m.slice();
+  out.splice(pos, 0, [k, v]);
+  return out;
+};
+const __mapMerge = (a, b) => {
+  const out = [];
+  let ia = 0, ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const c = __mapCmpKey(a[ia][0], b[ib][0]);
+    if (c < 0) { out.push(a[ia]); ia++; }
+    else if (c > 0) { out.push(b[ib]); ib++; }
+    else { out.push(b[ib]); ia++; ib++; }
+  }
+  while (ia < a.length) out.push(a[ia++]);
+  while (ib < b.length) out.push(b[ib++]);
+  return out;
+};
+const __mapFromPairs = (pairs) => {
+  if (pairs.length === 0) return [];
+  const tmp = pairs.map((p, i) => [p[0], p[1], i]);
+  tmp.sort((a, b) => {
+    const c = __mapCmpKey(a[0], b[0]);
+    return c !== 0 ? c : a[2] - b[2];
+  });
+  const out = [];
+  for (let i = 0; i < tmp.length; i++) {
+    const k = tmp[i][0], v = tmp[i][1];
+    if (out.length > 0 && __mapCmpKey(out[out.length - 1][0], k) === 0) {
+      out[out.length - 1] = [out[out.length - 1][0], v];
+    } else {
+      out.push([k, v]);
+    }
+  }
+  return out;
+};
+const __mapRemove = (m, k) => {
+  const i = __mapBSearch(m, k);
+  if (i < 0) return m;
+  const out = m.slice();
+  out.splice(i, 1);
+  return out;
 };
 "#;
 

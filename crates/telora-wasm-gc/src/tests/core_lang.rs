@@ -507,3 +507,168 @@ pub def answer: Bool = {
 "#;
     assert_eq!(eval_val(src), GcValue::Bool(true));
 }
+
+#[test]
+fn p0_array_slice_set_init_and_map_batch_ops() {
+    let src = r#"
+use std::array as array;
+use std::map as map;
+
+pub def answer: Bool = {
+    let base = array::init(6, fn(i) { i * 10 });
+    let r1 = base == [0, 10, 20, 30, 40, 50];
+    let sl = array::slice(base, 1, 4);
+    let r2 = sl == [10, 20, 30];
+    # Pushing onto a slice MUST NOT clobber base[4] (tail_used = -1)!
+    let sl2 = array::push(sl, 999);
+    let r3 = sl2 == [10, 20, 30, 999] && base == [0, 10, 20, 30, 40, 50];
+    # Slice clamping edge cases
+    let r4 = array::slice(base, -5, 2) == [0, 10]
+        && array::slice(base, 4, 99) == [40, 50]
+        && array::slice(base, 4, 2) == [];
+    # array::set bounds check & immutability
+    let s1 = array::set(base, 2, 222);
+    let r5 = s1 == Some([0, 10, 222, 30, 40, 50])
+        && base == [0, 10, 20, 30, 40, 50]
+        && array::set(base, -1, 0) == None
+        && array::set(base, 6, 0) == None;
+    # Higher-order array::init (non-inline)
+    let mk: Fn(Int) -> Int = fn(i) { i + 100 };
+    let r6 = array::init(3, mk) == [100, 101, 102] && array::init(0, mk) == [] && array::init(-2, mk) == [];
+    # Map O(N log N) from_pairs: sorting + duplicate key keeps first key, last value
+    let m = map::from_pairs([(3, "c"), (1, "a1"), (2, "b"), (1, "a2"), (3, "c2")]);
+    let r7 = map::pairs(m) == [(1, "a2"), (2, "b"), (3, "c2")];
+    let r8 = map::pairs(map::map_values(m, fn(v) { `v:\{v}` })) == [(1, "v:a2"), (2, "v:b"), (3, "v:c2")];
+    let r9 = map::pairs(map::filter(m, fn(v) { v != "b" })) == [(1, "a2"), (3, "c2")];
+    let r10 = map::fold(m, 0, fn(acc, k, _v) { acc + k }) == 6;
+    # Larger N merge sort stability & dedup (500 pairs descending with duplicates)
+    let big_pairs = array::init(500, fn(i) { (500 - i, i) });
+    let big_map = map::from_pairs(big_pairs);
+    let r11 = map::length(big_map) == 500
+        && map::get(big_map, 1) == Some(499)
+        && map::get(big_map, 500) == Some(0);
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11
+};
+"#;
+    assert_eq!(eval_val(src), GcValue::Bool(true));
+}
+
+#[test]
+fn p1_self_tco_sroa_and_local_fbip_preserve_immutability_in_2mb_heap() {
+    let src = r#"
+use std::array as array;
+
+type LoopState = struct { i: Int, sum: Int, even: Bool, tag: String };
+
+def run_sroa: Fn(LoopState) -> LoopState = fn(st) {
+    if st.i <= 0 {
+        st
+    } else {
+        run_sroa(st <~ {
+            i: st.i - 1,
+            sum: if st.even { st.sum + st.i } else { st.sum },
+            even: !st.even,
+        })
+    }
+};
+
+def sum_tuple_sroa: Fn((Int, Int)) -> (Int, Int) = fn(p) {
+    if p.0 <= 0 { p } else { sum_tuple_sroa((p.0 - 1, p.1 + p.0)) }
+};
+
+type Pair = struct { a: Int, b: Int };
+
+def fbip_chain_and_swap: Fn(Pair) -> (Pair, Pair, Pair) = fn(shared) {
+    # Non-unique update must NOT mutate `shared`.
+    let copy1 = shared <~ { a: 99 };
+    # Unique sequential `let` chain + swap (`a: b, b: a`).
+    let u0: Pair = { a: 1, b: 2 };
+    let u1 = u0 <~ { a: 10 };
+    let u2 = u1 <~ { a: u1.b, b: u1.a };
+    # Inline fresh nested update chain.
+    let u3 = (({ a: 3, b: 4 }.ty!(Pair)) <~ { a: 30 }) <~ { b: 40 };
+    (shared, copy1, { a: u2.a + u3.a, b: u2.b + u3.b })
+};
+
+pub def answer: Bool = {
+    let init: LoopState = { i: 40000, sum: 0, even: True, tag: "ok" };
+    let fin = run_sroa(init);
+    # 20000 even numbers: 40000 + 39998 + ... + 2 = 20000 * 20001 = 400020000
+    let r1 = fin.i == 0 && fin.sum == 400020000 && fin.even && fin.tag == "ok" && init.i == 40000;
+    let tfin = sum_tuple_sroa((40000, 0));
+    let r2 = tfin.0 == 0 && tfin.1 == 800020000;
+    let base: Pair = { a: 7, b: 8 };
+    let res = fbip_chain_and_swap(base);
+    let r3 = res.0 == { a: 7, b: 8 } && res.1 == { a: 99, b: 8 } && res.2 == { a: 32, b: 50 };
+    r1 && r2 && r3
+};
+"#;
+    let cfg = GcRuntimeConfig {
+        fuel_budget: 200_000_000,
+        gc_heap_initial_bytes: 256 << 10,
+        gc_heap_limit_bytes: 2 << 20,
+        linear_memory_limit_bytes: 2 << 20,
+    };
+    let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval sroa/fbip");
+    assert_eq!(outcome.value, Some(GcValue::Bool(true)));
+}
+
+#[test]
+fn p2_array_chain_deforestation_and_pure_wasm_fmt() {
+    let src = r#"
+use std::array as array;
+use std::fmt as fmt;
+use std::string as string;
+
+def build_fmt: Fn(Int, fmt::Fmt) -> fmt::Fmt = fn(n, f) {
+    if n <= 0 {
+        f
+    } else {
+        build_fmt(n - 1, fmt::write_str(fmt::write_int(f, n), ","))
+    }
+};
+
+pub def answer: Bool = {
+    # Fused method & free-fn chains: init -> filter -> map -> fold (unboxed i64!)
+    let sum = array::init(1000, fn(i) { i })
+        .filter(fn(x) { x % 2 == 0 })
+        .map(fn(x) { x * 3 })
+        .fold(0, fn(acc, x) { acc + x });
+    # sum_{k=0..499} (2k * 3) = 6 * (499 * 500 / 2) = 748500
+    let r1 = sum == 748500;
+    # Enumerate -> filter -> map
+    let ep = [10, 20, 30, 40].enumerate()
+        .filter(fn(p) { p.0 % 2 == 1 })
+        .map(fn(p) { p.0 * 100 + p.1 });
+    let r2 = ep == [120, 340];
+    # Short-circuiting any / all / find over fused chains
+    let r3 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).any(fn(x) { x == 100 });
+    let r4 = !array::init(100, fn(i) { i }).filter(fn(x) { x > 10 }).all(fn(x) { x < 50 });
+    let r5 = array::init(100, fn(i) { i }).map(fn(x) { x + 5 }).find(fn(x) { x == 42 }) == Some(42);
+    let r6 = array::init(50, fn(i) { i }).find(fn(x) { x == 999 }) == None;
+    # Pure-WasmGC TY_FMT persistent rope: 5,000 writes, write_fmt, encode_json_string, concat, eq, float
+    let f1 = build_fmt(5000, fmt::empty());
+    let rendered = fmt::render(f1);
+    let r7 = string::starts_with(rendered, "5000,4999,") && string::ends_with(rendered, ",2,1,");
+    let fa = fmt::write_fmt(fmt::write_str(fmt::empty(), "a="), fmt::from_int(42));
+    let fb = fmt::write_str(fmt::empty(), "a=42");
+    let fc = fmt::write_str(fmt::empty(), "a=43");
+    let r8 = (fa == fb) && (fa != fc);
+    let esc = fmt::render(fmt::encode_json_string(fmt::empty(), "hi\"\\\n\t\x01"));
+    let r9 = esc == "\"hi\\\"\\\\\\n\\t\\u0001\"";
+    let cc = fmt::render(fmt::concat(["[", ",", "]"], [fmt::from_int(1), fmt::from_string("x")]));
+    let r10 = cc == "[1,x]";
+    let fl = fmt::render(fmt::write_float(fmt::write_str(fmt::empty(), "f="), 1.5));
+    let r11 = fl == "f=1.5";
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11
+};
+"#;
+    let cfg = GcRuntimeConfig {
+        fuel_budget: 200_000_000,
+        gc_heap_initial_bytes: 256 << 10,
+        gc_heap_limit_bytes: 2 << 20,
+        linear_memory_limit_bytes: 2 << 20,
+    };
+    let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval p2 deforestation & fmt");
+    assert_eq!(outcome.value, Some(GcValue::Bool(true)));
+}

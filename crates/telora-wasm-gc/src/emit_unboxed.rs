@@ -578,6 +578,24 @@ impl Emitter<'_> {
                         return Ok(out);
                     }
                 }
+                if let Ok(recv) = child(self.mir, node, Role::Receiver)
+                    && let Some(sf) = self.lookup_sroa_field(recv, "", Some(idx))
+                    && let crate::emit_tco::SroaFieldKind::I64(l) = sf.kind
+                {
+                    return Ok(l);
+                }
+                self.eval_i64_fallback(node)
+            }
+            HirKind::Field => {
+                if let (Ok(recv), Ok(name_node)) = (
+                    child(self.mir, node, Role::Receiver),
+                    child(self.mir, node, Role::Name),
+                ) && let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind
+                    && let Some(sf) = self.lookup_sroa_field(recv, name, None)
+                    && let crate::emit_tco::SroaFieldKind::I64(l) = sf.kind
+                {
+                    return Ok(l);
+                }
                 self.eval_i64_fallback(node)
             }
             HirKind::Unary(op @ (U::Negate | U::BitNot | U::Not)) => {
@@ -752,6 +770,27 @@ impl Emitter<'_> {
             HirKind::Variable(_) if self.key.reference(self.mir, node).is_none() => {
                 if let Ok(sym) = symbol(self.mir, node)
                     && let Some(&l) = self.unboxed_bool_bindings.get(&sym)
+                {
+                    return Ok(l);
+                }
+                self.eval_bool_fallback(node)
+            }
+            HirKind::TupleProjection(idx) => {
+                if let Ok(recv) = child(self.mir, node, Role::Receiver)
+                    && let Some(sf) = self.lookup_sroa_field(recv, "", Some(idx))
+                    && let crate::emit_tco::SroaFieldKind::Bool(l) = sf.kind
+                {
+                    return Ok(l);
+                }
+                self.eval_bool_fallback(node)
+            }
+            HirKind::Field => {
+                if let (Ok(recv), Ok(name_node)) = (
+                    child(self.mir, node, Role::Receiver),
+                    child(self.mir, node, Role::Name),
+                ) && let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind
+                    && let Some(sf) = self.lookup_sroa_field(recv, name, None)
+                    && let crate::emit_tco::SroaFieldKind::Bool(l) = sf.kind
                 {
                     return Ok(l);
                 }

@@ -46,6 +46,7 @@ pub struct TcoContext {
     pub label: String,
     pub param_vars: Vec<String>,
     pub calls: BTreeSet<HirId>,
+    pub linear_arrays: BTreeMap<usize, (SymbolId, String)>,
 }
 
 pub struct Emitter<'a> {
@@ -62,6 +63,7 @@ pub struct Emitter<'a> {
     pub encoded_codecs: BTreeSet<TypeId>,
     pub decoded_codecs: BTreeSet<TypeId>,
     pub parsed_types: BTreeSet<TypeId>,
+    pub needs_map: bool,
     pub needs_regex: bool,
     pub needs_parse: bool,
     pub needs_path: bool,
@@ -74,6 +76,7 @@ pub struct Emitter<'a> {
     pub pending_fn_name: Option<String>,
     pub pending_fn_target: Option<SelfTailTarget>,
     pub tco_ctx: Option<TcoContext>,
+    pub linear_push_targets: BTreeMap<HirId, String>,
 }
 
 fn push_indented(dst: &mut Vec<EmittedLine>, lines: Vec<EmittedLine>) {
@@ -128,6 +131,7 @@ impl<'a> Emitter<'a> {
             encoded_codecs: BTreeSet::new(),
             decoded_codecs: BTreeSet::new(),
             parsed_types: BTreeSet::new(),
+            needs_map: false,
             needs_regex: false,
             needs_parse: false,
             needs_path: false,
@@ -140,6 +144,7 @@ impl<'a> Emitter<'a> {
             pending_fn_name: None,
             pending_fn_target: None,
             tco_ctx: None,
+            linear_push_targets: BTreeMap::new(),
         }
     }
 
@@ -769,7 +774,10 @@ impl<'a> Emitter<'a> {
         let out = self.fresh("ix");
         match self.layout.info(recv_ty).kind {
             JsTypeKind::Dict => self.push(format!("const {out} = __dictLookup({recv}, {idx});")),
-            JsTypeKind::Map => self.push(format!("const {out} = __mapLookup({recv}, {idx});")),
+            JsTypeKind::Map => {
+                self.needs_map = true;
+                self.push(format!("const {out} = __mapLookup({recv}, {idx});"));
+            }
             JsTypeKind::Array => self.push(format!("const {out} = __idx({recv}, {idx});")),
             _ => return Err("telora-js: index receiver must be Array, Dict, or Map".into()),
         }
@@ -1074,6 +1082,252 @@ impl<'a> Emitter<'a> {
         Ok(calls)
     }
 
+    fn match_array_native_call(&self, node: HirId) -> Option<(&'a str, Vec<HirId>)> {
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Call) {
+            return None;
+        }
+        let callee = child(self.mir, node, Role::Callee).ok()?;
+        let (_, decl) = self.resolve_js_module_def(callee)?;
+        let (5, name) = crate::plan::native_identity(self.mir, decl)? else {
+            return None;
+        };
+        let args = children_with_role(self.mir, node, Role::Argument);
+        Some((name, args))
+    }
+
+    fn var_is_sym(&self, node: HirId, sym: SymbolId) -> bool {
+        matches!(self.mir.hir[node.index()].kind, HirKind::Variable(_))
+            && self.key.reference(self.mir, node).is_none()
+            && symbol(self.mir, node).ok() == Some(sym)
+    }
+
+    fn subtree_has_no_non_readonly_use(&self, root: HirId, sym: SymbolId) -> bool {
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Closure => {
+                    let mut inner = vec![cur];
+                    while let Some(ic) = inner.pop() {
+                        if self.var_is_sym(ic, sym) {
+                            return false;
+                        }
+                        for e in &self.mir.hir[ic.index()].children {
+                            inner.push(e.node);
+                        }
+                    }
+                    continue;
+                }
+                HirKind::Call => {
+                    if let Some((name, args)) = self.match_array_native_call(cur)
+                        && matches!(name, "length" | "get")
+                        && !args.is_empty()
+                        && self.var_is_sym(args[0], sym)
+                    {
+                        for &a in &args[1..] {
+                            stack.push(a);
+                        }
+                        continue;
+                    }
+                }
+                HirKind::Index => {
+                    if let Ok(recv) = child(self.mir, cur, Role::Receiver)
+                        && self.var_is_sym(recv, sym)
+                    {
+                        if let Ok(idx) = child(self.mir, cur, Role::Index) {
+                            stack.push(idx);
+                        }
+                        continue;
+                    }
+                }
+                HirKind::Variable(_) => {
+                    if self.var_is_sym(cur, sym) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        true
+    }
+
+    /// Checks if `sym` (an `Array` param of a self-TCO loop) is used linearly so we can
+    /// clone it once on entry and mutate via `.push(...)` in-place.
+    /// Returns `Some(tail_push_nodes)` if eligible.
+    fn analyze_linear_tco_array_param(
+        &self,
+        body: HirId,
+        sym: SymbolId,
+        param_idx: usize,
+        tco_calls: &BTreeSet<HirId>,
+    ) -> Option<Vec<HirId>> {
+        let mut tail_pushes = Vec::new();
+        let mut stack: Vec<(HirId, bool)> = vec![(body, true)];
+        let mut has_push = false;
+        while let Some((cur, is_tail)) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Closure => {
+                    let mut inner = vec![cur];
+                    while let Some(ic) = inner.pop() {
+                        if self.var_is_sym(ic, sym) {
+                            return None;
+                        }
+                        for e in &self.mir.hir[ic.index()].children {
+                            inner.push(e.node);
+                        }
+                    }
+                    continue;
+                }
+                HirKind::Call if tco_calls.contains(&cur) => {
+                    let args = children_with_role(self.mir, cur, Role::Argument);
+                    for (ai, &anode) in args.iter().enumerate() {
+                        if ai == param_idx {
+                            if self.var_is_sym(anode, sym) {
+                                continue;
+                            }
+                            if let Some(("push", push_args)) = self.match_array_native_call(anode)
+                                && push_args.len() == 2
+                                && self.var_is_sym(push_args[0], sym)
+                                && self.subtree_has_no_non_readonly_use(push_args[1], sym)
+                            {
+                                has_push = true;
+                                stack.push((push_args[1], false));
+                                continue;
+                            }
+                            if !self.subtree_has_no_non_readonly_use(anode, sym) {
+                                return None;
+                            }
+                        } else if !self.subtree_has_no_non_readonly_use(anode, sym) {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                HirKind::Call => {
+                    if let Some((name, args)) = self.match_array_native_call(cur) {
+                        if matches!(name, "length" | "get")
+                            && !args.is_empty()
+                            && self.var_is_sym(args[0], sym)
+                        {
+                            for &a in &args[1..] {
+                                stack.push((a, false));
+                            }
+                            continue;
+                        }
+                        if is_tail
+                            && name == "push"
+                            && args.len() == 2
+                            && self.var_is_sym(args[0], sym)
+                            && self.subtree_has_no_non_readonly_use(args[1], sym)
+                        {
+                            has_push = true;
+                            tail_pushes.push(cur);
+                            stack.push((args[1], false));
+                            continue;
+                        }
+                    }
+                }
+                HirKind::Index => {
+                    if let Ok(recv) = child(self.mir, cur, Role::Receiver)
+                        && self.var_is_sym(recv, sym)
+                    {
+                        if let Ok(idx) = child(self.mir, cur, Role::Index) {
+                            stack.push((idx, false));
+                        }
+                        continue;
+                    }
+                }
+                HirKind::Variable(_) => {
+                    if self.var_is_sym(cur, sym) {
+                        if is_tail {
+                            continue;
+                        }
+                        return None;
+                    }
+                }
+                HirKind::Block if is_tail => {
+                    for e in &h.children {
+                        stack.push((e.node, e.role == Role::Result));
+                    }
+                    continue;
+                }
+                HirKind::If | HirKind::IfLet if is_tail => {
+                    for e in &h.children {
+                        stack.push((e.node, matches!(e.role, Role::Then | Role::Else)));
+                    }
+                    continue;
+                }
+                HirKind::LetElse if is_tail => {
+                    for e in &h.children {
+                        stack.push((e.node, matches!(e.role, Role::Body | Role::Else)));
+                    }
+                    continue;
+                }
+                HirKind::TypeAscription if is_tail => {
+                    for e in &h.children {
+                        stack.push((e.node, e.role == Role::Value));
+                    }
+                    continue;
+                }
+                HirKind::Match if is_tail => {
+                    for e in &h.children {
+                        if e.role == Role::Arm {
+                            if let Ok(val) = child(self.mir, e.node, Role::Value) {
+                                stack.push((val, true));
+                            }
+                            for ae in &self.mir.hir[e.node.index()].children {
+                                if ae.role != Role::Value {
+                                    stack.push((ae.node, false));
+                                }
+                            }
+                        } else {
+                            stack.push((e.node, false));
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push((e.node, false));
+            }
+        }
+        has_push.then_some(tail_pushes)
+    }
+
+    fn analyze_linear_fold_array_acc(
+        &self,
+        body: HirId,
+        acc_sym: SymbolId,
+    ) -> Option<Vec<HirId>> {
+        // Same linear check as TCO param, with no TCO calls.
+        let empty = BTreeSet::new();
+        let mut stack = vec![body];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Return => return None,
+                HirKind::Closure => continue,
+                HirKind::Binding { .. } => {
+                    if let Some(s) = self.mir.hir_symbols[cur.index()]
+                        && !self.mir.symbol_generics[s.index()].is_empty()
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        self.analyze_linear_tco_array_param(body, acc_sym, usize::MAX, &empty)
+    }
+
     fn emit_closure(&mut self, node: HirId) -> Result<String, String> {
         let fn_hint = self.pending_fn_name.take();
         let fn_target = self.pending_fn_target.take();
@@ -1094,31 +1348,54 @@ impl<'a> Emitter<'a> {
         let saved_fn_name = self.pending_fn_name.take();
         let saved_fn_target = self.pending_fn_target.take();
         let saved_tco = self.tco_ctx.take();
+        let saved_linear_pushes = std::mem::take(&mut self.linear_push_targets);
 
         let mut pnames = Vec::with_capacity(params.len());
         let mut param_syms = Vec::with_capacity(params.len());
+        let mut param_tys = Vec::with_capacity(params.len());
         for pnode in params {
             let sym = self.mir.hir_symbols[pnode.index()]
                 .ok_or("telora-js: closure parameter missing symbol")?;
+            let pty = self.effective_ty(pnode)?;
             let pname = self.fresh("arg");
             param_syms.push(sym);
+            param_tys.push(pty);
             pnames.push(pname);
         }
 
         let use_tco = !tco_calls.is_empty();
         let tco_lbl = if use_tco {
+            let mut linear_arrays = BTreeMap::new();
+            for (i, (&sym, &pty)) in param_syms.iter().zip(param_tys.iter()).enumerate() {
+                if self.mir.types[pty.index()].constructor == T::Array
+                    && let Some(tail_pushes) =
+                        self.analyze_linear_tco_array_param(body, sym, i, &tco_calls)
+                {
+                    let la = self.fresh("la");
+                    self.push(format!("let {la} = {}.slice();", pnames[i]));
+                    for pn in tail_pushes {
+                        self.linear_push_targets.insert(pn, la.clone());
+                    }
+                    linear_arrays.insert(i, (sym, la));
+                }
+            }
             let lbl = self.fresh("tco");
             self.push(format!("{lbl}: while (true) {{"));
             // Per-iteration immutable snapshot so nested closures capture the iteration's values.
-            for (sym, pname) in param_syms.iter().zip(pnames.iter()) {
-                let snap = self.fresh("p");
-                self.push(format!("const {snap} = {pname};"));
-                self.bindings.insert(*sym, snap);
+            for (i, (sym, pname)) in param_syms.iter().zip(pnames.iter()).enumerate() {
+                if let Some((_, la)) = linear_arrays.get(&i) {
+                    self.bindings.insert(*sym, la.clone());
+                } else {
+                    let snap = self.fresh("p");
+                    self.push(format!("const {snap} = {pname};"));
+                    self.bindings.insert(*sym, snap);
+                }
             }
             self.tco_ctx = Some(TcoContext {
                 label: lbl.clone(),
                 param_vars: pnames.clone(),
                 calls: tco_calls,
+                linear_arrays,
             });
             Some(lbl)
         } else {
@@ -1138,6 +1415,7 @@ impl<'a> Emitter<'a> {
         self.pending_fn_name = saved_fn_name;
         self.pending_fn_target = saved_fn_target;
         self.tco_ctx = saved_tco;
+        self.linear_push_targets = saved_linear_pushes;
 
         let fn_var = self.fresh("fn");
         let params_str = pnames.join(", ");
@@ -1346,26 +1624,390 @@ impl<'a> Emitter<'a> {
         Ok(Some(out))
     }
 
+    fn match_array_hof_call(&self, node: HirId) -> Option<(&'a str, Vec<HirId>)> {
+        if let Some((name, args)) = self.match_array_native_call(node) {
+            return Some((name, args));
+        }
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Call) {
+            return None;
+        }
+        let mut target = child(self.mir, node, Role::Callee).ok()?;
+        while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {
+            target = child(self.mir, target, Role::Callee).ok()?;
+        }
+        if let Some(MemberSelection::InherentMethod { symbol: sym }) =
+            self.mir.member_selections[target.index()]
+        {
+            let sdef = &self.mir.symbols[sym.index()];
+            let is_std_array = sdef.module.is_some_and(|m| {
+                self.mir.modules[m.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.id == 5)
+            });
+            let receiver = child(self.mir, target, Role::Receiver).ok()?;
+            let recv_ty = self.effective_ty(receiver).ok()?;
+            if is_std_array
+                && self.mir.types[recv_ty.index()].constructor == T::Array
+                && matches!(
+                    sdef.name.as_str(),
+                    "map" | "filter" | "fold" | "enumerate" | "any" | "all" | "find"
+                )
+            {
+                let mut args = vec![receiver];
+                args.extend(children_with_role(self.mir, node, Role::Argument));
+                return Some((sdef.name.as_str(), args));
+            }
+        }
+        None
+    }
+
+    fn extract_inlinable_js_closure(
+        &self,
+        clo_node: HirId,
+        expected_params: usize,
+    ) -> Option<(Vec<SymbolId>, HirId)> {
+        if !matches!(self.mir.hir[clo_node.index()].kind, HirKind::Closure) {
+            return None;
+        }
+        let params = children_with_role(self.mir, clo_node, Role::Parameter);
+        if params.len() != expected_params {
+            return None;
+        }
+        let mut syms = Vec::with_capacity(expected_params);
+        for p in params {
+            syms.push(self.mir.hir_symbols[p.index()]?);
+        }
+        let body = child(self.mir, clo_node, Role::Body).ok()?;
+        let mut stack = vec![body];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            match h.kind {
+                HirKind::Return => return None,
+                HirKind::Closure => continue,
+                HirKind::Binding { .. } => {
+                    if let Some(s) = self.mir.hir_symbols[cur.index()]
+                        && !self.mir.symbol_generics[s.index()].is_empty()
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        Some((syms, body))
+    }
+
+    fn try_emit_fused_array_chain(&mut self, node: HirId) -> Result<Option<String>, String> {
+        let Some((sink_name, sink_args)) = self.match_array_hof_call(node) else {
+            return Ok(None);
+        };
+        if !matches!(sink_name, "map" | "filter" | "fold" | "any" | "all" | "find") {
+            return Ok(None);
+        }
+        let sink_clo_idx = if sink_name == "fold" { 2 } else { 1 };
+        let sink_arity = if sink_name == "fold" { 2 } else { 1 };
+        if sink_args.len() != sink_clo_idx + 1 {
+            return Ok(None);
+        }
+        let Some((sink_params, sink_body)) =
+            self.extract_inlinable_js_closure(sink_args[sink_clo_idx], sink_arity)
+        else {
+            return Ok(None);
+        };
+
+        enum JsStage {
+            Map { sym: SymbolId, body: HirId },
+            Filter { sym: SymbolId, body: HirId },
+        }
+        enum JsSource {
+            Init { n_expr: HirId, sym: SymbolId, body: HirId },
+            Enumerate { xs_expr: HirId },
+            Raw { xs_expr: HirId },
+        }
+
+        let mut cur = sink_args[0];
+        let mut stages = Vec::new();
+        for _ in 0..16 {
+            let Some((nm, args)) = self.match_array_hof_call(cur) else {
+                break;
+            };
+            match nm {
+                "map" if args.len() == 2 => {
+                    let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) else {
+                        break;
+                    };
+                    stages.push(JsStage::Map { sym: ps[0], body: b });
+                    cur = args[0];
+                }
+                "filter" if args.len() == 2 => {
+                    let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) else {
+                        break;
+                    };
+                    stages.push(JsStage::Filter { sym: ps[0], body: b });
+                    cur = args[0];
+                }
+                _ => break,
+            }
+        }
+        stages.reverse();
+
+        let source = match self.match_array_hof_call(cur) {
+            Some(("init", args)) if args.len() == 2 => {
+                if let Some((ps, b)) = self.extract_inlinable_js_closure(args[1], 1) {
+                    JsSource::Init {
+                        n_expr: args[0],
+                        sym: ps[0],
+                        body: b,
+                    }
+                } else {
+                    JsSource::Raw { xs_expr: cur }
+                }
+            }
+            Some(("enumerate", args)) if args.len() == 1 => {
+                JsSource::Enumerate { xs_expr: args[0] }
+            }
+            _ => JsSource::Raw { xs_expr: cur },
+        };
+
+        let should_fuse = !stages.is_empty()
+            || matches!(source, JsSource::Init { .. } | JsSource::Enumerate { .. })
+            || matches!(sink_name, "fold" | "any" | "all" | "find");
+        if !should_fuse {
+            return Ok(None);
+        }
+
+        // Emit source length / backing expression before loop.
+        let (len_expr, src_arr_var) = match &source {
+            JsSource::Init { n_expr, .. } => {
+                let n = self.emit_expr(*n_expr)?;
+                (n, None)
+            }
+            JsSource::Enumerate { xs_expr } | JsSource::Raw { xs_expr } => {
+                let xs = self.emit_expr(*xs_expr)?;
+                (format!("{xs}.length"), Some(xs))
+            }
+        };
+
+        // Prepare sink output variable before loop.
+        let fold_linear_pushes = if sink_name == "fold"
+            && matches!(self.mir.hir[sink_args[1].index()].kind, HirKind::Array)
+            && self
+                .effective_ty(node)
+                .ok()
+                .is_some_and(|t| self.mir.types[t.index()].constructor == T::Array)
+        {
+            self.analyze_linear_fold_array_acc(sink_body, sink_params[0])
+        } else {
+            None
+        };
+
+        let out_var = match sink_name {
+            "map" | "filter" => {
+                let v = self.fresh("fc");
+                self.push(format!("const {v} = [];"));
+                v
+            }
+            "fold" => {
+                let init = self.emit_expr(sink_args[1])?;
+                let v = self.fresh("fa");
+                if fold_linear_pushes.is_some() {
+                    self.push(format!("const {v} = {init}.slice();"));
+                } else {
+                    self.push(format!("let {v} = {init};"));
+                }
+                v
+            }
+            "any" => {
+                let v = self.fresh("fy");
+                self.push(format!("let {v} = false;"));
+                v
+            }
+            "all" => {
+                let v = self.fresh("fl");
+                self.push(format!("let {v} = true;"));
+                v
+            }
+            "find" => {
+                let v = self.fresh("ff");
+                self.push(format!("let {v} = {{ tag: \"None\" }};"));
+                v
+            }
+            _ => unreachable!(),
+        };
+
+        let lbl = self.fresh("fcl");
+        let idx_var = self.fresh("fi");
+        let saved_stmts = std::mem::take(&mut self.stmts);
+        let saved_bindings = self.bindings.clone();
+
+        // Source element inside loop
+        let mut cur_val = match &source {
+            JsSource::Init { sym, body, .. } => {
+                self.bindings.insert(*sym, idx_var.clone());
+                let v = self.emit_expr(*body)?;
+                v
+            }
+            JsSource::Enumerate { .. } => {
+                let xs = src_arr_var.as_ref().unwrap();
+                let pv = self.fresh("fp");
+                self.push(format!("const {pv} = [{idx_var}, {xs}[{idx_var}]];"));
+                pv
+            }
+            JsSource::Raw { .. } => {
+                let xs = src_arr_var.as_ref().unwrap();
+                let ev = self.fresh("fx");
+                self.push(format!("const {ev} = {xs}[{idx_var}];"));
+                ev
+            }
+        };
+
+        // Intermediate stages
+        for st in &stages {
+            match st {
+                JsStage::Map { sym, body } => {
+                    self.bindings.insert(*sym, cur_val);
+                    cur_val = self.emit_expr(*body)?;
+                }
+                JsStage::Filter { sym, body } => {
+                    self.bindings.insert(*sym, cur_val.clone());
+                    let keep = self.emit_expr(*body)?;
+                    self.push(format!("if (!({keep})) continue {lbl};"));
+                }
+            }
+        }
+
+        // Sink
+        match sink_name {
+            "map" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let mv = self.emit_expr(sink_body)?;
+                self.push(format!("{out_var}.push({mv});"));
+            }
+            "filter" => {
+                self.bindings.insert(sink_params[0], cur_val.clone());
+                let keep = self.emit_expr(sink_body)?;
+                self.push(format!("if ({keep}) {out_var}.push({cur_val});"));
+            }
+            "fold" => {
+                self.bindings.insert(sink_params[0], out_var.clone());
+                self.bindings.insert(sink_params[1], cur_val);
+                if let Some(ref pushes) = fold_linear_pushes {
+                    let mut saved_tp = Vec::with_capacity(pushes.len());
+                    for &pn in pushes {
+                        saved_tp.push((pn, self.linear_push_targets.insert(pn, out_var.clone())));
+                    }
+                    let res = self.emit_expr(sink_body);
+                    for (pn, prev) in saved_tp {
+                        match prev {
+                            Some(v) => {
+                                self.linear_push_targets.insert(pn, v);
+                            }
+                            None => {
+                                self.linear_push_targets.remove(&pn);
+                            }
+                        }
+                    }
+                    let _ = res?;
+                } else {
+                    let next = self.emit_expr(sink_body)?;
+                    self.push(format!("{out_var} = {next};"));
+                }
+            }
+            "any" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!("if ({pred}) {{ {out_var} = true; break {lbl}; }}"));
+            }
+            "all" => {
+                self.bindings.insert(sink_params[0], cur_val);
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!("if (!({pred})) {{ {out_var} = false; break {lbl}; }}"));
+            }
+            "find" => {
+                self.bindings.insert(sink_params[0], cur_val.clone());
+                let pred = self.emit_expr(sink_body)?;
+                self.push(format!(
+                    "if ({pred}) {{ {out_var} = {{ tag: \"Some\", value: {cur_val} }}; break {lbl}; }}"
+                ));
+            }
+            _ => unreachable!(),
+        }
+
+        let loop_stmts = std::mem::replace(&mut self.stmts, saved_stmts);
+        self.bindings = saved_bindings;
+        self.push(format!(
+            "{lbl}: for (let {idx_var} = 0; {idx_var} < {len_expr}; {idx_var}++) {{"
+        ));
+        push_indented(&mut self.stmts, loop_stmts);
+        self.push("}".into());
+        Ok(Some(out_var))
+    }
+
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
-        if let Some((label, param_vars)) = self
+        // Linear tail `array::push(acc, elem)` inside TCO loop or inline `fold`.
+        if let Some(target_arr) = self.linear_push_targets.get(&node).cloned() {
+            let arg_nodes = children_with_role(self.mir, node, Role::Argument);
+            let elem = self.emit_expr(arg_nodes[1])?;
+            self.push(format!("{target_arr}.push({elem});"));
+            return Ok(target_arr);
+        }
+        if let Some((label, param_vars, linear_arrays)) = self
             .tco_ctx
             .as_ref()
             .filter(|ctx| ctx.calls.contains(&node))
-            .map(|ctx| (ctx.label.clone(), ctx.param_vars.clone()))
+            .map(|ctx| (ctx.label.clone(), ctx.param_vars.clone(), ctx.linear_arrays.clone()))
         {
             let arg_nodes = children_with_role(self.mir, node, Role::Argument);
-            let mut tmps = Vec::with_capacity(arg_nodes.len());
-            for anode in arg_nodes {
-                let val = self.emit_expr(anode)?;
-                let ta = self.fresh("ta");
-                self.push(format!("const {ta} = {val};"));
-                tmps.push(ta);
+            enum TcoAction {
+                Assign(String, String),
+                Push(String, String),
+                Noop,
             }
-            for (pvar, ta) in param_vars.iter().zip(tmps.iter()) {
-                self.push(format!("{pvar} = {ta};"));
+            let mut actions = Vec::with_capacity(arg_nodes.len());
+            for (i, &anode) in arg_nodes.iter().enumerate() {
+                if let Some((sym, la)) = linear_arrays.get(&i) {
+                    if self.var_is_sym(anode, *sym) {
+                        actions.push(TcoAction::Noop);
+                        continue;
+                    }
+                    if let Some(("push", push_args)) = self.match_array_native_call(anode)
+                        && push_args.len() == 2
+                        && self.var_is_sym(push_args[0], *sym)
+                    {
+                        let elem = self.emit_expr(push_args[1])?;
+                        let ta = self.fresh("ta");
+                        self.push(format!("const {ta} = {elem};"));
+                        actions.push(TcoAction::Push(la.clone(), ta));
+                        continue;
+                    }
+                    let val = self.emit_expr(anode)?;
+                    let ta = self.fresh("ta");
+                    self.push(format!("const {ta} = {val};"));
+                    actions.push(TcoAction::Assign(la.clone(), ta));
+                } else {
+                    let val = self.emit_expr(anode)?;
+                    let ta = self.fresh("ta");
+                    self.push(format!("const {ta} = {val};"));
+                    actions.push(TcoAction::Assign(param_vars[i].clone(), ta));
+                }
+            }
+            for act in actions {
+                match act {
+                    TcoAction::Assign(dst, src) => self.push(format!("{dst} = {src};")),
+                    TcoAction::Push(la, elem) => self.push(format!("{la}.push({elem});")),
+                    TcoAction::Noop => {}
+                }
             }
             self.push(format!("continue {label};"));
             return Ok("undefined".into());
+        }
+        // Automatic array chain fusion (Deforestation) & inline linear `fold` push.
+        if let Some(fused) = self.try_emit_fused_array_chain(node)? {
+            return Ok(fused);
         }
         let callee_node = child(self.mir, node, Role::Callee)?;
         let mut target = callee_node;

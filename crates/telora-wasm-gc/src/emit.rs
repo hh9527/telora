@@ -39,6 +39,8 @@ pub struct Emitter<'a> {
     pub skip_unbox_node: Option<HirId>,
     pub local_instances: BTreeMap<telora_core::mir::GenericInstanceId, u32>,
     pub tail_calls: BTreeSet<HirId>,
+    pub self_tco: Option<crate::emit_tco::SelfTcoCtx>,
+    pub fbip_unique_structs: BTreeSet<SymbolId>,
     pub call_loc_param: Option<u32>,
 }
 
@@ -185,6 +187,8 @@ impl<'a> Emitter<'a> {
             skip_unbox_node: None,
             local_instances: BTreeMap::new(),
             tail_calls: BTreeSet::new(),
+            self_tco: None,
+            fbip_unique_structs: BTreeSet::new(),
             call_loc_param,
         })
     }
@@ -856,10 +860,16 @@ pub fn compile_function(
             if let Some(&(_, direct_fn)) = plan.json_encode_closures.get(&key) {
                 emit.emit_json_encode_fast_body(direct_fn)?;
             } else {
+                if let Some(tco_plan) =
+                    crate::emit_tco::detect_self_tco(mir, plan, types, key, &emit.tail_calls)
+                {
+                    emit.enter_self_tco(tco_plan)?;
+                }
                 let body = child(mir, key.node, Role::Body)?;
                 let val = emit.expression(body)?;
                 let expected_ret = key.result_type(mir)?;
                 let val = emit.adapt(body, emit.effective_ty(body)?, expected_ret, val)?;
+                emit.exit_self_tco();
                 emit.dec_call_depth();
                 emit.push_local(val);
             }
