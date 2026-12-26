@@ -1,4 +1,5 @@
-//! Wasm32 C-ABI wrapper around the Telora compiler (`telora-core` + `telora-js` + `telora-wasm-gc` codegen).
+//! Compiler engine (`telora-core` + `telora-js` + optional `telora-wasm-gc` codegen)
+//! embedded in the unified `telora-host-wasm` (`telora_host.wasm`) platform artifact.
 //! Designed for zero-native-dependency hosting in Node.js (v22+/24+ V8 WasmGC).
 pub mod sdk_reader;
 pub mod stage0;
@@ -6,7 +7,6 @@ pub mod stage0;
 use sdk_reader::{SdkBundledData, SdkMetadata, SdkRuntimeOp, SdkStage0Entry, read_sdk_artifact};
 use serde::{Deserialize, Serialize};
 use stage0::{HostTypeFnEvaluator, Stage0Cache, Stage0Stats, WasmAutoImplHost, expand_auto_impls_wasm, sha256_hex};
-use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::{
@@ -210,6 +210,8 @@ struct CompileTeloraReq {
     source_map: Option<String>,
     #[serde(default)]
     provenance: bool,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +235,8 @@ struct CompileMetaModuleReq {
     source_map: Option<String>,
     #[serde(default)]
     provenance: bool,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -303,6 +307,16 @@ fn parse_source_map_mode(raw: Option<&str>) -> Result<telora_js::SourceMapMode, 
         Some("external") => Ok(telora_js::SourceMapMode::External),
         Some(other) => Err(format!(
             "invalid source_map mode `{other}` (expected \"none\", \"inline\", or \"external\")"
+        )),
+    }
+}
+
+fn parse_js_format(raw: Option<&str>) -> Result<telora_js::JsModuleFormat, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("esm") => Ok(telora_js::JsModuleFormat::Esm),
+        Some("iife") => Ok(telora_js::JsModuleFormat::Iife),
+        Some(other) => Err(format!(
+            "invalid format `{other}` (expected \"esm\" or \"iife\")"
         )),
     }
 }
@@ -712,6 +726,7 @@ fn compile_to_js_inner(
     extra_meta_modules: &BTreeMap<String, MetaModule>,
     source_map: telora_js::SourceMapMode,
     provenance: bool,
+    format: telora_js::JsModuleFormat,
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
@@ -775,6 +790,7 @@ fn compile_to_js_inner(
         source_map_url: None,
         root_source_name: None,
         provenance,
+        format,
     };
     match telora_js::compile_exports_with_options(&pairs, &js_opts) {
         Ok(bundle) => {
@@ -872,52 +888,31 @@ fn compile_to_wasm_inner(
 }
 
 // ============================================================================
-// C-ABI exports
+// Public wrapper API (re-exported by unified telora-host-wasm)
 // ============================================================================
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alloc(len: u32) -> u32 {
-    let layout = Layout::from_size_align((len as usize).max(1), 8).unwrap();
-    unsafe { std_alloc(layout) as usize as u32 }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn dealloc(ptr: u32, len: u32) {
-    if ptr == 0 {
-        return;
-    }
-    let layout = Layout::from_size_align((len as usize).max(1), 8).unwrap();
-    unsafe { std_dealloc(ptr as usize as *mut u8, layout) };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn out_ptr() -> u32 {
+pub fn compiler_out_ptr() -> u32 {
     STATE.with(|s| s.borrow().out.as_ptr() as usize as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_len() -> u32 {
+pub fn compiler_out_len() -> u32 {
     STATE.with(|s| s.borrow().out.len() as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_wasm_ptr() -> u32 {
+pub fn compiler_out_wasm_ptr() -> u32 {
     STATE.with(|s| s.borrow().out_wasm.as_ptr() as usize as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_wasm_len() -> u32 {
+pub fn compiler_out_wasm_len() -> u32 {
     STATE.with(|s| s.borrow().out_wasm.len() as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn set_stage0_response(ptr: u32, len: u32) {
+pub fn compiler_set_stage0_response(ptr: u32, len: u32) {
     let bytes = unsafe { slice_from_raw(ptr, len) };
     stage0::set_response(bytes.to_vec());
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn reset_sdk() {
+pub fn compiler_reset_sdk() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.sdk = None;
@@ -927,8 +922,7 @@ pub extern "C" fn reset_sdk() {
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
+pub fn compiler_load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(wasm_ptr, wasm_len) };
     let artifact = match read_sdk_artifact(bytes) {
         Ok(a) => a,
@@ -962,8 +956,7 @@ pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
     1
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
+pub fn compiler_get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
     let entry_bytes = unsafe { slice_from_raw(entry_ptr, entry_len) };
     let Ok(entry) = core::str::from_utf8(entry_bytes) else {
         return 0;
@@ -985,8 +978,7 @@ pub extern "C" fn get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
+pub fn compiler_get_sdk_bundled_data(index: u32) -> i32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let item = st
@@ -1010,8 +1002,7 @@ pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_manifest_json() -> i32 {
+pub fn compiler_get_sdk_manifest_json() -> i32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let manifest = st.sdk.as_ref().map(|sdk| sdk.manifest.clone());
@@ -1028,8 +1019,7 @@ pub extern "C" fn get_sdk_manifest_json() -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileTeloraReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -1048,6 +1038,13 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             return 0;
         }
     };
+    let format = match parse_js_format(req.format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         compile_to_js_inner(
@@ -1059,12 +1056,12 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             &req.extra_meta_modules,
             source_map,
             req.provenance,
+            format,
         )
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileTeloraReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -1161,8 +1158,7 @@ fn check_inner(
     1
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn check_telora(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_check_telora(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CheckTeloraReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -1186,8 +1182,7 @@ pub extern "C" fn check_telora(req_ptr: u32, req_len: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn check_meta_module(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_check_meta_module(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CheckMetaModuleReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -1218,8 +1213,7 @@ pub extern "C" fn check_meta_module(req_ptr: u32, req_len: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileMetaModuleReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -1233,6 +1227,13 @@ pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
     };
     let source_map = match parse_source_map_mode(req.source_map.as_deref()) {
         Ok(m) => m,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
+    let format = match parse_js_format(req.format.as_deref()) {
+        Ok(f) => f,
         Err(msg) => {
             STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
             return 0;
@@ -1256,12 +1257,12 @@ pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
             &req.extra_meta_modules,
             source_map,
             req.provenance,
+            format,
         )
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileMetaModuleReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,

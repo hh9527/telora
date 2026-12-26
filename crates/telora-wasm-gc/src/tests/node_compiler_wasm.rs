@@ -1,4 +1,4 @@
-//! End-to-end test driving `telora-compiler-wasm` + `telora-host-wasm` + `telora-node.mjs`
+//! End-to-end test driving unified `telora_host.wasm` (`telora-host-wasm`) + `telora-node.mjs`
 //! inside real Node.js (v22+/24+ V8 WasmGC) covering:
 //! - Step 1: Transient Telora -> JS & WasmGC -> live execution against prebuilt `sdk.wasm`
 //! - Step 2: Handwritten JSON-HIR `MetaModule` -> direct MIR HIR (happy path, static DSL error span,
@@ -115,15 +115,9 @@ fn build_sdk_bytes(
 fn node_compiler_wasm_e2e_steps_1_2_3() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target_wasm = manifest_dir.join("../../target/wasm32-unknown-unknown/release");
-    let compiler_wasm = target_wasm.join("telora_compiler_wasm.wasm");
-    let host_wasm = target_wasm.join("telora_host_wasm.wasm");
-    let driver_mjs = manifest_dir.join("../telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = target_wasm.join("telora_host.wasm");
+    let driver_mjs = manifest_dir.join("../telora-host-wasm/js/telora-node.mjs");
 
-    assert!(
-        compiler_wasm.is_file(),
-        "missing {}; build with `cargo build -p telora-compiler-wasm --target wasm32-unknown-unknown --release`",
-        compiler_wasm.display()
-    );
     assert!(
         host_wasm.is_file(),
         "missing {}; build with `cargo build -p telora-host-wasm --target wasm32-unknown-unknown --release`",
@@ -264,23 +258,20 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
-const [compilerPath, hostPath, sdkPath, driverPath] = process.argv.slice(2);
+const [hostPath, sdkPath, driverPath] = process.argv.slice(2);
 const { createTeloraNodeCompiler } = await import(pathToFileURL(driverPath).href);
 
-const compilerWasm = fs.readFileSync(compilerPath);
 const hostWasm = fs.readFileSync(hostPath);
 const sdkWasm = fs.readFileSync(sdkPath);
 
 const sizes = {
-  compiler_raw: compilerWasm.length,
-  compiler_gzip: zlib.gzipSync(compilerWasm).length,
   host_raw: hostWasm.length,
   host_gzip: zlib.gzipSync(hostWasm).length,
   sdk_raw: sdkWasm.length,
 };
 
 const tBoot0 = performance.now();
-const compiler = createTeloraNodeCompiler({ compilerWasm, hostWasm });
+const compiler = createTeloraNodeCompiler({ hostWasm });
 const sdkSummary = compiler.loadSdk(sdkWasm);
 const bootMs = performance.now() - tBoot0;
 
@@ -521,7 +512,6 @@ console.log(JSON.stringify({
 
     let output = Command::new("node")
         .arg(dir.join("run.mjs"))
-        .arg(&compiler_wasm)
         .arg(&host_wasm)
         .arg(&sdk_path)
         .arg(&driver_mjs)
@@ -549,14 +539,12 @@ fn meta_module_js_sourcemap_and_dual_side_runtime_blame() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let compiler_wasm =
-        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver_mjs = repo_root.join("crates/telora-host-wasm/js/telora-node.mjs");
     assert!(
-        compiler_wasm.exists(),
-        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-compiler-wasm",
-        compiler_wasm.display()
+        host_wasm.exists(),
+        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-host-wasm",
+        host_wasm.display()
     );
 
     let dsl_source = "let rec = { price: -5 }\nlet ratio = 10 / 0\nfail!(\"invalid price\", rec)\n";
@@ -628,7 +616,6 @@ fn meta_module_js_sourcemap_and_dual_side_runtime_blame() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = serde_json::json!({
-        "compiler": compiler_wasm.to_string_lossy(),
         "host": host_wasm.to_string_lossy(),
         "driver": driver_mjs.to_string_lossy(),
         "dir": dir.to_string_lossy(),
@@ -644,7 +631,6 @@ import {{ pathToFileURL }} from "node:url";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {cfg};
 const c = createTeloraNodeCompiler({{
-  compilerWasm: fs.readFileSync(cfg.compiler),
   hostWasm: fs.readFileSync(cfg.host),
 }});
 
@@ -737,14 +723,12 @@ fn check_meta_module_multi_file_dsl_sources_and_lsp_diagnostics() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let compiler_wasm =
-        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver_mjs = repo_root.join("crates/telora-host-wasm/js/telora-node.mjs");
     assert!(
-        compiler_wasm.exists(),
-        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-compiler-wasm",
-        compiler_wasm.display()
+        host_wasm.exists(),
+        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-host-wasm",
+        host_wasm.display()
     );
 
     let schema_src = "// 价格定义\nlet rec = { price: -5 }\n";
@@ -806,7 +790,6 @@ fn check_meta_module_multi_file_dsl_sources_and_lsp_diagnostics() {
     });
 
     let cfg = serde_json::json!({
-        "compiler": compiler_wasm.to_string_lossy(),
         "host": host_wasm.to_string_lossy(),
         "valid_sources": { "schema.dari": schema_src, "query.dari": query_ok_src },
         "invalid_sources": { "schema.dari": schema_src, "query.dari": query_err_src },
@@ -821,7 +804,6 @@ import fs from "node:fs";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {cfg};
 const c = createTeloraNodeCompiler({{
-  compilerWasm: fs.readFileSync(cfg.compiler),
   hostWasm: fs.readFileSync(cfg.host),
 }});
 
@@ -908,23 +890,19 @@ console.log("check_multi_file_ok");
 }
 
 #[test]
-fn multi_export_meta_module_js_bundle_and_js_only_compiler_e2e() {
+fn multi_export_meta_module_js_bundle_and_sdk_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
         .to_path_buf();
-    let full_compiler_wasm =
-        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let js_only_compiler_wasm =
-        repo_root.join("target/wasm32-unknown-unknown/wasm-release/telora_compiler_wasm.wasm");
-    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver_mjs = repo_root.join("crates/telora-host-wasm/js/telora-node.mjs");
     assert!(
-        full_compiler_wasm.exists(),
-        "missing {}; build telora-compiler-wasm release first",
-        full_compiler_wasm.display()
+        host_wasm.exists(),
+        "missing {}; build with `cargo build --release --target wasm32-unknown-unknown -p telora-host-wasm`",
+        host_wasm.display()
     );
 
     // Build a real SDK artifact containing bundled data + abi_export so sdk_reader.rs is tested end-to-end.
@@ -948,7 +926,7 @@ pub use self::{ rates };
         BTreeMap::new(),
     );
     let dir = std::env::temp_dir().join(format!(
-        "telora-multi-js-only-{}-{}",
+        "telora-unified-host-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -959,14 +937,16 @@ pub use self::{ rates };
     let sdk_path = dir.join("mini_sdk.wasm");
     std::fs::write(&sdk_path, &sdk_bytes).unwrap();
 
-    let dsl_source = "def helper(x) = x * 2\ndef rule_a(x) = helper(x) + 1\ndef rule_b(x) = helper(x) + 2\ndef bad_rule() = fail!(\"boom\")\n";
+    let dsl_source = "let rec = { price: -5 }\ndef helper(x) = x * 2\ndef rule_a(x) = helper(x) + 1\ndef rule_b(x) = helper(x) + 2\ndef bad_rule() = fail!(\"invalid price\", rec)\n";
     let l1_end = dsl_source.find('\n').unwrap() as i64;
     let l2_s = l1_end + 1;
     let l2_e = l2_s + dsl_source[l2_s as usize..].find('\n').unwrap() as i64;
     let l3_s = l2_e + 1;
     let l3_e = l3_s + dsl_source[l3_s as usize..].find('\n').unwrap() as i64;
     let l4_s = l3_e + 1;
-    let l4_e = dsl_source.trim_end().len() as i64;
+    let l4_e = l4_s + dsl_source[l4_s as usize..].find('\n').unwrap() as i64;
+    let l5_s = l4_e + 1;
+    let l5_e = dsl_source.trim_end().len() as i64;
 
     let meta_module = serde_json::json!({
         "defs": [
@@ -990,7 +970,7 @@ pub use self::{ rates };
                         ["x"],
                         {
                             "Spanned": [
-                                { "source": "rules.dari", "start": l2_s, "end": l2_e },
+                                { "source": "pricing.dari", "start": l3_s, "end": l3_e },
                                 { "Binary": ["+", { "Call": [{ "Var": "helper" }, [{ "Var": "x" }]] }, { "LitInt": 1 }] }
                             ]
                         }
@@ -1006,7 +986,7 @@ pub use self::{ rates };
                         ["x"],
                         {
                             "Spanned": [
-                                { "source": "rules.dari", "start": l3_s, "end": l3_e },
+                                { "source": "pricing.dari", "start": l4_s, "end": l4_e },
                                 { "Binary": ["+", { "Call": [{ "Var": "helper" }, [{ "Var": "x" }]] }, { "LitInt": 2 }] }
                             ]
                         }
@@ -1021,9 +1001,25 @@ pub use self::{ rates };
                     "Lambda": [
                         [],
                         {
-                            "Spanned": [
-                                { "source": "rules.dari", "start": l4_s, "end": l4_e },
-                                { "Fail": ["boom", []] }
+                            "Let": [
+                                "rec",
+                                {
+                                    "Spanned": [
+                                        { "source": "pricing.dari", "start": 0, "end": l1_end },
+                                        {
+                                            "TypeAscription": [
+                                                { "DictLit": [["price", { "LitInt": -5 }]] },
+                                                { "Record": [["price", "Int"]] }
+                                            ]
+                                        }
+                                    ]
+                                },
+                                {
+                                    "Spanned": [
+                                        { "source": "pricing.dari", "start": l5_s, "end": l5_e },
+                                        { "Fail": ["invalid price", [{ "Var": "rec" }]] }
+                                    ]
+                                }
                             ]
                         }
                     ]
@@ -1033,9 +1029,6 @@ pub use self::{ rates };
     });
 
     let cfg = serde_json::json!({
-        "full_compiler": full_compiler_wasm.to_string_lossy(),
-        "js_only_compiler": js_only_compiler_wasm.to_string_lossy(),
-        "has_js_only": js_only_compiler_wasm.exists(),
         "host": host_wasm.to_string_lossy(),
         "sdk": sdk_path.to_string_lossy(),
         "dsl_source": dsl_source,
@@ -1047,61 +1040,106 @@ import fs from "node:fs";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {cfg};
 
-async function testCompiler(label, compilerPath, expectWasmDisabled) {{
-  const c = createTeloraNodeCompiler({{
-    compilerWasm: fs.readFileSync(compilerPath),
-    hostWasm: fs.readFileSync(cfg.host),
-  }});
-  const sdkSummary = c.loadSdk(fs.readFileSync(cfg.sdk));
-  if (!sdkSummary.ok || sdkSummary.crate_name !== "mini_sdk" || sdkSummary.bundled_data_count !== 1) {{
-    throw new Error(`${{label}}: bad sdk summary: ` + JSON.stringify(sdkSummary));
-  }}
-  const res = c.compileMetaModuleToJs({{
-    root_module: "rules",
-    dsl_source_name: "rules.dari",
-    dsl_source: cfg.dsl_source,
-    meta_module: cfg.meta_module,
-    exports: ["rule_a", "rule_b", "bad_rule"],
-    source_map: "inline",
-    provenance: true,
-  }});
-  if (!res.ok) throw new Error(`${{label}}: multi-export failed: ` + JSON.stringify(res));
-  if (JSON.stringify(res.exports) !== JSON.stringify(["rule_a", "rule_b", "bad_rule"])) {{
-    throw new Error(`${{label}}: unexpected exports: ` + JSON.stringify(res.exports));
-  }}
-  const mod = await c.instantiateJs(res.js);
-  const a = mod.call("rule_a", 10);
-  const b = mod.call("rule_b", 10);
-  const bad = mod.call("bad_rule");
-  if (!a.ok || a.value !== 21 || !b.ok || b.value !== 22) {{
-    throw new Error(`${{label}}: bad call results: ` + JSON.stringify({{ a, b }}));
-  }}
-  if (bad.ok || bad.error !== "boom" || bad.loc?.source !== "rules.dari" || bad.loc?.line !== 4) {{
-    throw new Error(`${{label}}: bad runtime error: ` + JSON.stringify(bad));
-  }}
-
-  // Also test calling SDK abi_export from a Telora snippet compiled to JS.
-  const chk = c.checkTelora({{
-    root_module: "use_sdk",
-    source: "use mini_sdk::{{ tax_pct }};\npub def answer: Int = tax_pct();",
-  }});
-  if (!chk.ok) throw new Error(`${{label}}: checkTelora with sdk failed: ` + JSON.stringify(chk));
-
-  if (expectWasmDisabled) {{
-    const wr = c.compileTeloraToWasm({{ root_module: "app", source: "pub def answer: Int = 1;" }});
-    if (wr.ok || !String(wr.error || "").includes("js-only")) {{
-      throw new Error(`${{label}}: expected js-only stub error, got ` + JSON.stringify(wr));
-    }}
-  }}
+const c = createTeloraNodeCompiler({{
+  hostWasm: fs.readFileSync(cfg.host),
+}});
+const sdkSummary = c.loadSdk(fs.readFileSync(cfg.sdk));
+if (!sdkSummary.ok || sdkSummary.crate_name !== "mini_sdk" || sdkSummary.bundled_data_count !== 1) {{
+  throw new Error("bad sdk summary: " + JSON.stringify(sdkSummary));
 }}
 
-await testCompiler("full", cfg.full_compiler, false);
-if (cfg.has_js_only) {{
-  await testCompiler("js-only", cfg.js_only_compiler, true);
-  console.log("multi_export_and_js_only_ok");
-}} else {{
-  console.log("multi_export_full_ok (js-only artifact not built yet)");
+const chk = c.checkMetaModule({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_module,
+}});
+if (!chk.ok) throw new Error("checkMetaModule failed: " + JSON.stringify(chk));
+const ruleExp = chk.exports.find((e) => e.name === "rule_a");
+if (!ruleExp || ruleExp.kind !== "def") {{
+  throw new Error("missing rule_a export signature: " + JSON.stringify(chk.exports));
 }}
+
+const res = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_module,
+  exports: ["rule_a", "rule_b", "bad_rule"],
+  source_map: "inline",
+  provenance: true,
+}});
+if (!res.ok) throw new Error("multi-export compile failed: " + JSON.stringify(res));
+if (JSON.stringify(res.exports) !== JSON.stringify(["rule_a", "rule_b", "bad_rule"])) {{
+  throw new Error("unexpected exports: " + JSON.stringify(res.exports));
+}}
+const mod = await c.instantiateJs(res.js);
+const a = mod.call("rule_a", 10);
+const b = mod.call("rule_b", 10);
+if (!a.ok || a.value !== 21 || !b.ok || b.value !== 22) {{
+  throw new Error("unexpected call results: " + JSON.stringify({{ a, b }}));
+}}
+const bad = mod.call("bad_rule");
+if (bad.ok || bad.error !== "invalid price" || bad.locs.length !== 2) {{
+  throw new Error("expected 2 dual-side locs: " + JSON.stringify(bad));
+}}
+if (bad.locs[0].source !== "pricing.dari" || bad.locs[0].line !== 5 ||
+    bad.locs[1].source !== "pricing.dari" || bad.locs[1].line !== 1) {{
+  throw new Error("unexpected dual-side locs: " + JSON.stringify(bad.locs));
+}}
+
+// Verify format: "iife" works directly with new Function("return " + js)() and instantiateJs.
+const iifeRes = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_module,
+  exports: ["rule_a", "rule_b", "bad_rule"],
+  format: "iife",
+  provenance: true,
+}});
+if (!iifeRes.ok) throw new Error("iife compile failed: " + JSON.stringify(iifeRes));
+if (!iifeRes.js.startsWith("(function createModule(ctx = {{}}) {{")) {{
+  throw new Error("expected iife header, got: " + iifeRes.js.slice(0, 80));
+}}
+if (iifeRes.js.includes("export ")) {{
+  throw new Error("iife output should not contain export keyword");
+}}
+const rawFactory = new Function("return " + iifeRes.js)();
+const rawMod = rawFactory({{}});
+if (rawMod.rule_a(10) !== 21 || rawMod.rule_b(10) !== 22) {{
+  throw new Error("unexpected raw iife results");
+}}
+const iifeMod = c.instantiateJs(iifeRes.js);
+const iifeBad = iifeMod.call("bad_rule");
+if (iifeBad.ok || iifeBad.error !== "invalid price" || iifeBad.locs.length !== 2 ||
+    iifeBad.locs[0].line !== 5 || iifeBad.locs[1].line !== 1) {{
+  throw new Error("unexpected iife dual-side blame: " + JSON.stringify(iifeBad));
+}}
+const badFmt = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_module,
+  format: "cjs",
+}});
+if (badFmt.ok) throw new Error("expected invalid format error");
+
+// Also verify Telora snippet calling SDK abi_export works in both JS and WasmGC.
+const sdkTeloraSrc = "use mini_sdk::{{ tax_pct }};\npub def answer: Int = tax_pct();";
+const sdkJs = c.compileTeloraToJs({{ root_module: "use_sdk", source: sdkTeloraSrc }});
+if (!sdkJs.ok) throw new Error("sdk telora js compile failed: " + JSON.stringify(sdkJs));
+if (await c.runJs(sdkJs.js) !== 10) {{
+  throw new Error("unexpected sdk tax_pct() js value");
+}}
+
+const sdkWasm = c.compileTeloraToWasm({{ root_module: "use_sdk", source: sdkTeloraSrc }});
+if (!sdkWasm.ok) throw new Error("default telora_host.wasm should include WasmGC codegen: " + JSON.stringify(sdkWasm));
+const sdkWasmExec = c.runWasmEvalJson(sdkWasm.wasm, sdkWasm.manifest);
+if (!sdkWasmExec.ok || sdkWasmExec.value !== 10) {{
+  throw new Error("unexpected sdk tax_pct() wasm result: " + JSON.stringify(sdkWasmExec));
+}}
+console.log("multi_export_and_sdk_ok");
 "#,
         driver_url = format!("file://{}", driver_mjs.display()),
         cfg = serde_json::to_string(&cfg).unwrap(),
@@ -1115,6 +1153,7 @@ if (cfg.has_js_only) {{
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "multi_export_meta_module_js_bundle_and_js_only_compiler_e2e failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        "multi_export_meta_module_js_bundle_and_sdk_e2e failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    assert!(stdout.contains("multi_export_and_sdk_ok"));
 }

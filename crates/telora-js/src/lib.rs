@@ -30,6 +30,13 @@ pub enum SourceMapMode {
     Inline,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JsModuleFormat {
+    #[default]
+    Esm,
+    Iife,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CompileJsOptions {
     pub source_map: SourceMapMode,
@@ -37,6 +44,7 @@ pub struct CompileJsOptions {
     pub source_map_url: Option<String>,
     pub root_source_name: Option<String>,
     pub provenance: bool,
+    pub format: JsModuleFormat,
 }
 
 #[derive(Clone, Debug)]
@@ -235,24 +243,44 @@ pub fn compile_exports_with_options(
     });
 
     let mut all_lines = Vec::with_capacity(body_lines.len() + 4);
-    all_lines.push(EmittedLine {
-        text: "export function createModule(ctx = {}) {".into(),
-        loc: None,
-    });
-    for mut line in body_lines {
-        if !line.text.is_empty() {
-            line.text.insert_str(0, "  ");
+    match options.format {
+        JsModuleFormat::Esm => {
+            all_lines.push(EmittedLine {
+                text: "export function createModule(ctx = {}) {".into(),
+                loc: None,
+            });
+            for mut line in body_lines {
+                if !line.text.is_empty() {
+                    line.text.insert_str(0, "  ");
+                }
+                all_lines.push(line);
+            }
+            all_lines.push(EmittedLine {
+                text: "}".into(),
+                loc: None,
+            });
+            all_lines.push(EmittedLine {
+                text: "export default createModule;".into(),
+                loc: None,
+            });
         }
-        all_lines.push(line);
+        JsModuleFormat::Iife => {
+            all_lines.push(EmittedLine {
+                text: "(function createModule(ctx = {}) {".into(),
+                loc: None,
+            });
+            for mut line in body_lines {
+                if !line.text.is_empty() {
+                    line.text.insert_str(0, "  ");
+                }
+                all_lines.push(line);
+            }
+            all_lines.push(EmittedLine {
+                text: "})".into(),
+                loc: None,
+            });
+        }
     }
-    all_lines.push(EmittedLine {
-        text: "}".into(),
-        loc: None,
-    });
-    all_lines.push(EmittedLine {
-        text: "export default createModule;".into(),
-        loc: None,
-    });
 
     let mut source = all_lines
         .iter()

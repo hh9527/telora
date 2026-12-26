@@ -1,8 +1,13 @@
-// Zero-dependency Node.js (v22+/24+ V8 WasmGC) driver for `telora-compiler-wasm` + `telora-host-wasm`.
+// Zero-dependency Node.js (v22+/24+ V8 WasmGC) driver for unified `telora_host.wasm`.
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-function makeLinearDriver(exports, memExportName = "memory") {
+function makeLinearDriver(
+  exports,
+  memExportName = "memory",
+  outPtrName = "out_ptr",
+  outLenName = "out_len"
+) {
   function mem() { return new Uint8Array(exports[memExportName].buffer); }
   function view() { return new DataView(exports[memExportName].buffer); }
   function withBytes(bytes, fn) {
@@ -13,8 +18,8 @@ function makeLinearDriver(exports, memExportName = "memory") {
   }
   function withStr(s, fn) { return withBytes(enc.encode(s), fn); }
   function readOut() {
-    const p = exports.out_ptr();
-    const l = exports.out_len();
+    const p = exports[outPtrName]();
+    const l = exports[outLenName]();
     return mem().slice(p, p + l);
   }
   function readOutStr() { return dec.decode(readOut()); }
@@ -492,15 +497,20 @@ function formatNameToId(fmt) {
  * Instantiate the Wasm-hosted Telora compiler in Node.js (v22+/24+).
  * Uses synchronous `new WebAssembly.Module/Instance` so Stage 0 callbacks run synchronously.
  */
-export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
+export function createTeloraNodeCompiler(hostWasmOrOpts) {
+  const hostWasm =
+    hostWasmOrOpts instanceof Uint8Array ? hostWasmOrOpts : hostWasmOrOpts?.hostWasm;
   const hostMod = new WebAssembly.Module(hostWasm);
-  const compilerMod = new WebAssembly.Module(compilerWasm);
 
   let sdkRuntime = null;
   let compiler = null;
 
   function makeHost(manifest) {
-    const inst = new WebAssembly.Instance(hostMod, {});
+    const inst = new WebAssembly.Instance(hostMod, {
+      telora_compiler_host: {
+        host_eval_stage0: () => 0,
+      },
+    });
     const driver = makeLinearDriver(inst.exports, "memory");
     if (manifest) {
       const metaJson = JSON.stringify({
@@ -576,12 +586,22 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     }
   }
 
-  const compilerInst = new WebAssembly.Instance(compilerMod, {
+  const compilerInst = new WebAssembly.Instance(hostMod, {
     telora_compiler_host: {
       host_eval_stage0: callStage0Callback,
     },
   });
-  compiler = makeLinearDriver(compilerInst.exports, "memory");
+  if (typeof compilerInst.exports.compile_meta_module_to_js !== "function") {
+    throw new Error(
+      "telora_host.wasm is missing compiler exports (compile_meta_module_to_js); build telora-host-wasm with compiler support (default)"
+    );
+  }
+  compiler = makeLinearDriver(
+    compilerInst.exports,
+    "memory",
+    "compiler_out_ptr",
+    "compiler_out_len"
+  );
 
   function callOpJsonBytes(opName, planBytes, argsBytes) {
     if (!sdkRuntime) return null;
@@ -705,10 +725,19 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     };
   }
 
-  async function runJs(jsCode, exportName) {
-    const b64 = Buffer.from(jsCode, "utf8").toString("base64");
-    const mod = await import(`data:text/javascript;base64,${b64}`);
-    const instance = mod.createModule({ wasmModel: { callOp: callOpValue } });
+  function loadCreateModule(jsCode) {
+    if (jsCode.trimStart().startsWith("(function ")) {
+      return new Function("return " + jsCode)();
+    }
+    const body = jsCode
+      .replace(/^export function createModule\(ctx = \{\}\) \{/, "function createModule(ctx = {}) {")
+      .replace(/^export default createModule;\s*$/m, "return createModule;");
+    return new Function(body)();
+  }
+
+  function runJs(jsCode, exportName) {
+    const createModule = loadCreateModule(jsCode);
+    const instance = createModule({ wasmModel: { callOp: callOpValue } });
     if (exportName && exportName in instance) {
       return instance[exportName];
     }
@@ -716,7 +745,7 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     return instance;
   }
 
-  async function runJsDetailed(jsCode, exportName, opts = {}) {
+  function runJsDetailed(jsCode, exportName, opts = {}) {
     const diagnostics = [];
     const ctx = {
       wasmModel: { callOp: callOpValue },
@@ -727,9 +756,8 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
       onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
     };
     try {
-      const b64 = Buffer.from(jsCode, "utf8").toString("base64");
-      const mod = await import(`data:text/javascript;base64,${b64}`);
-      const instance = mod.createModule(ctx);
+      const createModule = loadCreateModule(jsCode);
+      const instance = createModule(ctx);
       let target = instance;
       if (exportName && exportName in instance) {
         target = instance[exportName];
@@ -754,7 +782,7 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     }
   }
 
-  async function instantiateJs(jsCode, opts = {}) {
+  function instantiateJs(jsCode, opts = {}) {
     const diagnostics = [];
     let callDiags = null;
     const ctx = {
@@ -766,9 +794,8 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
       },
       onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
     };
-    const b64 = Buffer.from(jsCode, "utf8").toString("base64");
-    const mod = await import(`data:text/javascript;base64,${b64}`);
-    const instance = mod.createModule(ctx);
+    const createModule = loadCreateModule(jsCode);
+    const instance = createModule(ctx);
     return {
       instance,
       diagnostics,

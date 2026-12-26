@@ -14,11 +14,9 @@ fn run_js_answer(source: &str) -> serde_json::Value {
         .parent()
         .unwrap()
         .to_path_buf();
-    let compiler_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver = repo.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver = repo.join("crates/telora-host-wasm/js/telora-node.mjs");
     let payload = serde_json::json!({
-        "compiler": compiler_wasm.to_string_lossy(),
         "host": host_wasm.to_string_lossy(),
         "driver": driver.to_string_lossy(),
         "source": source,
@@ -29,7 +27,6 @@ import fs from "node:fs";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {payload};
 const c = createTeloraNodeCompiler({{
-  compilerWasm: fs.readFileSync(cfg.compiler),
   hostWasm: fs.readFileSync(cfg.host),
 }});
 const res = c.compileTeloraToJs({{ root_module: "main", source: cfg.source, export: "answer" }});
@@ -643,11 +640,9 @@ pub def answer: String = {
         .parent()
         .unwrap()
         .to_path_buf();
-    let compiler_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver = repo.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver = repo.join("crates/telora-host-wasm/js/telora-node.mjs");
     let payload = serde_json::json!({
-        "compiler": compiler_wasm.to_string_lossy(),
         "host": host_wasm.to_string_lossy(),
         "meta_module": serde_json::from_str::<serde_json::Value>(&w_json).unwrap(),
     });
@@ -657,7 +652,6 @@ import fs from "node:fs";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {payload};
 const c = createTeloraNodeCompiler({{
-  compilerWasm: fs.readFileSync(cfg.compiler),
   hostWasm: fs.readFileSync(cfg.host),
 }});
 const res = c.compileMetaModuleToJs({{

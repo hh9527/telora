@@ -1,5 +1,6 @@
 use crate::{
-    CompileJsOptions, CompiledJsExport, CompiledJsModule, SourceMapMode, compile_export,
+    CompileJsOptions, CompiledJsExport, CompiledJsModule, JsModuleFormat, SourceMapMode,
+    compile_export,
     compile_exports, compile_exports_with_options,
 };
 use std::{
@@ -48,9 +49,9 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn compile_single_source_js_with(
+fn compile_single_source_js_exports_with(
     source: &str,
-    export_name: &str,
+    export_names: &[&str],
     options: &CompileJsOptions,
 ) -> crate::CompiledJsBundle {
     let mut inventory = Vec::new();
@@ -99,16 +100,29 @@ fn compile_single_source_js_with(
             .map(|d| mir.sources.render(d))
             .collect::<Vec<_>>()
     );
-    let sealed = mir.seal().expect("seal mir");
     let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
         panic!("root module did not bind");
     };
-    let sym = *mir.exports[root_id.index()]
+    let exes: Vec<_> = export_names
         .iter()
-        .find(|s| mir.symbols[s.index()].name == export_name)
-        .unwrap_or_else(|| panic!("missing export {export_name}"));
-    let exe = sealed.seal_export(sym).expect("seal export");
-    compile_exports_with_options(&[(export_name, &exe)], options).expect("compile_export js")
+        .map(|export_name| {
+            let sym = *mir.exports[root_id.index()]
+                .iter()
+                .find(|s| mir.symbols[s.index()].name == *export_name)
+                .unwrap_or_else(|| panic!("missing export {export_name}"));
+            (*export_name, mir.seal_export(sym).expect("seal export"))
+        })
+        .collect();
+    let pairs: Vec<_> = exes.iter().map(|(n, e)| (*n, e)).collect();
+    compile_exports_with_options(&pairs, options).expect("compile_export js")
+}
+
+fn compile_single_source_js_with(
+    source: &str,
+    export_name: &str,
+    options: &CompileJsOptions,
+) -> crate::CompiledJsBundle {
+    compile_single_source_js_exports_with(source, &[export_name], options)
 }
 
 fn compile_single_source_js(source: &str, export_name: &str) -> CompiledJsModule {
@@ -1301,6 +1315,7 @@ pub def run: Fn(Int) -> Int = fn(d) {
         source_map_url: None,
         root_source_name: Some("plan.telora".into()),
         provenance: false,
+        format: JsModuleFormat::Esm,
     };
     let bundle = compile_single_source_js_with(src, "run", &opts);
     assert!(bundle.source.contains("//# sourceMappingURL=data:application/json;base64,"));
@@ -1360,6 +1375,7 @@ fn structured_runtime_error_locs_and_dual_side_blame_in_node() {
         source_map_url: None,
         root_source_name: Some("rules.telora".into()),
         provenance: true,
+        format: JsModuleFormat::Esm,
     };
 
     // 1. Division by zero carries exact source line/col + structured diagnostic.
@@ -2543,4 +2559,79 @@ pub def answer: Bool = {{
     assert!(exe.source.contains("__b64("), "expected compact base64 encoding for >64B literal");
     let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(got, serde_json::json!(true));
+}
+
+#[test]
+fn compiles_iife_format_for_new_function_and_vm() {
+    let source = r#"
+type Rec = struct { price: Int };
+
+pub def add1: Fn(Int) -> Int = fn(x) {
+    x + 1
+};
+
+pub def boom: Fn() -> Int = fn() {
+    let rec: Rec = { price: -5 };
+    fail!("bad price", rec)
+};
+"#;
+    let opts = CompileJsOptions {
+        source_map: SourceMapMode::None,
+        root_source_name: Some("rules.telora".into()),
+        provenance: true,
+        format: JsModuleFormat::Iife,
+        ..CompileJsOptions::default()
+    };
+    let bundle = compile_single_source_js_exports_with(source, &["add1", "boom"], &opts);
+    assert!(
+        bundle.source.starts_with("(function createModule(ctx = {}) {"),
+        "expected IIFE prefix, got: {:?}",
+        &bundle.source[..bundle.source.len().min(80)]
+    );
+    assert!(
+        !bundle.source.contains("export "),
+        "IIFE output must not contain ESM export statements"
+    );
+
+    let driver = format!(
+        r#"
+import vm from "node:vm";
+import assert from "node:assert/strict";
+const code = {code};
+
+// 1. Direct new Function("return " + code)()
+const factory1 = new Function("return " + code)();
+const m1 = factory1({{}});
+assert.equal(m1.add1(41), 42);
+let err1 = null;
+try {{ m1.boom(); }} catch (e) {{ err1 = e; }}
+assert.ok(err1, "expected TeloraRuntimeError from new Function instance");
+assert.equal(err1.teloraMessage, "bad price");
+assert.ok(Array.isArray(err1.locs) && err1.locs.length >= 2, JSON.stringify(err1.locs));
+assert.equal(err1.locs[0].source, "rules.telora");
+
+// 2. vm.runInNewContext(code, globals) (Node vm sandboxes omit Web globals unless provided)
+const factory2 = vm.runInNewContext(code, {{ TextEncoder, TextDecoder }});
+const m2 = factory2({{}});
+assert.equal(m2.add1(9), 10);
+let err2 = null;
+try {{ m2.boom(); }} catch (e) {{ err2 = e; }}
+assert.ok(err2, "expected TeloraRuntimeError from vm instance");
+assert.equal(err2.teloraMessage, "bad price");
+assert.ok(Array.isArray(err2.locs) && err2.locs.length >= 2, JSON.stringify(err2.locs));
+console.log("iife_ok");
+"#,
+        code = serde_json::to_string(&bundle.source).unwrap()
+    );
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("iife_ok"));
 }

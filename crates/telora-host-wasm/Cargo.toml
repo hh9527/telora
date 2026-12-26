@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [lib]
+name = "telora_host"
 crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["compiler-wasm-gc"]
+compiler = ["dep:telora-compiler-wasm"]
+compiler-wasm-gc = ["compiler", "telora-compiler-wasm/wasm-gc"]
 
 [dependencies]
 telora-host-core = { path = "../telora-host-core" }
+telora-compiler-wasm = { path = "../telora-compiler-wasm", default-features = false, optional = true }
 serde_json = "1"
