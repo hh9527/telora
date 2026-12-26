@@ -1297,23 +1297,109 @@ impl Emitter<'_> {
             }
             "rt_merge" => self.dict_merge_sorted(node, output, input, self.param(1)),
             "rt_insert" => {
-                // Insert singleton and merge sorted
+                // O(log N) binary search + ArrayCopy insert / value replace (reuses immutable keys on update).
                 let map_ty = output;
                 let lay = self.types.layouts[map_ty.index()].clone();
+                let map_w = lay.wasm_type.unwrap();
                 let k_w = lay.backing_arr.unwrap();
                 let v_w = lay.backing_val_arr.unwrap();
-                let ka = self.local(ref_concrete(true, k_w));
-                let va = self.local(ref_concrete(true, v_w));
-                let single = self.local_val(map_ty);
-                self.push_local(self.param(1));
-                self.extend([I::ArrayNewFixed { array_type_index: k_w, array_size: 1 }, I::LocalSet(ka)]);
-                self.push_local(self.param(2));
-                self.extend([I::ArrayNewFixed { array_type_index: v_w, array_size: 1 }, I::LocalSet(va)]);
+                let key_ty = self.mir.types[map_ty.index()].arguments[1];
+                let new_key = self.param(1);
+                let new_val = self.param(2);
+                let (pos, found) = self.dict_lower_bound_key(map_ty, key_ty, input, new_key)?;
+                let len = self.local(ValType::I32);
+                let old_k = self.local(ref_concrete(true, k_w));
+                let old_v = self.local(ref_concrete(true, v_w));
+                let out = self.local_val(map_ty);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: map_w, field_index: 3 }, I::LocalSet(len)]);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: map_w, field_index: 1 }, I::LocalSet(old_k)]);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: map_w, field_index: 2 }, I::LocalSet(old_v)]);
+                self.extend([I::LocalGet(found), I::If(BlockType::Empty)]);
+                // Existing key: copy values only, reuse immutable keys array.
+                let nv_upd = self.local(ref_concrete(true, v_w));
+                self.extend([I::LocalGet(len), I::ArrayNewDefault(v_w), I::LocalTee(nv_upd), I::I32Const(0)]);
+                self.push_local(old_v);
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalGet(len),
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                ]);
+                self.push_local(nv_upd);
+                self.emit(I::LocalGet(pos));
+                self.push_local(new_val);
+                self.emit(I::ArraySet(v_w));
                 self.push_node_loc(node)?;
-                self.push_local(ka);
-                self.push_local(va);
-                self.extend([I::I32Const(1), I::StructNew(lay.wasm_type.unwrap()), I::LocalSet(single)]);
-                self.dict_merge_sorted(node, map_ty, input, single)
+                self.push_local(old_k);
+                self.push_local(nv_upd);
+                self.extend([I::LocalGet(len), I::StructNew(map_w), I::LocalSet(out), I::Else]);
+                // Missing key: insert at `pos` with two bulk ArrayCopy slices.
+                let new_len = self.local(ValType::I32);
+                let tail_len = self.local(ValType::I32);
+                let nk = self.local(ref_concrete(true, k_w));
+                let nv = self.local(ref_concrete(true, v_w));
+                self.extend([
+                    I::LocalGet(len),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalTee(new_len),
+                    I::ArrayNewDefault(k_w),
+                    I::LocalSet(nk),
+                    I::LocalGet(new_len),
+                    I::ArrayNewDefault(v_w),
+                    I::LocalSet(nv),
+                    I::LocalGet(len),
+                    I::LocalGet(pos),
+                    I::I32Sub,
+                    I::LocalSet(tail_len),
+                ]);
+                self.push_local(nk);
+                self.emit(I::I32Const(0));
+                self.push_local(old_k);
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalGet(pos),
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(nv);
+                self.emit(I::I32Const(0));
+                self.push_local(old_v);
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalGet(pos),
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                ]);
+                self.push_local(nk);
+                self.emit(I::LocalGet(pos));
+                self.push_local(new_key);
+                self.emit(I::ArraySet(k_w));
+                self.push_local(nv);
+                self.emit(I::LocalGet(pos));
+                self.push_local(new_val);
+                self.emit(I::ArraySet(v_w));
+                self.push_local(nk);
+                self.extend([I::LocalGet(pos), I::I32Const(1), I::I32Add]);
+                self.push_local(old_k);
+                self.extend([
+                    I::LocalGet(pos),
+                    I::LocalGet(tail_len),
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(nv);
+                self.extend([I::LocalGet(pos), I::I32Const(1), I::I32Add]);
+                self.push_local(old_v);
+                self.extend([
+                    I::LocalGet(pos),
+                    I::LocalGet(tail_len),
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                ]);
+                self.push_node_loc(node)?;
+                self.push_local(nk);
+                self.push_local(nv);
+                self.extend([I::LocalGet(new_len), I::StructNew(map_w), I::LocalSet(out), I::End]);
+                Ok(out)
             }
             "rt_from_pairs" => {
                 // O(N log N) bottom-up stable merge sort + single-pass dedup (first key, last value).
@@ -1846,6 +1932,7 @@ impl Emitter<'_> {
                 Ok(out)
             }
             "rt_remove" => {
+                // O(log N) binary search; zero allocation when missing, two ArrayCopy slices when found.
                 let map_ty = args[0];
                 let lay = self.types.layouts[map_ty.index()].clone();
                 let d_w = lay.wasm_type.unwrap();
@@ -1853,68 +1940,79 @@ impl Emitter<'_> {
                 let v_w = lay.backing_val_arr.unwrap();
                 let key_ty = self.mir.types[map_ty.index()].arguments[1];
                 let rem_k = self.param(1);
-                let len = self.local(ValType::I32);
+                let (pos, found) = self.dict_lower_bound_key(map_ty, key_ty, input, rem_k)?;
+                self.extend([I::LocalGet(found), I::I32Eqz, I::If(BlockType::Empty)]);
                 self.push_local(input);
-                self.extend([I::StructGet { struct_type_index: d_w, field_index: 3 }, I::LocalSet(len)]);
+                self.extend([I::Return, I::End]);
+                let len = self.local(ValType::I32);
+                let new_len = self.local(ValType::I32);
+                let tail_len = self.local(ValType::I32);
+                let old_k = self.local(ref_concrete(true, k_w));
+                let old_v = self.local(ref_concrete(true, v_w));
                 let dk = self.local(ref_concrete(true, k_w));
                 let dv = self.local(ref_concrete(true, v_w));
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: d_w, field_index: 3 }, I::LocalSet(len)]);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: d_w, field_index: 1 }, I::LocalSet(old_k)]);
+                self.push_local(input);
+                self.extend([I::StructGet { struct_type_index: d_w, field_index: 2 }, I::LocalSet(old_v)]);
                 self.extend([
                     I::LocalGet(len),
+                    I::I32Const(1),
+                    I::I32Sub,
+                    I::LocalTee(new_len),
                     I::ArrayNewDefault(k_w),
                     I::LocalSet(dk),
-                    I::LocalGet(len),
+                    I::LocalGet(new_len),
                     I::ArrayNewDefault(v_w),
                     I::LocalSet(dv),
+                    I::LocalGet(new_len),
+                    I::LocalGet(pos),
+                    I::I32Sub,
+                    I::LocalSet(tail_len),
                 ]);
-                let i = self.local(ValType::I32);
-                let used = self.local(ValType::I32);
-                let ck = self.local_val(key_ty);
-                self.extend([
-                    I::I32Const(0),
-                    I::LocalSet(i),
-                    I::I32Const(0),
-                    I::LocalSet(used),
-                    I::Block(BlockType::Empty),
-                    I::Loop(BlockType::Empty),
-                    I::LocalGet(i),
-                    I::LocalGet(len),
-                    I::I32GeU,
-                    I::BrIf(1),
-                ]);
-                self.push_local(input);
-                self.extend([I::StructGet { struct_type_index: d_w, field_index: 1 }, I::LocalGet(i), I::ArrayGet(k_w), I::RefAsNonNull, I::LocalSet(ck)]);
-                self.emit_compare_key_order(key_ty, ck, rem_k)?;
-                self.extend([I::If(BlockType::Empty)]);
                 self.push_local(dk);
-                self.emit(I::LocalGet(used));
-                self.push_local(ck);
-                self.emit(I::ArraySet(k_w));
-                self.push_local(dv);
-                self.emit(I::LocalGet(used));
-                self.push_local(input);
+                self.emit(I::I32Const(0));
+                self.push_local(old_k);
                 self.extend([
-                    I::StructGet { struct_type_index: d_w, field_index: 2 },
-                    I::LocalGet(i),
-                    I::ArrayGet(v_w),
-                    I::ArraySet(v_w),
-                    I::LocalGet(used),
+                    I::I32Const(0),
+                    I::LocalGet(pos),
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(dv);
+                self.emit(I::I32Const(0));
+                self.push_local(old_v);
+                self.extend([
+                    I::I32Const(0),
+                    I::LocalGet(pos),
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
+                ]);
+                self.push_local(dk);
+                self.emit(I::LocalGet(pos));
+                self.push_local(old_k);
+                self.extend([
+                    I::LocalGet(pos),
                     I::I32Const(1),
                     I::I32Add,
-                    I::LocalSet(used),
-                    I::End,
-                    I::LocalGet(i),
+                    I::LocalGet(tail_len),
+                    I::ArrayCopy { array_type_index_dst: k_w, array_type_index_src: k_w },
+                ]);
+                self.push_local(dv);
+                self.emit(I::LocalGet(pos));
+                self.push_local(old_v);
+                self.extend([
+                    I::LocalGet(pos),
                     I::I32Const(1),
                     I::I32Add,
-                    I::LocalSet(i),
-                    I::Br(0),
-                    I::End,
-                    I::End,
+                    I::LocalGet(tail_len),
+                    I::ArrayCopy { array_type_index_dst: v_w, array_type_index_src: v_w },
                 ]);
                 let out = self.local_val(output);
                 self.push_node_loc(node)?;
                 self.push_local(dk);
                 self.push_local(dv);
-                self.extend([I::LocalGet(used), I::StructNew(d_w), I::LocalSet(out)]);
+                self.extend([I::LocalGet(new_len), I::StructNew(d_w), I::LocalSet(out)]);
                 Ok(out)
             }
             _ => Err(format!("WasmGC: unknown Map native {name}")),

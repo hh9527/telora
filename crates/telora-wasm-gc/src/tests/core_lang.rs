@@ -672,3 +672,120 @@ pub def answer: Bool = {
     let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval p2 deforestation & fmt");
     assert_eq!(outcome.value, Some(GcValue::Bool(true)));
 }
+
+#[test]
+fn p2_unboxed_deforest_map_set_and_array_set_fbip() {
+    let src = r#"
+use std::array as array;
+use std::map as map;
+use std::set as set;
+
+def fill_set_match: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, xs) {
+    if i >= n {
+        xs
+    } else {
+        match array::set(xs, i, i * 2) {
+            Some(next) => fill_set_match(i + 1, n, next),
+            None => xs,
+        }
+    }
+};
+
+def fill_set_iflet: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, xs) {
+    if i >= n {
+        xs
+    } else {
+        if let Some(next) = xs.set(i, i + 10) {
+            fill_set_iflet(i + 1, n, next)
+        } else {
+            xs
+        }
+    }
+};
+
+def fill_set_oob: Fn(Int, Array(Int)) -> Array(Int) = fn(i, xs) {
+    if let Some(next) = array::set(xs, i, 999) {
+        next
+    } else {
+        xs
+    }
+};
+
+pub def answer: Bool = {
+    # Unboxed fused array chains: init -> filter -> map -> fold, init -> filter, any/all/find
+    let sum = array::init(5000, fn(i) { i })
+        .filter(fn(x) { x % 2 == 0 })
+        .map(fn(x) { x * 3 + 1 })
+        .fold(0, fn(acc, x) { acc + x });
+    let r1 = sum == 18745000;
+    let filt = array::init(100, fn(i) { i }).filter(fn(x) { x % 25 == 0 });
+    let r2 = filt == [0, 25, 50, 75];
+    let r3 = array::init(200, fn(i) { i }).map(fn(x) { x * 3 }).find(fn(x) { x == 99 }) == Some(99);
+    let r4 = array::init(200, fn(i) { i }).map(fn(x) { x % 2 == 0 }).any(fn(b) { !b });
+    let r5 = array::init(10, fn(i) { i }).filter(fn(x) { x < 5 }).all(fn(x) { x < 5 });
+    let r6 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).filter(fn(x) { x % 4 == 0 }).fold(0, fn(a, b) { a + b }) == 499000;
+
+    # Map binary-search insert/remove edge cases: empty, head, middle, tail, overwrite, missing remove
+    let m0 = map::empty@[Int, String]();
+    let m1 = map::insert(m0, 20, "b");
+    let m2 = map::insert(m1, 10, "a");
+    let m3 = map::insert(m2, 30, "c");
+    let m4 = map::insert(m3, 25, "bc");
+    let m5 = map::insert(m4, 20, "B");
+    let r7 = map::pairs(m5) == [(10, "a"), (20, "B"), (25, "bc"), (30, "c")]
+        && map::pairs(m4) == [(10, "a"), (20, "b"), (25, "bc"), (30, "c")];
+    let m6 = map::remove(m5, 99);
+    let m7 = map::remove(m6, 10);
+    let m8 = map::remove(m7, 30);
+    let m9 = map::remove(m8, 25);
+    let m10 = map::remove(m9, 20);
+    let r8 = map::length(m6) == 4 && map::pairs(m7) == [(20, "B"), (25, "bc"), (30, "c")]
+        && map::pairs(m8) == [(20, "B"), (25, "bc")]
+        && map::is_empty(m10);
+
+    # std::set full API + inherent methods
+    let s0 = set::empty@[Int]();
+    let s1 = set::from_array([3, 1, 2, 1, 3]);
+    let s2 = s1.insert(4).remove(2);
+    let s3 = set::from_array([3, 4, 5]);
+    let r9 = set::is_empty(s0) && s1.to_array() == [1, 2, 3]
+        && s2.to_array() == [1, 3, 4]
+        && s2.contains(3) && !s2.contains(2)
+        && s2.union(s3).to_array() == [1, 3, 4, 5]
+        && s2.intersection(s3).to_array() == [3, 4]
+        && s2.difference(s3).to_array() == [1]
+        && set::from_array([3, 4]).is_subset(s2)
+        && !s2.is_subset(s3)
+        && s2.filter(fn(x) { x >= 3 }).to_array() == [3, 4]
+        && s2.fold(0, fn(acc, x) { acc + x }) == 8;
+
+    # Linear array::set FBIP: caller immutability, None safety, and N=20000 inside 2 MB heap
+    let seed = [1, 2, 3, 4];
+    let updated = fill_set_match(0, 4, seed);
+    let r10 = seed == [1, 2, 3, 4] && updated == [0, 2, 4, 6];
+    let updated2 = fill_set_iflet(0, 4, seed);
+    let r11 = seed == [1, 2, 3, 4] && updated2 == [10, 11, 12, 13];
+    let r12 = fill_set_oob(-1, seed) == [1, 2, 3, 4] && fill_set_oob(4, seed) == [1, 2, 3, 4];
+    let big_seed = array::init(10000, fn(_i) { 0 });
+    let big_out = fill_set_match(0, 10000, big_seed);
+    let r13 = array::get(big_seed, 9999) == Some(0) && array::get(big_out, 9999) == Some(19998);
+
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10 && r11 && r12 && r13
+};
+"#;
+    let cfg = GcRuntimeConfig {
+        fuel_budget: 300_000_000,
+        gc_heap_initial_bytes: 256 << 10,
+        gc_heap_limit_bytes: 2 << 20,
+        linear_memory_limit_bytes: 2 << 20,
+    };
+    let outcome = super::eval_export_with_cfg(src, "answer", cfg).expect("eval p2 unboxed/set/fbip");
+    assert_eq!(
+        outcome.value,
+        Some(GcValue::Bool(true)),
+        "trap={:?} fuel={} diagnostics={:?}",
+        outcome.trap,
+        outcome.fuel_consumed,
+        outcome.diagnostics
+    );
+}

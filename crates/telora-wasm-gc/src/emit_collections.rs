@@ -858,6 +858,91 @@ impl Emitter<'_> {
         Ok(out)
     }
 
+    /// Binary search returning `(pos, found)` where `pos` is the matching index when `found == 1`
+    /// or the sorted insertion index in `0..=len` when `found == 0`.
+    pub fn dict_lower_bound_key(
+        &mut self,
+        dict_ty: TypeId,
+        key_ty: TypeId,
+        dict_val: u32,
+        key_val: u32,
+    ) -> Result<(u32, u32), String> {
+        let lay = self.types.layouts[dict_ty.index()].clone();
+        let dict_w = lay.wasm_type.unwrap();
+        let k_w = lay.backing_arr.unwrap();
+
+        let karr = self.local(ref_concrete(true, k_w));
+        let lo = self.local(ValType::I32);
+        let hi = self.local(ValType::I32);
+        let mid = self.local(ValType::I32);
+        let found = self.local(ValType::I32);
+        let cur_k = self.local_val(key_ty);
+        let cmp = self.local(ValType::I32);
+
+        self.push_local(dict_val);
+        self.emit(I::StructGet { struct_type_index: dict_w, field_index: 1 });
+        self.emit(I::LocalSet(karr));
+        self.push_local(dict_val);
+        self.emit(I::StructGet { struct_type_index: dict_w, field_index: 3 });
+        self.emit(I::LocalSet(hi));
+
+        self.extend([
+            I::I32Const(0),
+            I::LocalSet(lo),
+            I::I32Const(0),
+            I::LocalSet(found),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(lo),
+            I::LocalGet(hi),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(lo),
+            I::LocalGet(hi),
+            I::LocalGet(lo),
+            I::I32Sub,
+            I::I32Const(1),
+            I::I32ShrU,
+            I::I32Add,
+            I::LocalSet(mid),
+        ]);
+        self.push_local(karr);
+        self.extend([
+            I::LocalGet(mid),
+            I::ArrayGet(k_w),
+            I::RefAsNonNull,
+            I::LocalSet(cur_k),
+        ]);
+        self.emit_compare_key_order(key_ty, cur_k, key_val)?;
+        self.extend([
+            I::LocalTee(cmp),
+            I::I32Eqz,
+            I::If(BlockType::Empty),
+            I::LocalGet(mid),
+            I::LocalSet(lo),
+            I::I32Const(1),
+            I::LocalSet(found),
+            I::Br(2),
+            I::End,
+            I::LocalGet(cmp),
+            I::I32Const(0),
+            I::I32LtS,
+            I::If(BlockType::Empty),
+            I::LocalGet(mid),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(lo),
+            I::Else,
+            I::LocalGet(mid),
+            I::LocalSet(hi),
+            I::End,
+            I::Br(0),
+            I::End,
+            I::End,
+        ]);
+        Ok((lo, found))
+    }
+
     pub fn emit_compare_key_order(
         &mut self,
         key_ty: TypeId,

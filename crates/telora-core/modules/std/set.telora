@@ -1,0 +1,84 @@
+# Immutable ordered sets backed by Map(T, Unit).
+use std::array as array;
+use std::map as map;
+
+type Set(T) = struct {
+    entries: Map(T, Unit),
+};
+
+def empty: for(T) Fn() -> Set(T) = fn() {
+    { entries: map::empty@[T, Unit]() }
+};
+
+def from_array: for(T) Fn(Array(T)) -> Set(T) = fn(items) {
+    let pairs = array::map(items, fn(x) { (x, ()) });
+    { entries: map::from_pairs(pairs) }
+};
+
+def insert: for(T) Fn(Set(T), T) -> Set(T) = fn(s, x) {
+    { entries: map::insert(s.entries, x, ()) }
+};
+
+def remove: for(T) Fn(Set(T), T) -> Set(T) = fn(s, x) {
+    { entries: map::remove(s.entries, x) }
+};
+
+def contains: for(T) Fn(Set(T), T) -> Bool = fn(s, x) {
+    map::contains_key(s.entries, x)
+};
+
+def length: for(T) Fn(Set(T)) -> Int = fn(s) {
+    map::length(s.entries)
+};
+
+def is_empty: for(T) Fn(Set(T)) -> Bool = fn(s) {
+    map::is_empty(s.entries)
+};
+
+def to_array: for(T) Fn(Set(T)) -> Array(T) = fn(s) {
+    map::keys(s.entries)
+};
+
+def union: for(T) Fn(Set(T), Set(T)) -> Set(T) = fn(a, b) {
+    { entries: map::merge(a.entries, b.entries) }
+};
+
+def intersection: for(T) Fn(Set(T), Set(T)) -> Set(T) = fn(a, b) {
+    let pair = if length(a) <= length(b) { (a, b) } else { (b, a) };
+    from_array(array::filter(to_array(pair.0), fn(x) { contains(pair.1, x) }))
+};
+
+def difference: for(T) Fn(Set(T), Set(T)) -> Set(T) = fn(a, b) {
+    from_array(array::filter(to_array(a), fn(x) { !contains(b, x) }))
+};
+
+def is_subset: for(T) Fn(Set(T), Set(T)) -> Bool = fn(a, b) {
+    length(a) <= length(b) && array::all(to_array(a), fn(x) { contains(b, x) })
+};
+
+def filter: for(T) Fn(Set(T), Fn(T) -> Bool) -> Set(T) = fn(s, p) {
+    from_array(array::filter(to_array(s), p))
+};
+
+def fold: for(T, A) Fn(Set(T), A, Fn(A, T) -> A) -> A = fn(s, init, f) {
+    map::fold(s.entries, init, fn(acc, k, _u) { f(acc, k) })
+};
+
+impl(T) Set(T) {
+    pub def empty: Fn() -> Self = fn() { empty@[T]() };
+    pub def from_array: Fn(Array(T)) -> Self = fn(items) { from_array(items) };
+    pub def insert: Fn(Self, T) -> Self = fn(s, x) { insert(s, x) };
+    pub def remove: Fn(Self, T) -> Self = fn(s, x) { remove(s, x) };
+    pub def contains: Fn(Self, T) -> Bool = fn(s, x) { contains(s, x) };
+    pub def length: Fn(Self) -> Int = fn(s) { length(s) };
+    pub def is_empty: Fn(Self) -> Bool = fn(s) { is_empty(s) };
+    pub def to_array: Fn(Self) -> Array(T) = fn(s) { to_array(s) };
+    pub def union: Fn(Self, Self) -> Self = fn(a, b) { union(a, b) };
+    pub def intersection: Fn(Self, Self) -> Self = fn(a, b) { intersection(a, b) };
+    pub def difference: Fn(Self, Self) -> Self = fn(a, b) { difference(a, b) };
+    pub def is_subset: Fn(Self, Self) -> Bool = fn(a, b) { is_subset(a, b) };
+    pub def filter: Fn(Self, Fn(T) -> Bool) -> Self = fn(s, p) { filter(s, p) };
+    pub def fold: for(A) Fn(Self, A, Fn(A, T) -> A) -> A = fn(s, init, f) { fold(s, init, f) };
+};
+
+pub use self::{ Set, empty, from_array, insert, remove, contains, length, is_empty, to_array, union, intersection, difference, is_subset, filter, fold };

@@ -6,6 +6,7 @@
 use std::array as array;
 use std::dict as dict;
 use std::fmt as fmt;
+use std::map as map;
 use std::string as string;
 
 # Native module ID 43
@@ -626,7 +627,7 @@ def intern_dfa_state: Fn(DfaBuild, Array(Int), Array(Int)) -> (DfaBuild, Int) = 
                 let sid = array::length(db.states);
                 let db2 = db <~ {
                     states: array::push(db.states, ps),
-                    seen: dict::merge(db.seen, dict::from_pairs([(key, sid)])),
+                    seen: map::insert(db.seen, key, sid),
                     accept: array::push(db.accept, state_accept_rule(ps, pos_acc)),
                 };
                 (db2, sid)

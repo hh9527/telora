@@ -2,12 +2,12 @@
 //! Also hosts local FBIP (`StructUpdate` `<~` in-place mutation) analysis helpers.
 use crate::{
     emit::Emitter,
-    plan::{Key, Plan, Special, child, symbol},
+    plan::{Key, Plan, Special, child, native_identity, symbol},
     types::{REC_BASE, TY_BOOL, TY_INT, TypeRegistry},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::{
-    mir::{HirId, HirKind, Mir, Role, SymbolId, TypeConstructor as T, TypeId},
+    mir::{HirId, HirKind, MemberSelection, Mir, Role, SymbolId, TypeConstructor as T, TypeId},
     syntax::kinds::BinaryOperator as B,
 };
 use wasm_encoder::{BlockType, Instruction as I, ValType};
@@ -48,6 +48,7 @@ pub struct SelfTcoCtx {
     pub param_modes: Vec<TcoParamMode>,
     pub sroa_by_sym: BTreeMap<SymbolId, usize>,
     pub self_calls: BTreeSet<HirId>,
+    pub linear_set_calls: BTreeSet<HirId>,
 }
 
 enum ParamPlanKind {
@@ -62,6 +63,8 @@ pub struct SelfTcoPlan {
     param_syms: Vec<SymbolId>,
     param_kinds: Vec<ParamPlanKind>,
     self_calls: BTreeSet<HirId>,
+    linear_array_params: BTreeSet<usize>,
+    linear_set_calls: BTreeSet<HirId>,
 }
 
 pub(crate) fn has_construction_checks(plan: &Plan, mir: &Mir, owner: TypeId) -> bool {
@@ -317,6 +320,8 @@ pub fn detect_self_tco(
 
     let mut param_syms = Vec::with_capacity(param_nodes.len());
     let mut param_kinds = Vec::with_capacity(param_nodes.len());
+    let mut linear_array_params = BTreeSet::new();
+    let mut linear_set_calls = BTreeSet::new();
     for (i, &p_node) in param_nodes.iter().enumerate() {
         let sym = mir.hir_symbols[p_node.index()]?;
         let p_ty = arg_tys[i];
@@ -328,6 +333,14 @@ pub fn detect_self_tco(
             ParamPlanKind::UnboxedI64
         } else if mir.types[p_ty.index()].constructor == T::Bool {
             ParamPlanKind::UnboxedBool
+        } else if mir.types[p_ty.index()].constructor == T::Array {
+            if let Some(sets) = analyze_linear_array_set_param(mir, plan, key, body, sym, i, &self_calls)
+                && !sets.is_empty()
+            {
+                linear_array_params.insert(i);
+                linear_set_calls.extend(sets);
+            }
+            ParamPlanKind::Boxed
         } else if is_sroa_eligible_ty(plan, mir, types, p_ty)
             && param_updated_in_self_calls(mir, &self_calls, i)
         {
@@ -344,7 +357,412 @@ pub fn detect_self_tco(
         param_syms,
         param_kinds,
         self_calls,
+        linear_array_params,
+        linear_set_calls,
     })
+}
+
+pub(crate) fn match_array_call_parts(
+    mir: &Mir,
+    plan: &Plan,
+    key: Key,
+    call_node: HirId,
+) -> Option<(String, Vec<HirId>)> {
+    if !matches!(mir.hir[call_node.index()].kind, HirKind::Call) {
+        return None;
+    }
+    if let Some((target, receiver)) = crate::emit_expr::unwrap_method_call(mir, call_node)
+        && let Some(MemberSelection::InherentMethod { symbol: sym }) =
+            mir.member_selections[target.index()]
+    {
+        let sdef = &mir.symbols[sym.index()];
+        let is_std_array = sdef.module.is_some_and(|m| {
+            mir.modules[m.index()]
+                .native
+                .as_ref()
+                .is_some_and(|n| n.id == 5)
+        });
+        let recv_ty = key.effective_ty(mir, receiver).ok()?;
+        if is_std_array && mir.types[recv_ty.index()].constructor == T::Array {
+            let mut args = vec![receiver];
+            args.extend(call_args_of(mir, call_node));
+            return Some((sdef.name.clone(), args));
+        }
+        return None;
+    }
+    let callee = unwrap_type_apply(mir, child(mir, call_node, Role::Callee).ok()?)?;
+    let def_key = if let Some(inst) = key.reference(mir, callee) {
+        if plan.local_instances.contains(&inst) {
+            return None;
+        }
+        *plan.instances.get(&inst)?
+    } else if matches!(mir.hir[callee.index()].kind, HirKind::Variable(_)) {
+        *plan.globals.get(&symbol(mir, callee).ok()?)?
+    } else {
+        return None;
+    };
+    let (5, name) = native_identity(mir, def_key.node)? else {
+        return None;
+    };
+    Some((name.to_owned(), call_args_of(mir, call_node)))
+}
+
+fn var_matches_sym(mir: &Mir, key: Key, node: HirId, sym: SymbolId) -> bool {
+    matches!(mir.hir[node.index()].kind, HirKind::Variable(_))
+        && key.reference(mir, node).is_none()
+        && symbol(mir, node).ok() == Some(sym)
+}
+
+fn subtree_has_any_sym(mir: &Mir, key: Key, root: HirId, forbidden: &BTreeSet<SymbolId>) -> bool {
+    if forbidden.is_empty() {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let h = &mir.hir[cur.index()];
+        if matches!(h.kind, HirKind::Variable(_))
+            && key.reference(mir, cur).is_none()
+            && symbol(mir, cur).ok().is_some_and(|s| forbidden.contains(&s))
+        {
+            return true;
+        }
+        for e in &h.children {
+            stack.push(e.node);
+        }
+    }
+    false
+}
+
+fn subtree_readonly_for_sym(
+    mir: &Mir,
+    plan: &Plan,
+    key: Key,
+    root: HirId,
+    active: SymbolId,
+    forbidden: &BTreeSet<SymbolId>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let h = &mir.hir[cur.index()];
+        match h.kind {
+            HirKind::Closure => {
+                if subtree_has_any_sym(mir, key, cur, forbidden)
+                    || subtree_has_any_sym(mir, key, cur, &BTreeSet::from([active]))
+                {
+                    return false;
+                }
+                continue;
+            }
+            HirKind::Call => {
+                if let Some((nm, args)) = match_array_call_parts(mir, plan, key, cur)
+                    && matches!(nm.as_str(), "length" | "get")
+                    && !args.is_empty()
+                    && var_matches_sym(mir, key, args[0], active)
+                {
+                    for &a in &args[1..] {
+                        stack.push(a);
+                    }
+                    continue;
+                }
+            }
+            HirKind::Index => {
+                if let Ok(recv) = child(mir, cur, Role::Receiver)
+                    && var_matches_sym(mir, key, recv, active)
+                {
+                    if let Ok(idx) = child(mir, cur, Role::Index) {
+                        stack.push(idx);
+                    }
+                    continue;
+                }
+            }
+            HirKind::Variable(_) => {
+                if var_matches_sym(mir, key, cur, active) {
+                    return false;
+                }
+                if key.reference(mir, cur).is_none()
+                    && symbol(mir, cur).ok().is_some_and(|s| forbidden.contains(&s))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        for e in &h.children {
+            stack.push(e.node);
+        }
+    }
+    true
+}
+
+fn extract_some_pat_sym(mir: &Mir, pat: HirId) -> Option<SymbolId> {
+    if !matches!(
+        mir.member_selections[pat.index()],
+        Some(MemberSelection::EnumVariant { index: 1 })
+    ) {
+        return None;
+    }
+    let inner = child(mir, pat, Role::Pattern).ok()?;
+    if !matches!(mir.hir[inner.index()].kind, HirKind::PatternName(_)) {
+        return None;
+    }
+    mir.hir_symbols[inner.index()]
+}
+
+fn is_none_or_wildcard_pat(mir: &Mir, pat: HirId) -> bool {
+    matches!(mir.hir[pat.index()].kind, HirKind::Wildcard)
+        || matches!(
+            mir.member_selections[pat.index()],
+            Some(MemberSelection::EnumVariant { index: 0 })
+        )
+}
+
+fn match_linear_set_construct(
+    mir: &Mir,
+    plan: &Plan,
+    key: Key,
+    node: HirId,
+    active: SymbolId,
+) -> Option<(HirId, HirId, HirId, SymbolId, HirId, HirId)> {
+    // Returns (set_call, idx_expr, val_expr, some_sym, some_branch, none_branch).
+    match mir.hir[node.index()].kind {
+        HirKind::Match => {
+            let scrut = child(mir, node, Role::Value).ok()?;
+            let (nm, args) = match_array_call_parts(mir, plan, key, scrut)?;
+            if nm != "set" || args.len() != 3 || !var_matches_sym(mir, key, args[0], active) {
+                return None;
+            }
+            let arms: Vec<HirId> = mir.hir[node.index()]
+                .children
+                .iter()
+                .filter(|e| e.role == Role::Arm)
+                .map(|e| e.node)
+                .collect();
+            if arms.len() != 2 {
+                return None;
+            }
+            let mut some_info = None;
+            let mut none_body = None;
+            for arm in arms {
+                if child(mir, arm, Role::Guard).is_ok() {
+                    return None;
+                }
+                let pat = child(mir, arm, Role::Pattern).ok()?;
+                let val = child(mir, arm, Role::Value).ok()?;
+                if let Some(sym) = extract_some_pat_sym(mir, pat)
+                    && some_info.is_none()
+                {
+                    some_info = Some((sym, val));
+                } else if is_none_or_wildcard_pat(mir, pat) && none_body.is_none() {
+                    none_body = Some(val);
+                } else {
+                    return None;
+                }
+            }
+            let (some_sym, some_body) = some_info?;
+            Some((scrut, args[1], args[2], some_sym, some_body, none_body?))
+        }
+        HirKind::IfLet => {
+            let scrut = child(mir, node, Role::Value).ok()?;
+            let (nm, args) = match_array_call_parts(mir, plan, key, scrut)?;
+            if nm != "set" || args.len() != 3 || !var_matches_sym(mir, key, args[0], active) {
+                return None;
+            }
+            let some_sym = extract_some_pat_sym(mir, child(mir, node, Role::Pattern).ok()?)?;
+            let some_body = child(mir, node, Role::Then).ok()?;
+            let none_body = child(mir, node, Role::Else).ok()?;
+            Some((scrut, args[1], args[2], some_sym, some_body, none_body))
+        }
+        HirKind::LetElse => {
+            let scrut = child(mir, node, Role::Value).ok()?;
+            let (nm, args) = match_array_call_parts(mir, plan, key, scrut)?;
+            if nm != "set" || args.len() != 3 || !var_matches_sym(mir, key, args[0], active) {
+                return None;
+            }
+            let some_sym = extract_some_pat_sym(mir, child(mir, node, Role::Pattern).ok()?)?;
+            let some_body = child(mir, node, Role::Body).ok()?;
+            let none_body = child(mir, node, Role::Else).ok()?;
+            Some((scrut, args[1], args[2], some_sym, some_body, none_body))
+        }
+        _ => None,
+    }
+}
+
+fn check_linear_tail(
+    mir: &Mir,
+    plan: &Plan,
+    key: Key,
+    node: HirId,
+    active: SymbolId,
+    param_idx: usize,
+    self_calls: &BTreeSet<HirId>,
+    forbidden: &BTreeSet<SymbolId>,
+    out_sets: &mut BTreeSet<HirId>,
+) -> bool {
+    if let Some((set_call, idx_e, val_e, some_sym, some_body, none_body)) =
+        match_linear_set_construct(mir, plan, key, node, active)
+    {
+        if !subtree_readonly_for_sym(mir, plan, key, idx_e, active, forbidden)
+            || !subtree_readonly_for_sym(mir, plan, key, val_e, active, forbidden)
+        {
+            return false;
+        }
+        let mut next_forbidden = forbidden.clone();
+        next_forbidden.insert(active);
+        if !check_linear_tail(
+            mir,
+            plan,
+            key,
+            some_body,
+            some_sym,
+            param_idx,
+            self_calls,
+            &next_forbidden,
+            out_sets,
+        ) {
+            return false;
+        }
+        if !check_linear_tail(
+            mir,
+            plan,
+            key,
+            none_body,
+            active,
+            param_idx,
+            self_calls,
+            forbidden,
+            out_sets,
+        ) {
+            return false;
+        }
+        out_sets.insert(set_call);
+        return true;
+    }
+
+    let h = &mir.hir[node.index()];
+    match h.kind {
+        HirKind::Variable(_) => {
+            if var_matches_sym(mir, key, node, active) {
+                return true;
+            }
+            subtree_readonly_for_sym(mir, plan, key, node, active, forbidden)
+        }
+        HirKind::Call if self_calls.contains(&node) => {
+            let args = call_args_of(mir, node);
+            for (ai, &anode) in args.iter().enumerate() {
+                if ai == param_idx {
+                    if var_matches_sym(mir, key, anode, active) {
+                        continue;
+                    }
+                    if let Some((nm, pargs)) = match_array_call_parts(mir, plan, key, anode)
+                        && nm == "push"
+                        && pargs.len() == 2
+                        && var_matches_sym(mir, key, pargs[0], active)
+                        && subtree_readonly_for_sym(mir, plan, key, pargs[1], active, forbidden)
+                    {
+                        continue;
+                    }
+                    if !subtree_readonly_for_sym(mir, plan, key, anode, active, forbidden) {
+                        return false;
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, anode, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        HirKind::Call => {
+            if let Some((nm, pargs)) = match_array_call_parts(mir, plan, key, node)
+                && nm == "push"
+                && pargs.len() == 2
+                && var_matches_sym(mir, key, pargs[0], active)
+            {
+                return subtree_readonly_for_sym(mir, plan, key, pargs[1], active, forbidden);
+            }
+            subtree_readonly_for_sym(mir, plan, key, node, active, forbidden)
+        }
+        HirKind::Block => {
+            for e in &h.children {
+                if e.role == Role::Result {
+                    if !check_linear_tail(mir, plan, key, e.node, active, param_idx, self_calls, forbidden, out_sets) {
+                        return false;
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, e.node, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        HirKind::If | HirKind::IfLet => {
+            for e in &h.children {
+                if matches!(e.role, Role::Then | Role::Else) {
+                    if !check_linear_tail(mir, plan, key, e.node, active, param_idx, self_calls, forbidden, out_sets) {
+                        return false;
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, e.node, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        HirKind::LetElse => {
+            for e in &h.children {
+                if matches!(e.role, Role::Body | Role::Else) {
+                    if !check_linear_tail(mir, plan, key, e.node, active, param_idx, self_calls, forbidden, out_sets) {
+                        return false;
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, e.node, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        HirKind::TypeAscription => {
+            for e in &h.children {
+                if e.role == Role::Value {
+                    if !check_linear_tail(mir, plan, key, e.node, active, param_idx, self_calls, forbidden, out_sets) {
+                        return false;
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, e.node, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        HirKind::Match => {
+            for e in &h.children {
+                if e.role == Role::Arm {
+                    for ae in &mir.hir[e.node.index()].children {
+                        if ae.role == Role::Value {
+                            if !check_linear_tail(mir, plan, key, ae.node, active, param_idx, self_calls, forbidden, out_sets) {
+                                return false;
+                            }
+                        } else if !subtree_readonly_for_sym(mir, plan, key, ae.node, active, forbidden) {
+                            return false;
+                        }
+                    }
+                } else if !subtree_readonly_for_sym(mir, plan, key, e.node, active, forbidden) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => subtree_readonly_for_sym(mir, plan, key, node, active, forbidden),
+    }
+}
+
+fn analyze_linear_array_set_param(
+    mir: &Mir,
+    plan: &Plan,
+    key: Key,
+    body: HirId,
+    sym: SymbolId,
+    param_idx: usize,
+    self_calls: &BTreeSet<HirId>,
+) -> Option<BTreeSet<HirId>> {
+    let mut out_sets = BTreeSet::new();
+    let forbidden = BTreeSet::new();
+    check_linear_tail(mir, plan, key, body, sym, param_idx, self_calls, &forbidden, &mut out_sets)
+        .then_some(out_sets)
 }
 
 /// Checks whether a `let` binding's RHS is a freshly allocated struct/tuple expression.
@@ -439,6 +857,31 @@ impl Emitter<'_> {
             let orig_local = i as u32 + 1;
             match kind {
                 ParamPlanKind::Boxed => {
+                    if plan.linear_array_params.contains(&i) {
+                        let fn_ty = self.key.effective_ty(self.mir, self.key.node)?;
+                        let arr_ty = self.mir.types[fn_ty.index()].arguments[i];
+                        let (view_w, arr_w, start, len) = self.array_len_parts(orig_local, arr_ty);
+                        let sback = self.local(crate::types::ref_concrete(true, arr_w));
+                        let nback = self.local(crate::types::ref_concrete(true, arr_w));
+                        self.push_local(orig_local);
+                        self.extend([
+                            I::StructGet { struct_type_index: view_w, field_index: 1 },
+                            I::LocalSet(sback),
+                            I::LocalGet(len),
+                            I::ArrayNewDefault(arr_w),
+                            I::LocalTee(nback),
+                            I::I32Const(0),
+                            I::LocalGet(sback),
+                            I::LocalGet(start),
+                            I::LocalGet(len),
+                            I::ArrayCopy { array_type_index_dst: arr_w, array_type_index_src: arr_w },
+                        ]);
+                        let z = self.local(ValType::I32);
+                        self.extend([I::I32Const(0), I::LocalSet(z)]);
+                        let cloned = self.finish_array_view(self.key.node, arr_ty, nback, z, len)?;
+                        self.push_local(cloned);
+                        self.emit(I::LocalSet(orig_local));
+                    }
                     self.bindings.insert(sym, orig_local);
                     param_modes.push(TcoParamMode::Boxed(orig_local));
                 }
@@ -536,6 +979,7 @@ impl Emitter<'_> {
             param_modes,
             sroa_by_sym,
             self_calls: plan.self_calls,
+            linear_set_calls: plan.linear_set_calls,
         });
         Ok(())
     }

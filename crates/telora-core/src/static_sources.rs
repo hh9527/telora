@@ -54,6 +54,7 @@ pub const BUILTINS: &[(&str, &str)] = sources![
     "std/regex" => "regex",
     "std/result" => "result",
     "std/seq" => "seq",
+    "std/set" => "set",
     "std/sink" => "sink",
     "std/string" => "string",
     "std/test" => "test",

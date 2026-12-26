@@ -1,5 +1,6 @@
 //! Stdlib native function emitters for JS.
-use crate::{emit::Emitter, plan::native_identity};
+use crate::{emit::Emitter, layout::JsTypeKind, plan::native_identity};
+use telora_core::mir::TypeId;
 
 impl Emitter<'_> {
     pub fn emit_native_fn(&mut self) -> Result<String, String> {
@@ -81,8 +82,17 @@ impl Emitter<'_> {
                 self.native_uri(name)
             }
             (41, _) => {
-                self.needs_map = true;
-                self.native_map(name)
+                let is_dict = match name {
+                    "rt_from_pairs" => self.layout.info(output).kind == JsTypeKind::Dict,
+                    "order_kind" | "compare" => false,
+                    _ => param_tys
+                        .first()
+                        .is_some_and(|&t| self.layout.info(t).kind == JsTypeKind::Dict),
+                };
+                if !is_dict {
+                    self.needs_map = true;
+                }
+                self.native_map(name, param_tys, output)
             }
             (43, _) => {
                 self.needs_lexer = true;
@@ -143,7 +153,31 @@ impl Emitter<'_> {
         })
     }
 
-    fn native_map(&self, name: &str) -> Result<String, String> {
+    fn native_map(&self, name: &str, param_tys: &[TypeId], output: TypeId) -> Result<String, String> {
+        let is_dict = match name {
+            "rt_from_pairs" => self.layout.info(output).kind == JsTypeKind::Dict,
+            "order_kind" | "compare" => false,
+            _ => param_tys
+                .first()
+                .is_some_and(|&t| self.layout.info(t).kind == JsTypeKind::Dict),
+        };
+        if is_dict {
+            return Ok(match name {
+                "length" => "(_m) => Object.keys(_m).length".into(),
+                "keys" => "(_m) => Object.keys(_m).sort(__cmpStr)".into(),
+                "values" => "(_m) => Object.keys(_m).sort(__cmpStr).map((_k) => _m[_k])".into(),
+                "pairs" => "(_m) => Object.keys(_m).sort(__cmpStr).map((_k) => [_k, _m[_k]])".into(),
+                "rt_get" => "(_m, _k) => Object.hasOwn(_m, _k) ? { tag: \"Some\", value: _m[_k] } : { tag: \"None\" }".into(),
+                "rt_merge" => "(_a, _b) => __dictMerge(_a, _b)".into(),
+                "rt_insert" => "(_m, _k, _v) => { const _o = {}; for (const _ek of Object.keys(_m)) Object.defineProperty(_o, _ek, { value: _m[_ek], enumerable: true, configurable: true, writable: true }); Object.defineProperty(_o, _k, { value: _v, enumerable: true, configurable: true, writable: true }); return _o; }".into(),
+                "rt_from_pairs" => "(_ps) => { const _o = {}; for (let _i = 0; _i < _ps.length; _i++) Object.defineProperty(_o, _ps[_i][0], { value: _ps[_i][1], enumerable: true, configurable: true, writable: true }); return _o; }".into(),
+                "rt_remove" => "(_m, _k) => { if (!Object.hasOwn(_m, _k)) return _m; const _o = {}; for (const _ek of Object.keys(_m)) if (_ek !== _k) Object.defineProperty(_o, _ek, { value: _m[_ek], enumerable: true, configurable: true, writable: true }); return _o; }".into(),
+                "rt_fold" => "(_m, _init, _f) => { let _acc = _init; for (const _k of Object.keys(_m).sort(__cmpStr)) _acc = _f(_acc, _k, _m[_k]); return _acc; }".into(),
+                "rt_map_values" => "(_m, _f) => { const _o = {}; for (const _k of Object.keys(_m).sort(__cmpStr)) Object.defineProperty(_o, _k, { value: _f(_m[_k]), enumerable: true, configurable: true, writable: true }); return _o; }".into(),
+                "rt_filter" => "(_m, _f) => { const _o = {}; for (const _k of Object.keys(_m).sort(__cmpStr)) if (_f(_m[_k])) Object.defineProperty(_o, _k, { value: _m[_k], enumerable: true, configurable: true, writable: true }); return _o; }".into(),
+                _ => return Err(format!("telora-js: unknown Dict-backed Map native {name:?}")),
+            });
+        }
         Ok(match name {
             "order_kind" => "() => 1".into(),
             "compare" => "(_a, _b) => __mapCmpKey(_a, _b)".into(),

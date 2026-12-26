@@ -24,9 +24,10 @@ use std::value::{Value, ScalarValue};
 
 - `std/prelude`：基础类型、enum 成员与 property 定义。每个源码模块在名称解析时
   获得可遮蔽的 prelude fallback；这不是运行时导入。
-- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠、查找、O(1) 零拷贝 `slice`、`set` 与批量预分配 `init`；WasmGC 与 JS 后端均会对 `map`/`filter`/`fold`/`enumerate`/`init`/`any`/`all`/`find` 链自动融合成单循环。
+- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠、查找、O(1) 零拷贝 `slice`、`set` 与批量预分配 `init`；WasmGC 与 JS 后端均会对 `map`/`filter`/`fold`/`enumerate`/`init`/`any`/`all`/`find` 链自动融合成单循环（WasmGC 还会对链内 `Int`/`Bool` 自动拆箱），并在自尾递归循环内对线性使用的 `array::push` / `array::set` 执行就地 FBIP 优化。
 - `std/dict`：不可变 Dict 的读取、键值枚举、构造、合并、映射、过滤和折叠。
-- `std/map`：不可变有序 `Map(K, V)`（`Dict(V)` 为 `Map(String, V)` 的透明别名）。
+- `std/map`：不可变有序 `Map(K, V)`（`Dict(V)` 为 `Map(String, V)` 的透明别名）；WasmGC `insert`/`remove` 采用二分查找与 `array.copy`。
+- `std/set`：基于 `Map(T, Unit)` 的不可变有序集合 `Set(T)`（`empty` / `from_array` / `insert` / `remove` / `contains` / `length` / `is_empty` / `to_array` / `union` / `intersection` / `difference` / `is_subset` / `filter` / `fold`），支持固有方法调用。
 - `std/seq` / `std/sink`：不可变流水线组合与终结规约。
 - `std/pipeline`：惰性共享计算图与 `cache` 节点。
 - `std/option`：Option 的变换、默认值和状态判断。

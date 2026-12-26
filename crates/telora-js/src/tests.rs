@@ -2277,3 +2277,82 @@ pub def answer: Bool = {
     let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(got, serde_json::json!(true));
 }
+
+#[test]
+fn p2_js_sroa_set_and_array_set_fbip_parity_in_node() {
+    let source = r#"
+use std::array as array;
+use std::map as map;
+use std::set as set;
+
+type LoopState = struct { i: Int, sum: Int, even: Bool, tag: String };
+
+def run_sroa: Fn(LoopState) -> LoopState = fn(st) {
+    if st.i <= 0 {
+        st
+    } else {
+        run_sroa(st <~ {
+            i: st.i - 1,
+            sum: if st.even { st.sum + st.i } else { st.sum },
+            even: !st.even,
+        })
+    }
+};
+
+def run_sroa_lit: Fn(Int, LoopState) -> LoopState = fn(k, st) {
+    if k <= 0 { st } else { run_sroa_lit(k - 1, { i: k, sum: st.sum + k, even: !st.even, tag: st.tag }) }
+};
+
+def run_sroa_tup: Fn((Int, Int)) -> (Int, Int) = fn(p) {
+    if p.0 <= 0 { p } else { run_sroa_tup((p.0 - 1, p.1 + p.0)) }
+};
+
+def fill_set_match: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, xs) {
+    if i >= n {
+        xs
+    } else {
+        match array::set(xs, i, i * 2) {
+            Some(next) => fill_set_match(i + 1, n, next),
+            None => xs,
+        }
+    }
+};
+
+def fill_set_oob: Fn(Int, Array(Int)) -> Array(Int) = fn(i, xs) {
+    if let Some(next) = xs.set(i, 999) { next } else { xs }
+};
+
+pub def answer: Bool = {
+    let s1 = run_sroa({ i: 50000, sum: 0, even: True, tag: "ok" });
+    let r1 = s1.i == 0 && s1.sum == 625025000 && s1.even && s1.tag == "ok";
+    let s2 = run_sroa_lit(10, { i: 0, sum: 0, even: False, tag: "lit" });
+    let r2 = s2.i == 1 && s2.sum == 55 && s2.tag == "lit";
+    let t1 = run_sroa_tup((100, 0));
+    let r3 = t1 == (0, 5050);
+
+    let m = map::remove(map::insert(map::insert(map::empty@[Int, String](), 2, "b"), 1, "a"), 1);
+    let r4 = map::pairs(m) == [(2, "b")] && map::length(map::remove(m, 99)) == 1;
+
+    let sa = set::from_array([3, 1, 2, 1]);
+    let sb = sa.insert(4).remove(2);
+    let sc = set::from_array([3, 4, 5]);
+    let r5 = sb.to_array() == [1, 3, 4]
+        && sb.union(sc).to_array() == [1, 3, 4, 5]
+        && sb.intersection(sc).to_array() == [3, 4]
+        && sb.difference(sc).to_array() == [1]
+        && set::from_array([3, 4]).is_subset(sb);
+
+    let seed = [1, 2, 3, 4];
+    let updated = fill_set_match(0, 4, seed);
+    let r6 = seed == [1, 2, 3, 4] && updated == [0, 2, 4, 6]
+        && fill_set_oob(-1, seed) == [1, 2, 3, 4] && fill_set_oob(4, seed) == [1, 2, 3, 4];
+    let big_seed = array::init(20000, fn(_i) { 0 });
+    let big_out = fill_set_match(0, 20000, big_seed);
+    let r7 = array::get(big_seed, 19999) == Some(0) && array::get(big_out, 19999) == Some(39998);
+    r1 && r2 && r3 && r4 && r5 && r6 && r7
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}
