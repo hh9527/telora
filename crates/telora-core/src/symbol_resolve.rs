@@ -256,14 +256,18 @@ impl Pass<'_> {
             .find(|edge| edge.role == role)
             .map(|edge| edge.node)
     }
-    fn name(&self, node: HirId) -> String {
+    fn try_name(&self, node: HirId) -> Option<String> {
         let node = self.child(node, Role::Name).unwrap_or(node);
         match &self.mir.hir[node.index()].kind {
             HirKind::Name(name) | HirKind::PatternName(name) | HirKind::Variable(name) => {
-                name.clone()
+                Some(name.clone())
             }
+            HirKind::Splice | HirKind::SpliceSpread => None,
             _ => panic!("name-bearing HIR node"),
         }
+    }
+    fn name(&self, node: HirId) -> String {
+        self.try_name(node).expect("static name-bearing HIR node")
     }
     fn scope(&mut self, module: ModuleId, parent: Option<ScopeId>) -> ScopeId {
         let id = ScopeId(self.mir.scopes.len().try_into().expect("scope capacity"));
@@ -374,16 +378,18 @@ impl Pass<'_> {
             match kind {
                 BindingKind::Export => {}
                 kind => {
-                    self.declare(
-                        edge.node,
-                        if kind == BindingKind::Import {
-                            SymbolKind::Import
-                        } else {
-                            SymbolKind::Declaration(kind)
-                        },
-                        scope,
-                        (kind == BindingKind::Let).then_some(edge.node),
-                    );
+                    if self.try_name(edge.node).is_some() {
+                        self.declare(
+                            edge.node,
+                            if kind == BindingKind::Import {
+                                SymbolKind::Import
+                            } else {
+                                SymbolKind::Declaration(kind)
+                            },
+                            scope,
+                            (kind == BindingKind::Let).then_some(edge.node),
+                        );
+                    }
                 }
             }
         }
@@ -412,7 +418,9 @@ impl Pass<'_> {
                             Role::Parameter => SymbolKind::Parameter,
                             _ => continue,
                         };
-                        self.declare(edge.node, kind, nested, None);
+                        if self.try_name(edge.node).is_some() {
+                            self.declare(edge.node, kind, nested, None);
+                        }
                     }
                     nested
                 } else {

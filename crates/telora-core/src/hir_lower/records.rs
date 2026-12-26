@@ -6,10 +6,13 @@ impl Lower<'_> {
             HirKind::Dict,
             self.cst
                 .children(node)
-                .filter(|child| {
-                    matches!(self.rule(*child), Some(Rule::DictField | Rule::SpreadExpr))
+                .filter_map(|child| match self.rule(child) {
+                    Some(Rule::DictField | Rule::SpreadExpr) => {
+                        Some(Input::with(Role::Field, child, Mode::DictField))
+                    }
+                    Some(Rule::SpliceSpreadExpr) => Some(Input::expr(Role::Field, child)),
+                    _ => None,
                 })
-                .map(|node| Input::with(Role::Field, node, Mode::DictField))
                 .collect(),
         ))
     }
@@ -20,6 +23,31 @@ impl Lower<'_> {
                 HirKind::DictField,
                 vec![Input::expr(Role::Value, node)],
             ));
+        }
+        if self
+            .cst
+            .children(node)
+            .any(|child| self.rule(child) == Some(Rule::Decorator))
+        {
+            return Err(self.error(node,
+                "decorators are only supported on concrete nominal type declarations; Dict fields do not have property identity"));
+        }
+        if let Ok(key_splice) = self.child(node, Rule::SpliceExpr) {
+            let colon = self.token(node, Token::Colon);
+            if colon.is_some_and(|c| key_splice.0 < c.0) {
+                let c = colon.unwrap();
+                let value = self
+                    .expressions(node)
+                    .into_iter()
+                    .find(|child| child.0 > c.0);
+                return Ok(Shape::Node(
+                    HirKind::DictField,
+                    vec![
+                        Input::expr(Role::Name, key_splice),
+                        self.optional_expression(Role::Value, node, value),
+                    ],
+                ));
+            }
         }
         let key = self
             .cst
@@ -34,14 +62,6 @@ impl Lower<'_> {
         } else {
             self.text(key).into_owned()
         };
-        if self
-            .cst
-            .children(node)
-            .any(|child| self.rule(child) == Some(Rule::Decorator))
-        {
-            return Err(self.error(node,
-                "decorators are only supported on concrete nominal type declarations; Dict fields do not have property identity"));
-        }
         let mut inputs = vec![self.synthetic(Role::Name, key, HirKind::Name(name.clone()), vec![])];
         if let Some(colon) = self.token(node, Token::Colon) {
             let value = self

@@ -259,33 +259,299 @@ impl Emitter<'_> {
         self.quote_wrap_array(origin, arr_ty, arr, Some(total), 0)
     }
 
-    fn quote_named_expr_array(
+    fn quote_array_from_parts(
         &mut self,
         origin: HirId,
         arr_ty: TypeId,
-        entries: &[(String, u32)],
+        parts: &[(bool, u32)], // (is_spread, local_id)
     ) -> Result<u32, String> {
-        let pair_ty = self.mir.types[arr_ty.index()].arguments[0];
+        let view_w = self.types.wasm_type(arr_ty).ok_or("WasmGC: quote array missing view")?;
         let arr_w = self.types.layouts[arr_ty.index()]
             .backing_arr
-            .ok_or("WasmGC: quote entry array missing backing")?;
-        let mut pair_vals = Vec::with_capacity(entries.len());
-        for (name, val) in entries {
-            let str_v = self.emit_string_lit(origin, name.as_bytes())?;
-            pair_vals.push(self.build_struct_from_locals(origin, pair_ty, &[str_v, *val])?);
+            .ok_or("WasmGC: quote array missing backing")?;
+        let has_spread = parts.iter().any(|(is_spread, _)| *is_spread);
+        if !has_spread {
+            let arr = self.local(ref_concrete(true, arr_w));
+            for &(_, v) in parts {
+                self.push_local(v);
+            }
+            self.extend([
+                I::ArrayNewFixed {
+                    array_type_index: arr_w,
+                    array_size: parts.len() as u32,
+                },
+                I::LocalSet(arr),
+            ]);
+            return self.quote_wrap_array(origin, arr_ty, arr, None, parts.len() as i32);
+        }
+        let total = self.local(ValType::I32);
+        self.extend([I::I32Const(0), I::LocalSet(total)]);
+        for &(is_spread, v) in parts {
+            if is_spread {
+                self.push_local(v);
+                self.emit(I::StructGet {
+                    struct_type_index: view_w,
+                    field_index: 3,
+                });
+                self.push_local(v);
+                self.extend([
+                    I::StructGet {
+                        struct_type_index: view_w,
+                        field_index: 2,
+                    },
+                    I::I32Sub,
+                    I::LocalGet(total),
+                    I::I32Add,
+                    I::LocalSet(total),
+                ]);
+            } else {
+                self.extend([
+                    I::LocalGet(total),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(total),
+                ]);
+            }
         }
         let arr = self.local(ref_concrete(true, arr_w));
-        for pv in pair_vals {
-            self.push_local(pv);
-        }
         self.extend([
-            I::ArrayNewFixed {
-                array_type_index: arr_w,
-                array_size: entries.len() as u32,
-            },
+            I::LocalGet(total),
+            I::ArrayNewDefault(arr_w),
             I::LocalSet(arr),
         ]);
-        self.quote_wrap_array(origin, arr_ty, arr, None, entries.len() as i32)
+        let pos = self.local(ValType::I32);
+        self.extend([I::I32Const(0), I::LocalSet(pos)]);
+        for &(is_spread, v) in parts {
+            if is_spread {
+                let s_start = self.local(ValType::I32);
+                let s_len = self.local(ValType::I32);
+                self.push_local(v);
+                self.emit(I::StructGet {
+                    struct_type_index: view_w,
+                    field_index: 2,
+                });
+                self.emit(I::LocalSet(s_start));
+                self.push_local(v);
+                self.emit(I::StructGet {
+                    struct_type_index: view_w,
+                    field_index: 3,
+                });
+                self.extend([I::LocalGet(s_start), I::I32Sub, I::LocalSet(s_len)]);
+                self.push_local(arr);
+                self.emit(I::LocalGet(pos));
+                self.push_local(v);
+                self.emit(I::StructGet {
+                    struct_type_index: view_w,
+                    field_index: 1,
+                });
+                self.extend([
+                    I::LocalGet(s_start),
+                    I::LocalGet(s_len),
+                    I::ArrayCopy {
+                        array_type_index_dst: arr_w,
+                        array_type_index_src: arr_w,
+                    },
+                    I::LocalGet(pos),
+                    I::LocalGet(s_len),
+                    I::I32Add,
+                    I::LocalSet(pos),
+                ]);
+            } else {
+                self.push_local(arr);
+                self.emit(I::LocalGet(pos));
+                self.push_local(v);
+                self.extend([
+                    I::ArraySet(arr_w),
+                    I::LocalGet(pos),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(pos),
+                ]);
+            }
+        }
+        self.quote_wrap_array(origin, arr_ty, arr, Some(total), 0)
+    }
+
+    fn quote_named_expr_array_locals(
+        &mut self,
+        origin: HirId,
+        arr_ty: TypeId,
+        parts: &[(bool, u32, u32)], // (is_spread, key_or_arr_local, val_local_if_single)
+    ) -> Result<u32, String> {
+        let pair_ty = self.mir.types[arr_ty.index()].arguments[0];
+        let mut flat_parts = Vec::with_capacity(parts.len());
+        for &(is_spread, a, b) in parts {
+            if is_spread {
+                flat_parts.push((true, a));
+            } else {
+                let pv = self.build_struct_from_locals(origin, pair_ty, &[a, b])?;
+                flat_parts.push((false, pv));
+            }
+        }
+        self.quote_array_from_parts(origin, arr_ty, &flat_parts)
+    }
+
+    fn quote_key_local(&mut self, origin: HirId, name_node: HirId) -> Result<u32, String> {
+        match &self.mir.hir[name_node.index()].kind {
+            HirKind::Name(s) => self.emit_string_lit(origin, s.as_bytes()),
+            HirKind::Splice => {
+                let val_node = child(self.mir, name_node, Role::Value)?;
+                self.expression(val_node)
+            }
+            other => Err(format!("WasmGC: quote missing name/splice: {other:?}")),
+        }
+    }
+
+    fn quote_type_ref_array(
+        &mut self,
+        origin: HirId,
+        type_ref_ty: TypeId,
+        arr_ty: TypeId,
+        items: &[HirId],
+    ) -> Result<u32, String> {
+        let mut parts = Vec::with_capacity(items.len());
+        for &item in items {
+            let v = self.emit_quoted_type_ref(origin, type_ref_ty, item)?;
+            parts.push((false, v));
+        }
+        self.quote_array_from_parts(origin, arr_ty, &parts)
+    }
+
+    fn emit_quoted_type_ref(
+        &mut self,
+        origin: HirId,
+        type_ref_ty: TypeId,
+        node: HirId,
+    ) -> Result<u32, String> {
+        match &self.mir.hir[node.index()].kind {
+            HirKind::TypeSyntax => {
+                let op = child(self.mir, node, Role::Operand)?;
+                self.emit_quoted_type_ref(origin, type_ref_ty, op)
+            }
+            HirKind::Splice => {
+                let val_node = child(self.mir, node, Role::Value)?;
+                self.expression(val_node)
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Unit) => {
+                let (vidx, _) = self.quote_variant_info(type_ref_ty, "Unit")?;
+                self.enum_value(origin, type_ref_ty, vidx, None)
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Tuple) => {
+                let items: Vec<_> = self.mir.hir[node.index()]
+                    .children
+                    .iter()
+                    .filter(|e| e.role == Role::Argument)
+                    .map(|e| e.node)
+                    .collect();
+                let (vidx, pty) = self.quote_variant_info(type_ref_ty, "Tuple")?;
+                let arr = self.quote_type_ref_array(origin, type_ref_ty, pty.unwrap(), &items)?;
+                self.enum_value(origin, type_ref_ty, vidx, Some(arr))
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Function) => {
+                let args: Vec<_> = self.mir.hir[node.index()]
+                    .children
+                    .iter()
+                    .filter(|e| e.role == Role::Argument)
+                    .map(|e| e.node)
+                    .collect();
+                let (ret_node, param_nodes) = args
+                    .split_last()
+                    .ok_or("WasmGC: quote Fn type missing return type")?;
+                let (vidx, pty) = self.quote_variant_info(type_ref_ty, "Fn")?;
+                let tuple_ty = pty.unwrap();
+                let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
+                let params_arr =
+                    self.quote_type_ref_array(origin, type_ref_ty, parts[0], param_nodes)?;
+                let ret_val = self.emit_quoted_type_ref(origin, type_ref_ty, *ret_node)?;
+                let tup = self.build_struct_from_locals(origin, tuple_ty, &[params_arr, ret_val])?;
+                self.enum_value(origin, type_ref_ty, vidx, Some(tup))
+            }
+            HirKind::Variable(name) => {
+                if let Some(prim) = match name.as_str() {
+                    "Int" | "Float" | "String" | "Bool" | "Bytes" | "Unit" | "Never" | "Value" => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                } {
+                    let (vidx, _) = self.quote_variant_info(type_ref_ty, prim)?;
+                    return self.enum_value(origin, type_ref_ty, vidx, None);
+                }
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(node) {
+                    let (vidx, pty) = self.quote_variant_info(type_ref_ty, "Named")?;
+                    let tuple_ty = pty.unwrap();
+                    let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
+                    let sym_val = self.quote_sym_value(origin, parts[0], &module, &sym_name)?;
+                    let empty_args = self.quote_empty_array(origin, parts[1])?;
+                    let tup =
+                        self.build_struct_from_locals(origin, tuple_ty, &[sym_val, empty_args])?;
+                    return self.enum_value(origin, type_ref_ty, vidx, Some(tup));
+                }
+                let (vidx, _) = self.quote_variant_info(type_ref_ty, "Param")?;
+                let p = self.emit_string_lit(origin, name.as_bytes())?;
+                self.enum_value(origin, type_ref_ty, vidx, Some(p))
+            }
+            HirKind::Field | HirKind::StaticPath(_) => {
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(node) {
+                    let (vidx, pty) = self.quote_variant_info(type_ref_ty, "Named")?;
+                    let tuple_ty = pty.unwrap();
+                    let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
+                    let sym_val = self.quote_sym_value(origin, parts[0], &module, &sym_name)?;
+                    let empty_args = self.quote_empty_array(origin, parts[1])?;
+                    let tup =
+                        self.build_struct_from_locals(origin, tuple_ty, &[sym_val, empty_args])?;
+                    return self.enum_value(origin, type_ref_ty, vidx, Some(tup));
+                }
+                Err(format!(
+                    "WasmGC: unresolved type path inside `quote!`: {:?}",
+                    self.mir.hir[node.index()].kind
+                ))
+            }
+            HirKind::Call => {
+                let callee = child(self.mir, node, Role::Callee)?;
+                let args: Vec<_> = self.mir.hir[node.index()]
+                    .children
+                    .iter()
+                    .filter(|e| e.role == Role::Argument)
+                    .map(|e| e.node)
+                    .collect();
+                if let HirKind::Variable(name) = &self.mir.hir[callee.index()].kind {
+                    match (name.as_str(), args.as_slice()) {
+                        ("Array" | "Option" | "Dict", [inner]) => {
+                            let (vidx, _) = self.quote_variant_info(type_ref_ty, name)?;
+                            let inner_v = self.emit_quoted_type_ref(origin, type_ref_ty, *inner)?;
+                            return self.enum_value(origin, type_ref_ty, vidx, Some(inner_v));
+                        }
+                        ("Result" | "Map", [a, b]) => {
+                            let (vidx, pty) = self.quote_variant_info(type_ref_ty, name)?;
+                            let tuple_ty = pty.unwrap();
+                            let a_v = self.emit_quoted_type_ref(origin, type_ref_ty, *a)?;
+                            let b_v = self.emit_quoted_type_ref(origin, type_ref_ty, *b)?;
+                            let tup = self.build_struct_from_locals(origin, tuple_ty, &[a_v, b_v])?;
+                            return self.enum_value(origin, type_ref_ty, vidx, Some(tup));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(callee) {
+                    let (vidx, pty) = self.quote_variant_info(type_ref_ty, "Named")?;
+                    let tuple_ty = pty.unwrap();
+                    let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
+                    let sym_val = self.quote_sym_value(origin, parts[0], &module, &sym_name)?;
+                    let args_arr =
+                        self.quote_type_ref_array(origin, type_ref_ty, parts[1], &args)?;
+                    let tup =
+                        self.build_struct_from_locals(origin, tuple_ty, &[sym_val, args_arr])?;
+                    return self.enum_value(origin, type_ref_ty, vidx, Some(tup));
+                }
+                Err(format!(
+                    "WasmGC: unsupported type call inside `quote!`: {:?}",
+                    self.mir.hir[callee.index()].kind
+                ))
+            }
+            other => Err(format!(
+                "WasmGC: unsupported type syntax inside `quote!`: {other:?}"
+            )),
+        }
     }
 
     fn quote_pattern_ctor_name(&self, node: HirId) -> Result<String, String> {
@@ -573,25 +839,29 @@ impl Emitter<'_> {
                 self.enum_value(origin, expr_ty, vidx, Some(tup))
             }
             HirKind::Closure => {
-                let params: Vec<String> = self.mir.hir[node.index()]
+                let param_edges: Vec<_> = self.mir.hir[node.index()]
                     .children
                     .iter()
                     .filter(|e| e.role == Role::Parameter)
-                    .filter_map(|e| {
-                        let name_node = child(self.mir, e.node, Role::Name).ok()?;
-                        match &self.mir.hir[name_node.index()].kind {
-                            HirKind::Name(s) => Some(s.clone()),
-                            _ => None,
-                        }
-                    })
+                    .map(|e| e.node)
                     .collect();
+                let mut param_parts = Vec::with_capacity(param_edges.len());
+                for p in param_edges {
+                    if matches!(self.mir.hir[p.index()].kind, HirKind::SpliceSpread) {
+                        let val_node = child(self.mir, p, Role::Value)?;
+                        let arr_v = self.expression(val_node)?;
+                        param_parts.push((true, arr_v));
+                    } else if let Ok(name_node) = child(self.mir, p, Role::Name) {
+                        let s_v = self.quote_key_local(origin, name_node)?;
+                        param_parts.push((false, s_v));
+                    }
+                }
                 let body = child(self.mir, node, Role::Body)?;
                 let body_val = self.emit_quoted(origin, expr_ty, body)?;
                 let (vidx, pty) = self.quote_variant_info(expr_ty, "Lambda")?;
                 let tuple_ty = pty.unwrap();
                 let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
-                let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-                let params_arr = self.quote_string_array(origin, parts[0], &param_refs)?;
+                let params_arr = self.quote_array_from_parts(origin, parts[0], &param_parts)?;
                 let tup = self.build_struct_from_locals(origin, tuple_ty, &[params_arr, body_val])?;
                 self.enum_value(origin, expr_ty, vidx, Some(tup))
             }
@@ -609,18 +879,16 @@ impl Emitter<'_> {
                 let mut pairs = Vec::with_capacity(bindings.len());
                 for b in bindings {
                     let name_node = child(self.mir, b, Role::Name)?;
-                    let HirKind::Name(bname) = &self.mir.hir[name_node.index()].kind else {
-                        return Err("WasmGC: quote let missing name".into());
-                    };
+                    let key_local = self.quote_key_local(origin, name_node)?;
                     let val_node = child(self.mir, b, Role::Value)?;
                     let val_expr = self.emit_quoted(origin, expr_ty, val_node)?;
-                    pairs.push((bname.clone(), val_expr));
+                    pairs.push((false, key_local, val_expr));
                 }
                 let tail = self.emit_quoted(origin, expr_ty, result)?;
                 let (vidx, pty) = self.quote_variant_info(expr_ty, "Block")?;
                 let tuple_ty = pty.unwrap();
                 let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
-                let arr_val = self.quote_named_expr_array(origin, parts[0], &pairs)?;
+                let arr_val = self.quote_named_expr_array_locals(origin, parts[0], &pairs)?;
                 let tup = self.build_struct_from_locals(origin, tuple_ty, &[arr_val, tail])?;
                 self.enum_value(origin, expr_ty, vidx, Some(tup))
             }
@@ -630,17 +898,38 @@ impl Emitter<'_> {
                     if edge.role != Role::Field {
                         continue;
                     }
-                    let name_node = child(self.mir, edge.node, Role::Name)?;
-                    let HirKind::Name(fname) = &self.mir.hir[name_node.index()].kind else {
-                        return Err("WasmGC: quote dict field missing name".into());
-                    };
-                    let val_node = child(self.mir, edge.node, Role::Value)?;
-                    let val_expr = self.emit_quoted(origin, expr_ty, val_node)?;
-                    fields.push((fname.clone(), val_expr));
+                    if matches!(self.mir.hir[edge.node.index()].kind, HirKind::SpliceSpread) {
+                        let val_node = child(self.mir, edge.node, Role::Value)?;
+                        let spread_v = self.expression(val_node)?;
+                        fields.push((true, spread_v, 0));
+                    } else {
+                        let name_node = child(self.mir, edge.node, Role::Name)?;
+                        let key_local = self.quote_key_local(origin, name_node)?;
+                        let val_node = child(self.mir, edge.node, Role::Value)?;
+                        let val_expr = self.emit_quoted(origin, expr_ty, val_node)?;
+                        fields.push((false, key_local, val_expr));
+                    }
                 }
                 let (vidx, pty) = self.quote_variant_info(expr_ty, "DictLit")?;
-                let arr_val = self.quote_named_expr_array(origin, pty.unwrap(), &fields)?;
+                let arr_val = self.quote_named_expr_array_locals(origin, pty.unwrap(), &fields)?;
                 self.enum_value(origin, expr_ty, vidx, Some(arr_val))
+            }
+            HirKind::Propagate => {
+                let operand_node = child(self.mir, node, Role::Operand)?;
+                let operand_val = self.emit_quoted(origin, expr_ty, operand_node)?;
+                let (vidx, _) = self.quote_variant_info(expr_ty, "Try")?;
+                self.enum_value(origin, expr_ty, vidx, Some(operand_val))
+            }
+            HirKind::TypeAscription => {
+                let val_node = child(self.mir, node, Role::Value)?;
+                let target_node = child(self.mir, node, Role::Target)?;
+                let val_expr = self.emit_quoted(origin, expr_ty, val_node)?;
+                let (vidx, pty) = self.quote_variant_info(expr_ty, "TypeAscription")?;
+                let tuple_ty = pty.unwrap();
+                let parts = self.types.layouts[tuple_ty.index()].field_types.clone();
+                let ty_val = self.emit_quoted_type_ref(origin, parts[1], target_node)?;
+                let tup = self.build_struct_from_locals(origin, tuple_ty, &[val_expr, ty_val])?;
+                self.enum_value(origin, expr_ty, vidx, Some(tup))
             }
             HirKind::Unary(op) => {
                 let op_str = unary_op_text(*op);

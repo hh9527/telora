@@ -657,6 +657,36 @@ impl Solver<'_> {
                 let ty = self.structure(constructor, raw);
                 self.assign(node, TypeConstructor::Meta, vec![ty]);
             }
+            HirKind::TypeOperation(TypeOperation::Record) => {
+                let names = self.children(node, Role::Name);
+                let args = self.children(node, Role::Argument);
+                let mut fields = Vec::with_capacity(args.len());
+                for (name_node, arg_node) in names.into_iter().zip(args) {
+                    let HirKind::Name(fname) = &self.mir.hir[name_node.index()].kind else {
+                        continue;
+                    };
+                    let fname = fname.clone();
+                    let slot = self.fresh();
+                    self.assign(arg_node, TypeConstructor::Meta, vec![slot]);
+                    fields.push((fname, slot));
+                }
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
+                for pair in fields.windows(2) {
+                    if pair[0].0 == pair[1].0 {
+                        self.mir.diagnostics.push(Diagnostic::error(
+                            format!("duplicate field `{}` in anonymous Record type", pair[0].0),
+                            self.mir.hir[node.index()].location,
+                        ));
+                        self.mir.required_types[node.index()] = false;
+                        return;
+                    }
+                }
+                let field_names = fields.iter().map(|(name, _)| name.clone()).collect();
+                let field_slots = fields.into_iter().map(|(_, slot)| slot).collect();
+                let ty = self.structure(TypeConstructor::Record(field_names), field_slots);
+                self.computed_record_slots.push(ty);
+                self.assign(node, TypeConstructor::Meta, vec![ty]);
+            }
             HirKind::TypeSyntax => {
                 let operand = self.child(node, Role::Operand).unwrap();
                 self.same(node, operand.ty());
@@ -888,8 +918,17 @@ impl Solver<'_> {
                 self.same(node, self.child(node, Role::Operand).unwrap().ty());
             }
             HirKind::Dict => {
-                if self
-                    .children(node, Role::Field)
+                let field_nodes = self.children(node, Role::Field);
+                if field_nodes.iter().any(|&field| {
+                    matches!(self.mir.hir[field.index()].kind, HirKind::SpliceSpread)
+                        || self
+                            .child(field, Role::Name)
+                            .is_some_and(|n| !matches!(self.mir.hir[n.index()].kind, HirKind::Name(_)))
+                }) {
+                    self.mir.required_types[node.index()] = false;
+                    return;
+                }
+                if field_nodes
                     .iter()
                     .any(|&field| self.child(field, Role::Name).is_none())
                 {
@@ -897,7 +936,7 @@ impl Solver<'_> {
                     return;
                 }
                 let mut fields = vec![];
-                for field in self.children(node, Role::Field) {
+                for field in field_nodes {
                     let (Some(name), Some(value)) = (
                         self.child(field, Role::Name),
                         self.child(field, Role::Value),
@@ -905,7 +944,7 @@ impl Solver<'_> {
                         return;
                     };
                     let HirKind::Name(name) = &self.mir.hir[name.index()].kind else {
-                        unreachable!()
+                        return;
                     };
                     fields.push((name.clone(), value.ty()));
                 }

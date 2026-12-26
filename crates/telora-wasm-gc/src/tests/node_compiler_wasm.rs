@@ -540,3 +540,369 @@ console.log(JSON.stringify({
     );
     assert!(stdout.contains("node_compiler_wasm_e2e_ok"));
 }
+
+#[test]
+fn meta_module_js_sourcemap_and_dual_side_runtime_blame() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let compiler_wasm =
+        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
+    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    assert!(
+        compiler_wasm.exists(),
+        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-compiler-wasm",
+        compiler_wasm.display()
+    );
+
+    let dsl_source = "let rec = { price: -5 }\nlet ratio = 10 / 0\nfail!(\"invalid price\", rec)\n";
+    let line1_start = 0;
+    let line1_end = dsl_source.find('\n').unwrap() as i64;
+    let line2_start = line1_end + 1;
+    let line2_end = dsl_source[line2_start as usize..]
+        .find('\n')
+        .map(|i| line2_start + i as i64)
+        .unwrap();
+    let line3_start = line2_end + 1;
+    let line3_end = dsl_source.trim_end().len() as i64;
+
+    let meta_div = serde_json::json!({
+        "defs": [{
+            "name": "answer",
+            "is_pub": true,
+            "ty": { "Fn": [["Int"], "Int"] },
+            "body": {
+                "Lambda": [
+                    ["d"],
+                    {
+                        "Spanned": [
+                            { "source": "pricing.dari", "start": line2_start, "end": line2_end },
+                            { "Binary": ["/", { "LitInt": 10 }, { "Var": "d" }] }
+                        ]
+                    }
+                ]
+            }
+        }]
+    });
+    let meta_blame = serde_json::json!({
+        "defs": [{
+            "name": "answer",
+            "is_pub": true,
+            "ty": "Int",
+            "body": {
+                "Let": [
+                    "rec",
+                    {
+                        "Spanned": [
+                            { "source": "pricing.dari", "start": line1_start, "end": line1_end },
+                            {
+                                "TypeAscription": [
+                                    { "DictLit": [["price", { "LitInt": -5 }]] },
+                                    { "Record": [["price", "Int"]] }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "Spanned": [
+                            { "source": "pricing.dari", "start": line3_start, "end": line3_end },
+                            { "Fail": ["invalid price", [{ "Var": "rec" }]] }
+                        ]
+                    }
+                ]
+            }
+        }]
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "telora-meta-js-prov-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = serde_json::json!({
+        "compiler": compiler_wasm.to_string_lossy(),
+        "host": host_wasm.to_string_lossy(),
+        "driver": driver_mjs.to_string_lossy(),
+        "dir": dir.to_string_lossy(),
+        "dsl_source": dsl_source,
+        "meta_div": meta_div,
+        "meta_blame": meta_blame,
+    });
+    let script = format!(
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
+import {{ createTeloraNodeCompiler }} from {driver_url:?};
+const cfg = {cfg};
+const c = createTeloraNodeCompiler({{
+  compilerWasm: fs.readFileSync(cfg.compiler),
+  hostWasm: fs.readFileSync(cfg.host),
+}});
+
+const divRes = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_div,
+  export: "answer",
+  source_map: "inline",
+  provenance: true,
+}});
+if (!divRes.ok) throw new Error("div compile failed: " + JSON.stringify(divRes));
+const divMap = JSON.parse(divRes.source_map);
+if (!divMap.sources.includes("pricing.dari")) {{
+  throw new Error("missing pricing.dari in source map sources: " + JSON.stringify(divMap.sources));
+}}
+if (!divMap.sourcesContent.some((s) => s.includes("10 / 0"))) {{
+  throw new Error("missing DSL content in source map");
+}}
+const divExec = await c.runJsDetailed(divRes.js, "answer", {{ args: [0] }});
+if (divExec.ok) throw new Error("expected div-by-zero error");
+if (divExec.loc?.source !== "pricing.dari" || divExec.loc?.line !== 2) {{
+  throw new Error("bad div loc: " + JSON.stringify(divExec));
+}}
+
+// Also verify Node --enable-source-maps stack frame mapping from a file-backed inline mjs.
+const mjsPath = path.join(cfg.dir, "div.mjs");
+fs.writeFileSync(mjsPath, divRes.js);
+const fileMod = await import(pathToFileURL(mjsPath).href);
+let fileStack = "";
+try {{ fileMod.createModule({{}}).answer(0); }} catch (e) {{ fileStack = String(e.stack || ""); }}
+
+const blameRes = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_source_name: "pricing.dari",
+  dsl_source: cfg.dsl_source,
+  meta_module: cfg.meta_blame,
+  export: "answer",
+  source_map: "inline",
+  provenance: true,
+}});
+if (!blameRes.ok) throw new Error("blame compile failed: " + JSON.stringify(blameRes));
+const blameExec = await c.runJsDetailed(blameRes.js, "answer");
+if (blameExec.ok) throw new Error("expected blame error");
+if (blameExec.error !== "invalid price") {{
+  throw new Error("unexpected blame error: " + JSON.stringify(blameExec));
+}}
+if (blameExec.locs.length !== 2) {{
+  throw new Error("expected 2 dual-side locs: " + JSON.stringify(blameExec));
+}}
+if (blameExec.locs[0].source !== "pricing.dari" || blameExec.locs[0].line !== 3) {{
+  throw new Error("bad primary blame loc: " + JSON.stringify(blameExec.locs));
+}}
+if (blameExec.locs[1].source !== "pricing.dari" || blameExec.locs[1].line !== 1) {{
+  throw new Error("bad subject blame loc: " + JSON.stringify(blameExec.locs));
+}}
+console.log(JSON.stringify({{ ok: true, fileStack, divLoc: divExec.loc, blameLocs: blameExec.locs }}));
+"#,
+        driver_url = format!("file://{}", driver_mjs.display()),
+        cfg = serde_json::to_string(&cfg).unwrap(),
+    );
+    let output = Command::new("node")
+        .args(["--enable-source-maps", "--input-type=module", "-e", &script])
+        .output()
+        .expect("spawn node");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "meta_module_js_sourcemap_and_dual_side_runtime_blame failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("parse JSON");
+    assert!(
+        parsed["fileStack"]
+            .as_str()
+            .unwrap()
+            .contains("pricing.dari:2:"),
+        "expected pricing.dari:2: in Node stack trace, got:\n{}",
+        parsed["fileStack"]
+    );
+}
+
+#[test]
+fn check_meta_module_multi_file_dsl_sources_and_lsp_diagnostics() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let compiler_wasm =
+        repo_root.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
+    let host_wasm = repo_root.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
+    let driver_mjs = repo_root.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    assert!(
+        compiler_wasm.exists(),
+        "missing {}; run cargo build --release --target wasm32-unknown-unknown -p telora-compiler-wasm",
+        compiler_wasm.display()
+    );
+
+    let schema_src = "// 价格定义\nlet rec = { price: -5 }\n";
+    let schema_l2_start = schema_src.find("let rec").unwrap() as i64;
+    let schema_l2_end = schema_src.trim_end().len() as i64;
+
+    // UTF-8 prefix: "// 中文 😀 " -> LSP UTF-16 chars: 3 ("// ") + 2 ("中文") + 1 (" ") + 2 ("😀") + 1 (" ") = 9!
+    let query_prefix = "// 中文 😀 ";
+    let query_err_src = format!("{query_prefix}\"oops\"\n");
+    let oops_start = query_prefix.len() as i64;
+    let oops_end = oops_start + 6;
+    let expected_utf16_start = query_prefix.encode_utf16().count() as u32;
+    let expected_utf16_end = expected_utf16_start + 6;
+
+    let query_ok_src = "check(rec)\n";
+    let q_ok_end = query_ok_src.trim_end().len() as i64;
+
+    let valid_meta = serde_json::json!({
+        "defs": [{
+            "name": "answer",
+            "is_pub": true,
+            "ty": "Int",
+            "body": {
+                "Let": [
+                    "rec",
+                    {
+                        "Spanned": [
+                            { "source": "schema.dari", "start": schema_l2_start, "end": schema_l2_end },
+                            {
+                                "TypeAscription": [
+                                    { "DictLit": [["price", { "LitInt": -5 }]] },
+                                    { "Record": [["price", "Int"]] }
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "Spanned": [
+                            { "source": "query.dari", "start": 0, "end": q_ok_end },
+                            { "Fail": ["bad price", [{ "Var": "rec" }]] }
+                        ]
+                    }
+                ]
+            }
+        }]
+    });
+    let invalid_meta = serde_json::json!({
+        "defs": [{
+            "name": "answer",
+            "is_pub": true,
+            "ty": "Int",
+            "body": {
+                "Spanned": [
+                    { "source": "query.dari", "start": oops_start, "end": oops_end },
+                    { "LitString": "oops" }
+                ]
+            }
+        }]
+    });
+
+    let cfg = serde_json::json!({
+        "compiler": compiler_wasm.to_string_lossy(),
+        "host": host_wasm.to_string_lossy(),
+        "valid_sources": { "schema.dari": schema_src, "query.dari": query_ok_src },
+        "invalid_sources": { "schema.dari": schema_src, "query.dari": query_err_src },
+        "valid_meta": valid_meta,
+        "invalid_meta": invalid_meta,
+        "expected_utf16_start": expected_utf16_start,
+        "expected_utf16_end": expected_utf16_end,
+    });
+    let script = format!(
+        r#"
+import fs from "node:fs";
+import {{ createTeloraNodeCompiler }} from {driver_url:?};
+const cfg = {cfg};
+const c = createTeloraNodeCompiler({{
+  compilerWasm: fs.readFileSync(cfg.compiler),
+  hostWasm: fs.readFileSync(cfg.host),
+}});
+
+// 1. Pure checkMetaModule on valid multi-file MetaModule returns export signatures.
+const okCheck = c.checkMetaModule({{
+  root_module: "pricing",
+  dsl_sources: cfg.valid_sources,
+  meta_module: cfg.valid_meta,
+}});
+if (!okCheck.ok) throw new Error("okCheck failed: " + JSON.stringify(okCheck));
+const ansExp = okCheck.exports.find((e) => e.name === "answer");
+if (!ansExp || ansExp.kind !== "def" || ansExp.signature !== "Int") {{
+  throw new Error("unexpected checkMetaModule exports: " + JSON.stringify(okCheck.exports));
+}}
+
+// 2. Pure checkMetaModule on invalid multi-file MetaModule reports exact LSP UTF-16 range.
+const badCheck = c.checkMetaModule({{
+  root_module: "pricing",
+  dsl_sources: cfg.invalid_sources,
+  meta_module: cfg.invalid_meta,
+}});
+if (badCheck.ok) throw new Error("expected badCheck failure");
+const loc0 = badCheck.diagnostics[0]?.locs?.[0];
+if (!loc0 || loc0.source !== "query.dari") {{
+  throw new Error("expected query.dari loc: " + JSON.stringify(badCheck));
+}}
+if (loc0.line !== 1 || loc0.end_line !== 1 || loc0.lsp_start_line !== 0 || loc0.lsp_end_line !== 0) {{
+  throw new Error("unexpected line/end_line: " + JSON.stringify(loc0));
+}}
+if (loc0.lsp_start_char !== cfg.expected_utf16_start || loc0.lsp_end_char !== cfg.expected_utf16_end) {{
+  throw new Error(`expected utf16 range ${{cfg.expected_utf16_start}}..${{cfg.expected_utf16_end}}, got ` + JSON.stringify(loc0));
+}}
+
+// 3. checkTelora on valid and invalid source.
+const tOk = c.checkTelora({{ root_module: "app", source: "pub def answer: Int = 42;" }});
+if (!tOk.ok || tOk.exports.find((e) => e.name === "answer")?.signature !== "Int") {{
+  throw new Error("checkTelora valid failed: " + JSON.stringify(tOk));
+}}
+const tBad = c.checkTelora({{ root_module: "app", source: "pub def answer: Int = \"x\";" }});
+if (tBad.ok || !tBad.diagnostics.length) {{
+  throw new Error("checkTelora invalid should fail: " + JSON.stringify(tBad));
+}}
+
+// 4. Cross-file compileMetaModuleToJs + source_map + runJsDetailed dual-side blame.
+const jsRes = c.compileMetaModuleToJs({{
+  root_module: "pricing",
+  dsl_sources: cfg.valid_sources,
+  meta_module: cfg.valid_meta,
+  export: "answer",
+  source_map: "inline",
+  provenance: true,
+}});
+if (!jsRes.ok) throw new Error("cross-file compile failed: " + JSON.stringify(jsRes));
+const map = JSON.parse(jsRes.source_map);
+if (!map.sources.includes("schema.dari") || !map.sources.includes("query.dari")) {{
+  throw new Error("source_map missing DSL files: " + JSON.stringify(map.sources));
+}}
+const runRes = await c.runJsDetailed(jsRes.js, "answer");
+if (runRes.ok || runRes.locs.length !== 2) {{
+  throw new Error("expected 2 cross-file locs: " + JSON.stringify(runRes));
+}}
+if (runRes.locs[0].source !== "query.dari" || runRes.locs[0].line !== 1) {{
+  throw new Error("bad primary cross-file loc: " + JSON.stringify(runRes.locs));
+}}
+if (runRes.locs[1].source !== "schema.dari" || runRes.locs[1].line !== 2) {{
+  throw new Error("bad subject cross-file loc: " + JSON.stringify(runRes.locs));
+}}
+console.log("check_multi_file_ok");
+"#,
+        driver_url = format!("file://{}", driver_mjs.display()),
+        cfg = serde_json::to_string(&cfg).unwrap(),
+    );
+    let output = Command::new("node")
+        .args(["--input-type=module", "-e", &script])
+        .output()
+        .expect("spawn node");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "check_meta_module_multi_file_dsl_sources_and_lsp_diagnostics failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("check_multi_file_ok"));
+}

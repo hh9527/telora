@@ -2,7 +2,7 @@
 //! Built directly on `crate::lexer_rt::DfaTable` and `crate::parser_rt::ParserTable`:
 //! zero callbacks, zero host bridge, zero runtime table compilation, arena-backed nodes.
 use crate::lexer_rt::DfaTable;
-use crate::parser_rt::{self, EV_FINISH, EV_START, ParserTable};
+use crate::parser_rt::{self, EV_FIELD_ENTER, EV_FIELD_EXIT, EV_FINISH, EV_START, ParserTable};
 use std::fmt::Write;
 use std::marker::PhantomData;
 
@@ -67,6 +67,14 @@ pub trait SyntaxSchema: Copy + 'static {
     fn node_name(node: Self::Node) -> &'static str;
 
     fn mode_to_u8(mode: Self::Mode) -> u8;
+
+    fn error_node() -> Option<Self::Node> {
+        None
+    }
+
+    fn field_name(_id: u16) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Zero-overhead typed view over a `CstNodeRef`.
@@ -128,6 +136,7 @@ struct NodeData<S: SyntaxSchema> {
     end: u32,
     children_start: u32,
     children_end: u32,
+    fields_start: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,12 +155,15 @@ pub struct CstTree<S: SyntaxSchema> {
     root: u32,
     nodes: Vec<NodeData<S>>,
     children: Vec<ElementData>,
+    child_fields: Vec<u16>,
     tokens: Vec<TokenData<S>>,
     dynamic_texts: Vec<String>,
     trivia_flags: Vec<u8>,
     errors: Vec<ParseError<S>>,
     _schema: PhantomData<S>,
 }
+
+const NO_FIELDS: u32 = u32::MAX;
 
 impl<S: SyntaxSchema> CstTree<S> {
     pub fn from_parse_output(
@@ -186,9 +198,20 @@ impl<S: SyntaxSchema> CstTree<S> {
 
         let mut nodes: Vec<NodeData<S>> = Vec::new();
         let mut node_children: Vec<Vec<ElementData>> = Vec::new();
+        let mut node_child_fields: Vec<Vec<u16>> = Vec::new();
+        let mut node_has_fields: Vec<bool> = Vec::new();
+        let mut node_my_field: Vec<u16> = Vec::new();
         let mut stack: Vec<u32> = Vec::new();
+        let mut field_stack: Vec<(usize, u16)> = Vec::new();
         let mut cur_off = 0u32;
         let mut root_opt: Option<u32> = None;
+
+        let active_field = |fs: &[(usize, u16)], depth: usize| -> u16 {
+            fs.iter()
+                .rev()
+                .find(|&&(d, _)| d == depth)
+                .map_or(0, |&(_, fid)| fid)
+        };
 
         for (ek, payload) in out.events {
             if ek == EV_START {
@@ -197,6 +220,7 @@ impl<S: SyntaxSchema> CstTree<S> {
                 let kind = S::node_from_u16(nid_u16)
                     .ok_or_else(|| format!("CST: unknown node kind id {nid_u16}"))?;
                 let parent = stack.last().copied();
+                let my_fid = active_field(&field_stack, stack.len());
                 let idx = nodes.len() as u32;
                 nodes.push(NodeData {
                     kind,
@@ -205,14 +229,30 @@ impl<S: SyntaxSchema> CstTree<S> {
                     end: cur_off,
                     children_start: 0,
                     children_end: 0,
+                    fields_start: NO_FIELDS,
                 });
                 node_children.push(Vec::new());
+                node_child_fields.push(Vec::new());
+                node_has_fields.push(false);
+                node_my_field.push(my_fid);
                 if let Some(p) = parent {
                     node_children[p as usize].push(ElementData::Node(idx));
+                    node_child_fields[p as usize].push(my_fid);
+                    if my_fid != 0 {
+                        node_has_fields[p as usize] = true;
+                    }
                 } else if root_opt.is_none() {
                     root_opt = Some(idx);
                 }
                 stack.push(idx);
+            } else if ek == EV_FIELD_ENTER {
+                let fid_u16 = u16::try_from(payload)
+                    .map_err(|_| format!("CST: field id overflow {payload}"))?;
+                field_stack.push((stack.len(), fid_u16));
+            } else if ek == EV_FIELD_EXIT {
+                if let Some(pos) = field_stack.iter().rposition(|&(d, _)| d == stack.len()) {
+                    field_stack.remove(pos);
+                }
             } else if ek == EV_FINISH {
                 if let Some(idx) = stack.pop() {
                     let cs = &node_children[idx as usize];
@@ -235,11 +275,22 @@ impl<S: SyntaxSchema> CstTree<S> {
                 }
             } else {
                 let tidx = payload;
+                let mut is_tr = false;
                 if let Some(tk) = tokens.get(tidx as usize) {
                     cur_off = tk.end;
+                    is_tr = trivia_flags.get(tk.kind_id as usize).copied().unwrap_or(0) != 0;
                 }
                 if let Some(&top) = stack.last() {
+                    let tfid = if is_tr {
+                        0
+                    } else {
+                        active_field(&field_stack, stack.len())
+                    };
                     node_children[top as usize].push(ElementData::Token(tidx));
+                    node_child_fields[top as usize].push(tfid);
+                    if tfid != 0 {
+                        node_has_fields[top as usize] = true;
+                    }
                 }
             }
         }
@@ -256,8 +307,12 @@ impl<S: SyntaxSchema> CstTree<S> {
                     end: 0,
                     children_start: 0,
                     children_end: 0,
+                    fields_start: NO_FIELDS,
                 });
                 node_children.push(Vec::new());
+                node_child_fields.push(Vec::new());
+                node_has_fields.push(false);
+                node_my_field.push(0);
                 0
             }
         };
@@ -265,13 +320,19 @@ impl<S: SyntaxSchema> CstTree<S> {
         // Flatten per-node children vectors into one contiguous arena slice.
         let total_children: usize = node_children.iter().map(Vec::len).sum();
         let mut children = Vec::with_capacity(total_children);
+        let mut child_fields = Vec::new();
         for (idx, list) in node_children.into_iter().enumerate() {
             let start = children.len() as u32;
             children.extend(list);
             let end = children.len() as u32;
             nodes[idx].children_start = start;
             nodes[idx].children_end = end;
+            if node_has_fields[idx] {
+                nodes[idx].fields_start = child_fields.len() as u32;
+                child_fields.extend_from_slice(&node_child_fields[idx]);
+            }
         }
+        let _ = node_my_field;
 
         let errors = out
             .errors
@@ -306,6 +367,7 @@ impl<S: SyntaxSchema> CstTree<S> {
             root,
             nodes,
             children,
+            child_fields,
             tokens,
             dynamic_texts: out.dynamic_texts,
             trivia_flags: trivia_flags.to_vec(),
@@ -505,6 +567,22 @@ impl<S: SyntaxSchema> CstTree<S> {
         self.root().text()
     }
 
+    pub fn clean_children(&self) -> Vec<CstNodeRef<'_, S>> {
+        self.root().children().filter(|n| !n.has_error()).collect()
+    }
+
+    fn error_token_start(&self, tok_pos: u32) -> u32 {
+        let mut idx = tok_pos as usize;
+        while let Some(tk) = self.tokens.get(idx) {
+            if self.is_trivia_id(tk.kind_id) {
+                idx += 1;
+            } else {
+                return tk.start;
+            }
+        }
+        self.tokens.last().map_or(0, |tk| tk.end)
+    }
+
     pub fn render(&self) -> String {
         let mut out = String::new();
         self.render_node(self.root, 0, &mut out);
@@ -632,6 +710,164 @@ impl<'a, S: SyntaxSchema> CstNodeRef<'a, S> {
             out.push_str(&tk.text());
         }
         out
+    }
+
+    pub fn non_trivia_text(self) -> String {
+        let mut out = String::new();
+        for tk in self.all_tokens() {
+            if !tk.is_trivia() {
+                out.push_str(&tk.text());
+            }
+        }
+        out
+    }
+
+    pub fn unwrap_kinds(self, kinds: &[S::Node]) -> CstNodeRef<'a, S> {
+        let mut cur = self;
+        loop {
+            if !kinds.contains(&cur.kind()) {
+                return cur;
+            }
+            let mut kids = cur.children();
+            let Some(first) = kids.next() else {
+                return cur;
+            };
+            if kids.next().is_some() {
+                return cur;
+            }
+            cur = first;
+        }
+    }
+
+    fn has_error_subtree(self) -> bool {
+        let err_nd = S::error_node();
+        let err_tk = S::error_token();
+        if err_nd == Some(self.kind()) {
+            return true;
+        }
+        for el in self.children_with_tokens() {
+            match el {
+                CstElementRef::Node(sub) => {
+                    if sub.has_error_subtree() {
+                        return true;
+                    }
+                }
+                CstElementRef::Token(tk) => {
+                    if tk.kind() == err_tk {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_error(self) -> bool {
+        if self.has_error_subtree() {
+            return true;
+        }
+        let (ns, ne) = self.text_range();
+        for err in &self.tree.errors {
+            let es = self.tree.error_token_start(err.tok_pos);
+            if (ns <= es && es < ne) || (ns == ne && es == ns) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn child_field_id(self, child_idx: usize) -> u16 {
+        let d = self.data();
+        if d.fields_start == NO_FIELDS {
+            return 0;
+        }
+        let count = (d.children_end - d.children_start) as usize;
+        if child_idx >= count {
+            return 0;
+        }
+        self.tree
+            .child_fields
+            .get(d.fields_start as usize + child_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn children_by_field(self, field_id: u16) -> Vec<CstNodeRef<'a, S>> {
+        let d = self.data();
+        if field_id == 0 || d.fields_start == NO_FIELDS {
+            return Vec::new();
+        }
+        let slice = &self.tree.children[d.children_start as usize..d.children_end as usize];
+        let mut out = Vec::new();
+        for (i, el) in slice.iter().enumerate() {
+            if let ElementData::Node(idx) = *el
+                && self.child_field_id(i) == field_id
+            {
+                out.push(CstNodeRef {
+                    tree: self.tree,
+                    idx,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn child_by_field(self, field_id: u16) -> Option<CstNodeRef<'a, S>> {
+        let d = self.data();
+        if field_id == 0 || d.fields_start == NO_FIELDS {
+            return None;
+        }
+        let slice = &self.tree.children[d.children_start as usize..d.children_end as usize];
+        for (i, el) in slice.iter().enumerate() {
+            if let ElementData::Node(idx) = *el
+                && self.child_field_id(i) == field_id
+            {
+                return Some(CstNodeRef {
+                    tree: self.tree,
+                    idx,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn tokens_by_field(self, field_id: u16) -> Vec<CstTokenRef<'a, S>> {
+        let d = self.data();
+        if field_id == 0 || d.fields_start == NO_FIELDS {
+            return Vec::new();
+        }
+        let slice = &self.tree.children[d.children_start as usize..d.children_end as usize];
+        let mut out = Vec::new();
+        for (i, el) in slice.iter().enumerate() {
+            if let ElementData::Token(idx) = *el
+                && self.child_field_id(i) == field_id
+            {
+                out.push(CstTokenRef {
+                    tree: self.tree,
+                    idx,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn token_by_field(self, field_id: u16) -> Option<CstTokenRef<'a, S>> {
+        let d = self.data();
+        if field_id == 0 || d.fields_start == NO_FIELDS {
+            return None;
+        }
+        let slice = &self.tree.children[d.children_start as usize..d.children_end as usize];
+        for (i, el) in slice.iter().enumerate() {
+            if let ElementData::Token(idx) = *el
+                && self.child_field_id(i) == field_id
+            {
+                return Some(CstTokenRef {
+                    tree: self.tree,
+                    idx,
+                });
+            }
+        }
+        None
     }
 
     pub fn children_with_tokens(self) -> impl Iterator<Item = CstElementRef<'a, S>> + 'a {
@@ -1128,5 +1364,49 @@ mod tests {
         let formatted = tree.format_diagnostics("demo.test", "  let foo ");
         assert!(formatted.contains("demo.test:1:7: error: expected 'let', found Ident"), "{formatted}");
         assert!(formatted.contains("^^^"), "{formatted}");
+    }
+
+    #[test]
+    fn named_fields_and_cst_helpers() {
+        use crate::parser_rt::EV_TOKEN;
+        let out = parser_rt::ParseRunOutput {
+            events: vec![
+                (EV_START, 0),       // Root
+                (EV_START, 1),       // Binding (good)
+                (EV_TOKEN, 0),       // "  " (leading trivia, field 0)
+                (EV_FIELD_ENTER, 1), // field 1 = name
+                (EV_TOKEN, 1),       // "let"
+                (EV_FIELD_EXIT, 0),
+                (EV_TOKEN, 2),       // " "
+                (EV_FIELD_ENTER, 2), // field 2 = val
+                (EV_TOKEN, 3),       // "foo"
+                (EV_FIELD_EXIT, 0),
+                (EV_FINISH, 0),      // Binding
+                (EV_START, 1),       // Binding (with error)
+                (EV_TOKEN, 4),       // "let"
+                (EV_FINISH, 0),
+                (EV_FINISH, 0),      // Root
+            ],
+            tokens: vec![(2, 2), (0, 3), (2, 1), (1, 3), (0, 3)],
+            dynamic_texts: vec!["foo".into()],
+            errors: vec![(4, 1, -1)],
+        };
+        let tree = CstTree::<TestSchema>::from_parse_output(out, &[0, 0, 1, 0], 0).unwrap();
+        let bindings: Vec<_> = tree.root().children().collect();
+        assert_eq!(bindings.len(), 2);
+        let b0 = bindings[0];
+        let b1 = bindings[1];
+        assert_eq!(b0.child_field_id(0), 0); // leading trivia stayed unlabeled
+        assert_eq!(b0.child_field_id(1), 1);
+        assert_eq!(b0.child_field_id(3), 2);
+        assert_eq!(b0.token_by_field(1).unwrap().text(), "let");
+        assert_eq!(b0.token_by_field(2).unwrap().text(), "foo");
+        assert!(b0.token_by_field(3).is_none());
+        assert_eq!(b0.non_trivia_text(), "letfoo");
+        assert_eq!(tree.root().unwrap_kinds(&[Nd::Root]).kind(), Nd::Root);
+        assert!(!b0.has_error());
+        assert!(b1.has_error());
+        assert!(tree.root().has_error());
+        assert_eq!(tree.clean_children().len(), 1);
     }
 }

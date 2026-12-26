@@ -50,6 +50,118 @@ impl Emitter<'_> {
         ))
     }
 
+    fn quote_key_js(&mut self, name_node: HirId) -> Result<String, String> {
+        match &self.mir.hir[name_node.index()].kind {
+            HirKind::Name(s) => Ok(js_str(s)),
+            HirKind::Splice => {
+                let val_node = child(self.mir, name_node, Role::Value)?;
+                self.emit_expr(val_node)
+            }
+            other => Err(format!("telora-js: quote missing name/splice: {other:?}")),
+        }
+    }
+
+    fn emit_quoted_type_ref(&mut self, node: HirId) -> Result<String, String> {
+        match &self.mir.hir[node.index()].kind {
+            HirKind::TypeSyntax => {
+                let op = child(self.mir, node, Role::Operand)?;
+                self.emit_quoted_type_ref(op)
+            }
+            HirKind::Splice => {
+                let val_node = child(self.mir, node, Role::Value)?;
+                self.emit_expr(val_node)
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Unit) => {
+                Ok(r#"{ tag: "Unit" }"#.into())
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Tuple) => {
+                let items = children_with_role(self.mir, node, Role::Argument);
+                let mut js_items = Vec::with_capacity(items.len());
+                for item in items {
+                    js_items.push(self.emit_quoted_type_ref(item)?);
+                }
+                Ok(js_variant("Tuple", &format!("[{}]", js_items.join(", "))))
+            }
+            HirKind::TypeOperation(telora_core::mir::TypeOperation::Function) => {
+                let args = children_with_role(self.mir, node, Role::Argument);
+                let (ret_node, param_nodes) = args
+                    .split_last()
+                    .ok_or("telora-js: quote Fn type missing return type")?;
+                let mut ps = Vec::with_capacity(param_nodes.len());
+                for &p in param_nodes {
+                    ps.push(self.emit_quoted_type_ref(p)?);
+                }
+                let ret_js = self.emit_quoted_type_ref(*ret_node)?;
+                Ok(js_variant(
+                    "Fn",
+                    &format!("[[{}], {ret_js}]", ps.join(", ")),
+                ))
+            }
+            HirKind::Variable(name) => {
+                if matches!(
+                    name.as_str(),
+                    "Int" | "Float" | "String" | "Bool" | "Bytes" | "Unit" | "Never" | "Value"
+                ) {
+                    return Ok(format!(r#"{{ tag: {} }}"#, js_str(name)));
+                }
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(node) {
+                    return Ok(js_variant(
+                        "Named",
+                        &format!("[{}, []]", js_sym(&module, &sym_name)),
+                    ));
+                }
+                Ok(js_variant("Param", &js_str(name)))
+            }
+            HirKind::Field | HirKind::StaticPath(_) => {
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(node) {
+                    return Ok(js_variant(
+                        "Named",
+                        &format!("[{}, []]", js_sym(&module, &sym_name)),
+                    ));
+                }
+                Err(format!(
+                    "telora-js: unresolved type path inside `quote!`: {:?}",
+                    self.mir.hir[node.index()].kind
+                ))
+            }
+            HirKind::Call => {
+                let callee = child(self.mir, node, Role::Callee)?;
+                let args = children_with_role(self.mir, node, Role::Argument);
+                if let HirKind::Variable(name) = &self.mir.hir[callee.index()].kind {
+                    match (name.as_str(), args.as_slice()) {
+                        ("Array" | "Option" | "Dict", [inner]) => {
+                            let inner_js = self.emit_quoted_type_ref(*inner)?;
+                            return Ok(js_variant(name, &inner_js));
+                        }
+                        ("Result" | "Map", [a, b]) => {
+                            let a_js = self.emit_quoted_type_ref(*a)?;
+                            let b_js = self.emit_quoted_type_ref(*b)?;
+                            return Ok(js_variant(name, &format!("[{a_js}, {b_js}]")));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((module, sym_name)) = self.quote_canonical_module_symbol(callee) {
+                    let mut js_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        js_args.push(self.emit_quoted_type_ref(a)?);
+                    }
+                    return Ok(js_variant(
+                        "Named",
+                        &format!("[{}, [{}]]", js_sym(&module, &sym_name), js_args.join(", ")),
+                    ));
+                }
+                Err(format!(
+                    "telora-js: unsupported type call inside `quote!`: {:?}",
+                    self.mir.hir[callee.index()].kind
+                ))
+            }
+            other => Err(format!(
+                "telora-js: unsupported type syntax inside `quote!`: {other:?}"
+            )),
+        }
+    }
+
     fn quote_expr_array(&mut self, expr_ty: TypeId, items: &[HirId]) -> Result<String, String> {
         let mut parts = Vec::with_capacity(items.len());
         for &item in items {
@@ -298,16 +410,17 @@ impl Emitter<'_> {
                 Ok(js_variant("If", &format!("[{c_val}, {t_val}, {e_val}]")))
             }
             HirKind::Closure => {
-                let params: Vec<String> = children_with_role(self.mir, node, Role::Parameter)
-                    .into_iter()
-                    .filter_map(|p| {
-                        let name_node = child(self.mir, p, Role::Name).ok()?;
-                        match &self.mir.hir[name_node.index()].kind {
-                            HirKind::Name(s) => Some(js_str(s)),
-                            _ => None,
-                        }
-                    })
-                    .collect();
+                let param_nodes = children_with_role(self.mir, node, Role::Parameter);
+                let mut params = Vec::with_capacity(param_nodes.len());
+                for p in param_nodes {
+                    if matches!(self.mir.hir[p.index()].kind, HirKind::SpliceSpread) {
+                        let val_node = child(self.mir, p, Role::Value)?;
+                        let spread = self.emit_expr(val_node)?;
+                        params.push(format!("...{spread}"));
+                    } else if let Ok(name_node) = child(self.mir, p, Role::Name) {
+                        params.push(self.quote_key_js(name_node)?);
+                    }
+                }
                 let body = child(self.mir, node, Role::Body)?;
                 let body_val = self.emit_quoted(expr_ty, body)?;
                 Ok(js_variant(
@@ -324,12 +437,10 @@ impl Emitter<'_> {
                 let mut pairs = Vec::with_capacity(bindings.len());
                 for b in bindings {
                     let name_node = child(self.mir, b, Role::Name)?;
-                    let HirKind::Name(bname) = &self.mir.hir[name_node.index()].kind else {
-                        return Err("telora-js: quote let missing name".into());
-                    };
+                    let key_js = self.quote_key_js(name_node)?;
                     let val_node = child(self.mir, b, Role::Value)?;
                     let val_expr = self.emit_quoted(expr_ty, val_node)?;
-                    pairs.push(format!("[{}, {val_expr}]", js_str(bname)));
+                    pairs.push(format!("[{key_js}, {val_expr}]"));
                 }
                 let tail = self.emit_quoted(expr_ty, result)?;
                 Ok(js_variant(
@@ -340,15 +451,31 @@ impl Emitter<'_> {
             HirKind::Dict => {
                 let mut fields = Vec::new();
                 for f in children_with_role(self.mir, node, Role::Field) {
-                    let name_node = child(self.mir, f, Role::Name)?;
-                    let HirKind::Name(fname) = &self.mir.hir[name_node.index()].kind else {
-                        return Err("telora-js: quote dict field missing name".into());
-                    };
-                    let val_node = child(self.mir, f, Role::Value)?;
-                    let val_expr = self.emit_quoted(expr_ty, val_node)?;
-                    fields.push(format!("[{}, {val_expr}]", js_str(fname)));
+                    if matches!(self.mir.hir[f.index()].kind, HirKind::SpliceSpread) {
+                        let val_node = child(self.mir, f, Role::Value)?;
+                        let spread = self.emit_expr(val_node)?;
+                        fields.push(format!("...{spread}"));
+                    } else {
+                        let name_node = child(self.mir, f, Role::Name)?;
+                        let key_js = self.quote_key_js(name_node)?;
+                        let val_node = child(self.mir, f, Role::Value)?;
+                        let val_expr = self.emit_quoted(expr_ty, val_node)?;
+                        fields.push(format!("[{key_js}, {val_expr}]"));
+                    }
                 }
                 Ok(js_variant("DictLit", &format!("[{}]", fields.join(", "))))
+            }
+            HirKind::Propagate => {
+                let operand = child(self.mir, node, Role::Operand)?;
+                let op_val = self.emit_quoted(expr_ty, operand)?;
+                Ok(js_variant("Try", &op_val))
+            }
+            HirKind::TypeAscription => {
+                let val_node = child(self.mir, node, Role::Value)?;
+                let target_node = child(self.mir, node, Role::Target)?;
+                let val_expr = self.emit_quoted(expr_ty, val_node)?;
+                let ty_js = self.emit_quoted_type_ref(target_node)?;
+                Ok(js_variant("TypeAscription", &format!("[{val_expr}, {ty_js}]")))
             }
             HirKind::Raise(BlameAction::Fail) => {
                 let msg_node = child(self.mir, node, Role::Value)?;

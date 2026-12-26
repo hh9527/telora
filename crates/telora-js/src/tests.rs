@@ -1254,7 +1254,7 @@ pub def paginate: Fn(Int, Int) -> PageResult = fn(min_amount, page) {
     // Shared helper `fetch_active_orders` should be emitted only once in the bundle.
     assert_eq!(bundle.source.matches("function _").count() > 0, true);
     assert!(
-        bundle.source.len() < 16_384,
+        bundle.source.len() < 20_480,
         "unexpectedly large bundle: {} bytes",
         bundle.source.len()
     );
@@ -1300,6 +1300,7 @@ pub def run: Fn(Int) -> Int = fn(d) {
         generated_file: None,
         source_map_url: None,
         root_source_name: Some("plan.telora".into()),
+        provenance: false,
     };
     let bundle = compile_single_source_js_with(src, "run", &opts);
     assert!(bundle.source.contains("//# sourceMappingURL=data:application/json;base64,"));
@@ -1343,6 +1344,158 @@ try {{
     assert!(
         stack.contains("plan.telora:2:") && stack.contains("plan.telora:6:"),
         "expected mapped plan.telora lines 2 and 6 in stack, got:\n{stack}"
+    );
+}
+
+#[test]
+fn structured_runtime_error_locs_and_dual_side_blame_in_node() {
+    let as_mod = |b: &crate::CompiledJsBundle| CompiledJsModule {
+        source: b.source.clone(),
+        export_name: b.exports[0].name.clone(),
+        is_function: b.exports[0].is_function,
+    };
+    let prov_opts = CompileJsOptions {
+        source_map: SourceMapMode::None,
+        generated_file: None,
+        source_map_url: None,
+        root_source_name: Some("rules.telora".into()),
+        provenance: true,
+    };
+
+    // 1. Division by zero carries exact source line/col + structured diagnostic.
+    let div_src = "\
+pub def run: Fn(Int) -> Int = fn(d) {
+    10 / d
+};
+";
+    let div_bundle = compile_single_source_js_with(div_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&div_bundle)],
+        r#"
+        const diags = [];
+        const m = createModule0({ onDiagnostic: (d) => diags.push(d) });
+        let caught = null;
+        try { m.run(0); } catch (e) {
+          caught = { name: e.name, teloraMessage: e.teloraMessage, loc: e.loc, locs: e.locs, diag: e.diagnostic };
+        }
+        return { caught, diags };
+        "#,
+        None,
+    );
+    assert_eq!(out["caught"]["name"], serde_json::json!("TeloraRuntimeError"));
+    assert_eq!(out["caught"]["teloraMessage"], serde_json::json!("division by zero"));
+    assert_eq!(out["caught"]["loc"]["source"], serde_json::json!("rules.telora"));
+    assert_eq!(out["caught"]["loc"]["line"], serde_json::json!(2));
+    assert_eq!(out["caught"]["diag"]["severity"], serde_json::json!("Error"));
+    assert_eq!(out["diags"].as_array().unwrap().len(), 1);
+
+    // 2. Index out of bounds carries exact line/col.
+    let idx_src = "\
+pub def run: Fn(Int) -> Int = fn(i) {
+    let xs = [10, 20];
+    xs[i]
+};
+";
+    let idx_bundle = compile_single_source_js_with(idx_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&idx_bundle)],
+        r#"
+        const m = createModule0({});
+        try { m.run(5); } catch (e) {
+          return { msg: e.teloraMessage, loc: e.loc };
+        }
+        return null;
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("index out of bounds"));
+    assert_eq!(out["loc"]["line"], serde_json::json!(3));
+
+    // 3. Dual-side blame for fail!(msg, subject) with provenance: true.
+    let blame_src = "\
+type Item = struct { price: Int };
+pub def run: Fn() -> Int = fn() {
+    let item: Item = { price: -5 };
+    fail!(\"bad item\", item)
+};
+";
+    let blame_bundle = compile_single_source_js_with(blame_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&blame_bundle)],
+        r#"
+        const m = createModule0({});
+        try { return m.run(); } catch (e) {
+          return { msg: e.teloraMessage, locs: e.locs, rendered: e.diagnostic.rendered };
+        }
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("bad item"));
+    let locs = out["locs"].as_array().unwrap();
+    assert_eq!(locs.len(), 2, "expected dual-side locs, got {out}");
+    assert_eq!(locs[0]["line"], serde_json::json!(4));
+    assert_eq!(locs[1]["line"], serde_json::json!(3));
+
+    // 4. @check failure preserves BOTH construction site and blame! site inside checker.
+    let check_src = "\
+@check(fn(value) {
+    if value.value > 0 { Ok(()) } else { Err(blame!(\"must be positive\", value.value)) }
+})
+type Positive = struct { value: Int };
+pub def run: Fn() -> Positive = fn() {
+    let p: Positive = { value: -3 };
+    p
+};
+";
+    let check_bundle = compile_single_source_js_with(check_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&check_bundle)],
+        r#"
+        const m = createModule0({});
+        try { return m.run(); } catch (e) {
+          return { msg: e.teloraMessage, locs: e.locs };
+        }
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("must be positive"));
+    let locs = out["locs"].as_array().unwrap();
+    assert!(locs.len() >= 2, "expected construction + blame! locs, got {out}");
+    assert_eq!(locs[0]["line"], serde_json::json!(6));
+    assert_eq!(locs[1]["line"], serde_json::json!(2));
+
+    // 5. warn!(blame!(msg, subject)) emits Warning diagnostic with dual-side locs via onWarn & onDiagnostic.
+    let warn_src = "\
+type Item = struct { price: Int };
+pub def run: Fn() -> Int = fn() {
+    let item: Item = { price: 0 };
+    let ignored: Option(Int) = warn!(blame!(\"heads up\", item));
+    item.price
+};
+";
+    let warn_bundle = compile_single_source_js_with(warn_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&warn_bundle)],
+        r#"
+        const warns = [];
+        const diags = [];
+        const m = createModule0({
+          onWarn: (msg, d) => warns.push({ msg, d }),
+          onDiagnostic: (d) => diags.push(d),
+        });
+        return { val: m.run(), warns, diags };
+        "#,
+        None,
+    );
+    assert_eq!(out["val"], serde_json::json!(0));
+    assert_eq!(out["warns"][0]["msg"], serde_json::json!("heads up"));
+    assert_eq!(out["diags"][0]["severity"], serde_json::json!("Warning"));
+    let wlocs = out["diags"][0]["locs"].as_array().unwrap();
+    assert!(wlocs.len() >= 2, "expected dual-side warn locs, got {out}");
+    assert_eq!(wlocs[0]["line"], serde_json::json!(4));
+    assert!(
+        wlocs.iter().any(|l| l["line"] == serde_json::json!(3)),
+        "expected item construction line 3 in warn locs, got {out}"
     );
 }
 

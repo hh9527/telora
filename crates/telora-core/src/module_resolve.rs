@@ -68,6 +68,16 @@ pub fn resolve_with_meta_modules(
     meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
     read: impl FnMut(ModuleId, &str) -> Result<String, String>,
 ) -> Mir {
+    resolve_with_meta_modules_and_sources(inventory, roots, meta_modules, &BTreeMap::new(), read)
+}
+
+pub fn resolve_with_meta_modules_and_sources(
+    inventory: Vec<ModuleSpec>,
+    roots: &[String],
+    meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
+    extra_sources: &BTreeMap<String, String>,
+    read: impl FnMut(ModuleId, &str) -> Result<String, String>,
+) -> Mir {
     resolve_inner(
         inventory,
         roots,
@@ -76,6 +86,7 @@ pub fn resolve_with_meta_modules(
         |_, _| None,
         &mut || false,
         meta_modules,
+        extra_sources,
     )
     .expect("uncancelled module graph")
 }
@@ -96,6 +107,7 @@ pub fn resolve_with_discovery_cancellable(
         discover,
         cancelled,
         BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -107,6 +119,7 @@ fn resolve_inner(
     mut discover: impl FnMut(&str, &str) -> Option<ModuleSpec>,
     cancelled: &mut dyn FnMut() -> bool,
     mut meta_modules: BTreeMap<String, (String, String, &crate::meta_lower::MetaModule)>,
+    extra_sources: &BTreeMap<String, String>,
 ) -> Option<Mir> {
     if cancelled() {
         return None;
@@ -150,6 +163,15 @@ fn resolve_inner(
             });
         }
     }
+    for (src_name, src_text) in extra_sources {
+        if let Err(error) = mir.sources.try_add(src_name.clone(), src_text.clone()) {
+            mir.diagnostics.push(crate::source::Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: format!("cannot register DSL source {src_name}: {error}"),
+                locs: vec![],
+            });
+        }
+    }
     let mut pending = mir.roots.iter().filter_map(bound).collect::<BTreeSet<_>>();
     let mut demanded = BTreeSet::<String>::new();
     while let Some(id) = pending.pop_first() {
@@ -167,17 +189,26 @@ fn resolve_inner(
         let body = if let Some((dsl_source_name, dsl_source_text, meta_module)) =
             meta_modules.remove(&spec_name)
         {
-            let source = match mir.sources.try_add(dsl_source_name, dsl_source_text) {
-                Ok(source) => source,
-                Err(error) => {
-                    let message = format!("cannot register meta module {spec_name}: {error}");
-                    mir.diagnostics.push(crate::source::Diagnostic {
-                        severity: crate::source::Severity::Error,
-                        message: message.clone(),
-                        locs: vec![],
-                    });
-                    mir.modules[id.index()].state = ModuleState::Unavailable(message);
-                    continue;
+            let source = if let Some(existing) = mir
+                .sources
+                .files()
+                .find(|f| f.name.as_ref() == dsl_source_name)
+                .map(|f| f.id())
+            {
+                existing
+            } else {
+                match mir.sources.try_add(dsl_source_name, dsl_source_text) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        let message = format!("cannot register meta module {spec_name}: {error}");
+                        mir.diagnostics.push(crate::source::Diagnostic {
+                            severity: crate::source::Severity::Error,
+                            message: message.clone(),
+                            locs: vec![],
+                        });
+                        mir.modules[id.index()].state = ModuleState::Unavailable(message);
+                        continue;
+                    }
                 }
             };
             meta_extra_modules = meta_module.referenced_modules(&spec_name);

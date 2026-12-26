@@ -76,7 +76,7 @@ impl Emitter<'_> {
             (26, "build_time_active") => Ok("() => false".into()),
             (26, "publish_service_metadata" | "publish_build_information") => Ok("(_a, _b) => true".into()),
             (34, "message") => Ok("(_b) => String(_b && _b.__blame || \"\")".into()),
-            (34, "with_message") => Ok("(_b, _m) => ({ __blame: _m })".into()),
+            (34, "with_message") => Ok("(_b, _m) => ({ __blame: _m, __locs: (_b && _b.__locs) || [] })".into()),
             (35, _) => {
                 self.needs_uri = true;
                 self.native_uri(name)

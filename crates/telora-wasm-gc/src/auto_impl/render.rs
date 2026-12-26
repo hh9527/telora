@@ -37,6 +37,8 @@ pub enum MetaExpr {
     Fail((String, Vec<MetaExpr>)),
     Index((Box<MetaExpr>, Box<MetaExpr>)),
     TupleProj((Box<MetaExpr>, i64)),
+    TypeAscription((Box<MetaExpr>, DeserializeTypeRef)),
+    Try(Box<MetaExpr>),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -254,8 +256,15 @@ impl<'a> AliasEnv<'a> {
                     Self::collect_expr(val, modules, syms);
                 }
             }
-            MetaExpr::Spanned((_, inner)) | MetaExpr::Unary((_, inner)) | MetaExpr::TupleProj((inner, _)) => {
+            MetaExpr::Spanned((_, inner))
+            | MetaExpr::Unary((_, inner))
+            | MetaExpr::TupleProj((inner, _))
+            | MetaExpr::Try(inner) => {
                 Self::collect_expr(inner, modules, syms);
+            }
+            MetaExpr::TypeAscription((val, ty)) => {
+                Self::collect_expr(val, modules, syms);
+                Self::collect_type_ref(ty, modules, syms);
             }
             MetaExpr::Fail((_, subjects)) => {
                 for s in subjects {
@@ -728,6 +737,12 @@ fn render_expr(env: &AliasEnv<'_>, expr: &MetaExpr) -> Result<String, String> {
         }
         MetaExpr::TupleProj((recv, idx)) => {
             format!("({}).{idx}", render_expr(env, recv)?)
+        }
+        MetaExpr::TypeAscription((val, ty)) => {
+            format!("({}).ty!({})", render_expr(env, val)?, env.render_type_ref(ty))
+        }
+        MetaExpr::Try(inner) => {
+            format!("({})?", render_expr(env, inner)?)
         }
     })
 }

@@ -143,6 +143,8 @@ type Expr = enum {
     Fail((String, Array(Expr))),
     Index((Expr, Expr)),
     TupleProj((Expr, Int)),
+    TypeAscription((Expr, TypeRef)),
+    Try(Expr),
 };
 
 type ImplMethod = struct {
@@ -318,6 +320,9 @@ def staged_fn: Fn(String) -> Unit = fn(_entry) { () };
 def indexed: Unit = ();
 def abi_export: Unit = ();
 def abi_import: Fn(String) -> Unit = fn(_target) { () };
+def loc: Fn(String, Int, Int) -> Loc = fn(source, start, end) { ({ source, start, end }).ty!(Loc) };
+def spanned: Fn(Loc, Expr) -> Expr = fn(loc, expr) { Expr::Spanned((loc, expr)) };
+def with_span: Fn(String, Int, Int, Expr) -> Expr = fn(source, start, end, expr) { Expr::Spanned((loc(source, start, end), expr)) };
 
 pub use self::{
     Loc,
@@ -370,4 +375,7 @@ pub use self::{
     indexed,
     abi_export,
     abi_import,
+    loc,
+    spanned,
+    with_span,
 };

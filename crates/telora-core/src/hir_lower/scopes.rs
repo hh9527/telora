@@ -18,8 +18,11 @@ impl Lower<'_> {
         let mut inputs = self
             .cst
             .children(parameters)
-            .filter(|child| self.rule(*child) == Some(Rule::Parameter))
-            .map(|node| Input::with(Role::Parameter, node, Mode::Parameter))
+            .filter_map(|child| match self.rule(child) {
+                Some(Rule::Parameter) => Some(Input::with(Role::Parameter, child, Mode::Parameter)),
+                Some(Rule::SpliceSpreadExpr) => Some(Input::expr(Role::Parameter, child)),
+                _ => None,
+            })
             .collect::<Vec<_>>();
         inputs.push(Input::with(Role::ReturnType, node, Mode::ReturnSlot));
         inputs.push(Input::with(Role::Body, block, Mode::Body));
@@ -27,13 +30,25 @@ impl Lower<'_> {
     }
 
     pub(super) fn parameter(&self, node: NodeRef) -> Result<Shape, ()> {
-        let name = self.token(node, Token::Identifier).ok_or(())?;
-        let mut inputs = vec![Input::with(Role::Name, name, Mode::Name)];
+        let (name_input, splice_name) = if let Some(name) = self.token(node, Token::Identifier) {
+            (Input::with(Role::Name, name, Mode::Name), None)
+        } else if let Ok(splice) = self.child(node, Rule::SpliceExpr) {
+            (Input::expr(Role::Name, splice), Some(splice))
+        } else {
+            return Err(());
+        };
+        let mut inputs = vec![name_input];
         if self.token(node, Token::Colon).is_some() {
-            inputs.push(match self.expressions(node).into_iter().next() {
-                Some(annotation) => Input::with(Role::Annotation, annotation, Mode::Type),
-                None => self.synthetic(Role::Annotation, node, HirKind::Missing, vec![]),
-            });
+            inputs.push(
+                match self
+                    .expressions(node)
+                    .into_iter()
+                    .find(|expr| Some(*expr) != splice_name)
+                {
+                    Some(annotation) => Input::with(Role::Annotation, annotation, Mode::Type),
+                    None => self.synthetic(Role::Annotation, node, HirKind::Missing, vec![]),
+                },
+            );
         }
         Ok(Shape::Node(HirKind::Parameter, inputs))
     }
@@ -193,9 +208,18 @@ impl Lower<'_> {
         if self.rule(node) != Some(Rule::LetBinding) {
             return self.declaration(node);
         }
-        let name = self.token(node, Token::Identifier).ok_or(())?;
-        let mut inputs = vec![Input::with(Role::Name, name, Mode::Name)];
-        let mut expressions = self.expressions(node).into_iter();
+        let (name_input, splice_name) = if let Some(name) = self.token(node, Token::Identifier) {
+            (Input::with(Role::Name, name, Mode::Name), None)
+        } else if let Ok(splice) = self.child(node, Rule::SpliceExpr) {
+            (Input::expr(Role::Name, splice), Some(splice))
+        } else {
+            return Err(());
+        };
+        let mut inputs = vec![name_input];
+        let mut expressions = self
+            .expressions(node)
+            .into_iter()
+            .filter(|expr| Some(*expr) != splice_name);
         if self.token(node, Token::Colon).is_some() {
             let annotation = expressions.next().ok_or(())?;
             inputs.push(Input::with(Role::Annotation, annotation, Mode::Type));

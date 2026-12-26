@@ -178,9 +178,10 @@ pub def parse_demo: Fn(String) -> (Bool, Int) = fn(src) {
 - 零分配折叠：`fold_elements`、`fold_child_nodes`、`fold_child_nodes_of`
 - 按名称查询（`CompiledGrammar`）：`child_nodes_named`、`first_child_named`、`first_token_of_named`、`first_token_text_named`
 - 面向对象的 `rowan` 风格视图：
-  - `tree.root_view() -> SyntaxNode`、`tree.has_errors()`、`tree.error_count()`、`tree.token_view(i)`、`tree.reconstruct()`
-  - `node.kind()` / `node.text()` / `node.span()` / `node.raw_span()` / `node.children()` / `node.children_of(k)` / `node.child(k)` / `node.elements()` / `node.tokens()` / `node.tokens_of(k)` / `node.first_token(k)` / `node.first_token_text(k)` / `node.has_token(k)` / `node.descendants()` / `node.descendants_of(k)`
+  - `tree.root_view() -> SyntaxNode`、`tree.has_errors()`、`tree.error_count()`、`tree.token_view(i)`、`tree.reconstruct()`、`tree.clean_children()`
+  - `node.kind()` / `node.text()` / `node.non_trivia_text()` / `node.unwrap_kinds(kind_ids)` / `node.has_error()` / `node.span()` / `node.raw_span()` / `node.children()` / `node.children_of(k)` / `node.child(k)` / `node.child_by_field(fid)` / `node.children_by_field(fid)` / `node.token_by_field(fid)` / `node.tokens_by_field(fid)` / `node.token_text_by_field(fid)` / `node.first_non_trivia_token()` / `node.first_non_trivia_token_text()` / `node.elements()` / `node.tokens()` / `node.tokens_of(k)` / `node.first_token(k)` / `node.first_token_text(k)` / `node.has_token(k)` / `node.descendants()` / `node.descendants_of(k)`
   - `tok.kind()` / `tok.text()` / `tok.span()` / `tok.is_trivia()`
+- 具名字段标注：`n_field(label, pat)` 或链式 `pat.field(label)`（底层通过零额外包装节点的 `TPX1` `POP_FIELD` 指令与 `CstNode.child_fields` 精确记录字段 ID，在 `opt`/`choice`/`many` 和错误恢复下均不发生下标错位；未标注节点 `child_fields` 为空数组，零内存开销；前导 trivia 始终归属字段外）。
 - 可视化调试：`render_grammar_events`
 
 ### 预编译 `"TLX2" + "TPX1"` 表与自动派生强类型 Telora 前端
@@ -197,10 +198,11 @@ let frontend_meta = par::emit_precompiled_meta_module(g);
 
 生成的 `.telora` 模块内直接以单行 `b"\0...\xHH"` 字面量固化 `TLX2_TABLE` 与 `TPX1_TABLE`（`Telora` 字节字面量支持 `\0` 与完整 `\x00..\xff` 转义；JS 后端对 `> 64B` 自动采用紧凑 `__b64(...)` 解码），通过 `par::load_grammar` / `lex::from_table` / `par::from_table` 零编译加载，并为每个节点自动派生：
 
-- `TokenKind` / `NodeKind` / `LexMode` 枚举及 `*_from_id` / `*_to_id` / `*_kind_of`
-- `FooNode` 包装 struct 及 `can_cast` / `cast` / `syntax` / `text` / `span`
-- 根据文法规则形状自动推导的类型化子节点/Token 访问器（如 `.ident_text()`、`.expr()`、`.let_stmts()`）
+- `TokenKind` / `NodeKind` / `LexMode` 枚举及 `*_from_id` / `*_to_id` / `*_kind_of`，以及 `field_name(id)` / `diagnostics(tree, src)` / `format_diagnostics(filename, tree, src)`
+- `FooNode` 包装 struct 及 `can_cast` / `cast` / `syntax` / `text` / `non_trivia_text` / `span` / `has_error`
+- 优先按 `.field("label")` 生成的具名字段访问器（如 `.init()` / `.cond()` / `.alias_tok()` / `.alias_text()`）、Pratt 便捷访问器（infix: `.lhs()` / `.rhs()` / `.op_tok()` / `.op_text()`；prefix: `.operand()` / `.op_tok()` / `.op_text()`；postfix: `.base()`），以及按文法规则形状自动推导的类型化子节点/Token 访问器（如 `.ident_text()`、`.expr()`、`.let_stmts()`）
 - `parse_root(src) -> (<Root>Node, par::CstTree)`
+- 可直接用 `telora eval @src/grammar:emit --raw -o src/syntax.telora` 将 `emit_telora_bindings(g)` 原样导出为普通 `.telora` 模块（无 JSON 转义、无运行期 `define_grammar`）。
 
 ### 导出 AOT Rust 强类型前端
 
@@ -226,7 +228,11 @@ let rust_rs  = par::emit_rust_bindings(g, "MyDsl", "my_dsl.tlx2", "my_dsl.tpx1")
 
 `TLX2` 转移表在 `num_states <= 65535` 时默认启用行去重 `u16` 压缩（header offset `36` 置位 `TLX2_FLAG_ROW_DEDUP_U16 = 1 | (num_unique_rows << 8)`），同时向后兼容旧版扁平 `u32` 格式（offset `36` 为 `0`）；`telora.gc.manifest` 中的 `types` 使用稀疏压缩格式并兼容旧版 JSON 数组。
 
-在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 或 `parse_root` 得到的 `CstTree` / 强类型节点视图，结合 `quote!` 与 `std/meta` 协议（含 `meta::Expr::LitBytes(hex)`）将其直接 lowering 为 Telora HIR / `MetaModule`。
+在 Telora 应用或 Stage 0 代码中，可遍历 `parse_grammar` 或 `parse_root` 得到的 `CstTree` / 强类型节点视图，结合 `quote!`（支持 `let $(k) = ...`、`fn($(p), $(...ps))`、`{ $(k): v, $(...fields) }`、`$(res)?`、`.ty!($(t))`）与 `std/meta` 协议（含 `meta::Expr::LitBytes(hex)`、`meta::Expr::TypeAscription`、`meta::Expr::Try`、`meta::TypeRef::Record` 与 `meta::with_span`）将其直接 lowering 为 Telora HIR / `MetaModule`。
+
+在 `telora-compiler-wasm` 中，`compile_telora_to_js` / `compile_meta_module_to_js` 支持可选参数 `source_map`（`"none"` / `"inline"` / `"external"`）与 `provenance`（默认 `false`；开启后通过 `WeakMap` 记录对象构造源位置），响应体返回可选 `source_map`。生成的 JS 模块在出错时抛出带 `loc`、`locs` 与 `diagnostic` 的 `TeloraRuntimeError`，并可通过 `ctx.onDiagnostic` / `ctx.onWarn` 收集诊断；`telora-node.mjs` 提供 `runJsDetailed(js, exportName, { args, onDiagnostic, onWarn })` 直接返回结构化结果与 DSL 双侧溯源位置。
+
+同时，`telora-compiler-wasm` 支持多文件 `dsl_sources: { [filename]: text }` 与跳过代码生成的纯检查入口 `check_meta_module` / `check_telora`（返回 `exports` 签名及含 `end_line`/`end_col`/`lsp_start_line`/`lsp_start_char`/`lsp_end_line`/`lsp_end_char` UTF-16 范围的 LSP 诊断）；`telora-node.mjs` 提供 `checkMetaModule(req)` 与 `checkTelora(req)`。
 
 ## 按任务发现接口
 

@@ -423,7 +423,13 @@ pub(crate) fn expand_auto_inherents_only(
     }
 }
 
-pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, String> {
+pub(crate) fn eval(
+    context: PathBuf,
+    module: &str,
+    export: &str,
+    raw: bool,
+    output: Option<PathBuf>,
+) -> Result<i32, String> {
     let timer = PhaseTimer::new("frontend");
     let mut inventory = Inventory::new(&context, module.starts_with("std/"))?;
     let root = inventory.select(module)?;
@@ -443,7 +449,7 @@ pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, 
         .iter()
         .find(|id| mir.symbols[id.index()].name == export)
         .ok_or_else(|| format!("module has no export {export:?}"))?;
-    eval_contract::validate(&mir, symbol)?;
+    eval_contract::validate(&mir, symbol, raw)?;
     let executable = sealed.seal_export(symbol).map_err(|diagnostics| {
         diagnostics
             .iter()
@@ -460,8 +466,18 @@ pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, 
         GcCompiled::compile_transient(&engine, &executable)?
     };
     timing::artifact_size(compiled.wasm_bytes.len());
-    if compiled.manifest.value_type != Some(compiled.manifest.root_type) {
-        return Err("eval export: expected Value (std/value.Value)".into());
+    let is_value = compiled.manifest.value_type == Some(compiled.manifest.root_type);
+    let is_string = matches!(
+        compiled.manifest.types.get(compiled.manifest.root_type as usize),
+        Some(desc) if matches!(desc.kind, telora_wasm_gc::types::TypeKind::String)
+    );
+    if !is_value && !(raw && is_string) {
+        let msg = if raw {
+            "eval --raw export: expected String or Value (std/value.Value)"
+        } else {
+            "eval export: expected Value (std/value.Value)"
+        };
+        return Err(msg.into());
     }
 
     let data_owned = prepare_data_inputs(&compiled.manifest, &inventory, &mut mir.sources)
@@ -483,7 +499,36 @@ pub(crate) fn eval(context: PathBuf, module: &str, export: &str) -> Result<i32, 
         diagnostics::finish_outcome(&diags, &mir.sources, outcome.value, outcome.trap)?;
     let json_val =
         gc_value_to_serde_json(&gc_val, &compiled.manifest, compiled.manifest.root_type)?;
-    let text = serde_json::to_string(&json_val).map_err(|e| e.to_string())?;
-    println!("{text}");
+    if raw {
+        let serde_json::Value::String(raw_text) = json_val else {
+            return Err("eval --raw: expected String or Value::String".into());
+        };
+        if let Some(path) = output {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&path, raw_text.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        } else {
+            print!("{raw_text}");
+        }
+    } else {
+        let text = serde_json::to_string(&json_val).map_err(|e| e.to_string())?;
+        if let Some(path) = output {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&path, format!("{text}\n").as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        } else {
+            println!("{text}");
+        }
+    }
     Ok(0)
 }

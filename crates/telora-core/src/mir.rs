@@ -664,6 +664,7 @@ pub enum TypeOperation {
     Function,
     Tuple,
     Unit,
+    Record,
     Struct,
     Newtype,
     Enum,

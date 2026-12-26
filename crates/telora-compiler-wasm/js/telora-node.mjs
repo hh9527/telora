@@ -716,10 +716,50 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     return instance;
   }
 
+  async function runJsDetailed(jsCode, exportName, opts = {}) {
+    const diagnostics = [];
+    const ctx = {
+      wasmModel: { callOp: callOpValue },
+      onDiagnostic: (d) => {
+        diagnostics.push(d);
+        if (typeof opts.onDiagnostic === "function") opts.onDiagnostic(d);
+      },
+      onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
+    };
+    try {
+      const b64 = Buffer.from(jsCode, "utf8").toString("base64");
+      const mod = await import(`data:text/javascript;base64,${b64}`);
+      const instance = mod.createModule(ctx);
+      let target = instance;
+      if (exportName && exportName in instance) {
+        target = instance[exportName];
+      } else if ("answer" in instance) {
+        target = instance.answer;
+      }
+      const value =
+        Array.isArray(opts.args) && typeof target === "function"
+          ? target(...opts.args)
+          : target;
+      return { ok: true, value, diagnostics };
+    } catch (e) {
+      return {
+        ok: false,
+        value: null,
+        error: String(e?.teloraMessage ?? e?.message ?? e),
+        loc: e?.loc ?? null,
+        locs: Array.isArray(e?.locs) ? e.locs : [],
+        diagnostics,
+        stack: String(e?.stack ?? ""),
+      };
+    }
+  }
+
   return {
     loadSdk,
     callOpValue,
     callOpJsonBytes,
+    checkTelora: (req) => invokeCompilerJson("check_telora", req, false),
+    checkMetaModule: (req) => invokeCompilerJson("check_meta_module", req, false),
     compileTeloraToJs: (req) => invokeCompilerJson("compile_telora_to_js", req, false),
     compileTeloraToWasm: (req) => invokeCompilerJson("compile_telora_to_wasm", req, true),
     compileMetaModuleToJs: (req) => invokeCompilerJson("compile_meta_module_to_js", req, false),
@@ -727,5 +767,6 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     runWasmEvalJson,
     instantiateWasmInvoke1Json,
     runJs,
+    runJsDetailed,
   };
 }

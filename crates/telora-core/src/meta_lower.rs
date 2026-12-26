@@ -175,6 +175,8 @@ pub enum MetaExpr {
     Fail((String, Vec<MetaExpr>)),
     Index((Box<MetaExpr>, Box<MetaExpr>)),
     TupleProj((Box<MetaExpr>, i64)),
+    TypeAscription((Box<MetaExpr>, MetaTypeRef)),
+    Try(Box<MetaExpr>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -381,8 +383,13 @@ fn collect_expr_refs(
         MetaExpr::FieldAccess((recv, _))
         | MetaExpr::Unary((_, recv))
         | MetaExpr::TupleProj((recv, _))
-        | MetaExpr::Spanned((_, recv)) => {
+        | MetaExpr::Spanned((_, recv))
+        | MetaExpr::Try(recv) => {
             collect_expr_refs(recv, current_module, modules, syms);
+        }
+        MetaExpr::TypeAscription((val, ty)) => {
+            collect_expr_refs(val, current_module, modules, syms);
+            collect_type_refs(ty, current_module, modules, syms);
         }
         MetaExpr::Binary((_, l, r)) | MetaExpr::Index((l, r)) => {
             collect_expr_refs(l, current_module, modules, syms);
@@ -721,12 +728,23 @@ impl<'a> MetaLower<'a> {
                     children,
                 )
             }
-            MetaTypeRef::Record(_) => {
-                self.errors.push(Diagnostic::error(
-                    "anonymous Record type is not supported in MetaModule",
+            MetaTypeRef::Record(fields) => {
+                let mut children = Vec::with_capacity(fields.len() * 2);
+                for (name, fty) in fields {
+                    children.push(Edge {
+                        role: Role::Name,
+                        node: self.node(loc, HirKind::Name(name.clone()), vec![]),
+                    });
+                    children.push(Edge {
+                        role: Role::Argument,
+                        node: self.lower_type_syntax(fty, loc),
+                    });
+                }
+                self.node(
                     loc,
-                ));
-                self.node(loc, HirKind::Missing, vec![])
+                    HirKind::TypeOperation(TypeOperation::Record),
+                    children,
+                )
             }
         }
     }
@@ -1837,6 +1855,35 @@ impl<'a> MetaLower<'a> {
                     }],
                 )
             }
+            MetaExpr::TypeAscription((val, ty)) => {
+                let value = self.lower_expr(val, loc);
+                let target = self.lower_type_syntax(ty, loc);
+                self.node(
+                    loc,
+                    HirKind::TypeAscription,
+                    vec![
+                        Edge {
+                            role: Role::Value,
+                            node: value,
+                        },
+                        Edge {
+                            role: Role::Target,
+                            node: target,
+                        },
+                    ],
+                )
+            }
+            MetaExpr::Try(inner) => {
+                let operand = self.lower_expr(inner, loc);
+                self.node(
+                    loc,
+                    HirKind::Propagate,
+                    vec![Edge {
+                        role: Role::Operand,
+                        node: operand,
+                    }],
+                )
+            }
             MetaExpr::RawExprRef(raw) => {
                 self.errors.push(Diagnostic::error(
                     format!("RawExprRef `{raw}` is not supported in direct MetaModule lowering"),
@@ -2240,5 +2287,187 @@ mod tests {
             .find(|s| mir.symbols[s.index()].name == "answer")
             .unwrap();
         assert!(mir.seal_export(export).is_ok());
+    }
+
+    #[test]
+    fn meta_module_record_type_ascription_and_try_lower_and_seal() {
+        let meta_json = r#"{
+            "defs": [
+                {
+                    "name": "make_rows",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Record": [["score", "Int"], ["label", "String"]] }],
+                            { "Record": [["label", "String"], ["score", "Int"]] }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["row"],
+                            {
+                                "TypeAscription": [
+                                    {
+                                        "DictLit": [
+                                            ["label", { "FieldAccess": [{ "Var": "row" }, "label"] }],
+                                            ["score", { "FieldAccess": [{ "Var": "row" }, "score"] }]
+                                        ]
+                                    },
+                                    { "Record": [["score", "Int"], ["label", "String"]] }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "unwrap_add",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Option": "Int" }, { "Option": "Int" }],
+                            { "Option": "Int" }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["a", "b"],
+                            {
+                                "AssocCall": [
+                                    { "Option": "Int" },
+                                    "Some",
+                                    [],
+                                    [{
+                                        "Binary": [
+                                            "+",
+                                            { "Try": { "Var": "a" } },
+                                            { "Try": { "Var": "b" } }
+                                        ]
+                                    }]
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "try_result",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Result": ["Int", "String"] }],
+                            { "Result": ["Int", "String"] }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["r"],
+                            {
+                                "AssocCall": [
+                                    { "Result": ["Int", "String"] },
+                                    "Ok",
+                                    [],
+                                    [{
+                                        "Binary": [
+                                            "+",
+                                            { "Try": { "Var": "r" } },
+                                            { "LitInt": 1 }
+                                        ]
+                                    }]
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let meta: MetaModule = serde_json::from_str(meta_json).unwrap();
+        let mut mir = module_resolve::resolve_with_meta_root(
+            std_inventory("dsl_root"),
+            "dsl_root",
+            "records.dsl",
+            String::new(),
+            &meta,
+            read_builtin,
+        );
+        assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+        symbol_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "symbol diags: {:?}", mir.diagnostics);
+        type_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "type diags: {:?}", mir.diagnostics);
+        for name in ["make_rows", "unwrap_add", "try_result"] {
+            let export = mir
+                .exports
+                .iter()
+                .flatten()
+                .copied()
+                .find(|s| mir.symbols[s.index()].name == name)
+                .unwrap();
+            assert!(mir.seal_export(export).is_ok(), "failed sealing {name}");
+        }
+    }
+
+    #[test]
+    fn meta_module_multi_file_dsl_sources_preserve_distinct_spans() {
+        let schema_src = "type Item = { price: Int }\n";
+        let query_src = "let bad: Int = \"oops\"\n";
+        let oops_start = query_src.find("\"oops\"").unwrap() as i64;
+        let oops_end = oops_start + 6;
+        let meta_json = format!(
+            r#"{{
+                "defs": [
+                    {{
+                        "name": "good",
+                        "is_pub": true,
+                        "ty": "Int",
+                        "body": {{
+                            "Spanned": [
+                                {{ "source": "schema.dari", "start": 0, "end": 10 }},
+                                {{ "LitInt": 7 }}
+                            ]
+                        }}
+                    }},
+                    {{
+                        "name": "bad",
+                        "is_pub": true,
+                        "ty": "Int",
+                        "body": {{
+                            "Spanned": [
+                                {{ "source": "query.dari", "start": {oops_start}, "end": {oops_end} }},
+                                {{ "LitString": "oops" }}
+                            ]
+                        }}
+                    }}
+                ]
+            }}"#
+        );
+        let meta: MetaModule = serde_json::from_str(&meta_json).unwrap();
+        let mut meta_map = BTreeMap::new();
+        meta_map.insert(
+            "dsl_root".to_owned(),
+            ("schema.dari".to_owned(), String::new(), &meta),
+        );
+        let mut extra_sources = BTreeMap::new();
+        extra_sources.insert("schema.dari".to_owned(), schema_src.to_owned());
+        extra_sources.insert("query.dari".to_owned(), query_src.to_owned());
+
+        let mut mir = module_resolve::resolve_with_meta_modules_and_sources(
+            std_inventory("dsl_root"),
+            &["dsl_root".to_owned()],
+            meta_map,
+            &extra_sources,
+            read_builtin,
+        );
+        assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+        symbol_resolve::resolve(&mut mir);
+        type_resolve::resolve(&mut mir);
+        assert!(!mir.diagnostics.is_empty(), "expected type error in query.dari");
+        let rendered = mir.sources.render(&mir.diagnostics[0]);
+        assert!(
+            rendered.contains("query.dari:1:16"),
+            "expected query.dari:1:16 span in diagnostic, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("type mismatch"),
+            "expected type mismatch in diagnostic, got: {rendered}"
+        );
     }
 }

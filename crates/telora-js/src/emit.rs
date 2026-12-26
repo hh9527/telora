@@ -116,6 +116,13 @@ pub struct Emitter<'a> {
     pub tco_ctx: Option<TcoContext>,
     pub linear_push_targets: BTreeMap<HirId, String>,
     pub linear_set_targets: BTreeSet<HirId>,
+    pub provenance: bool,
+    pub root_source_id: Option<telora_core::source::SourceId>,
+    pub root_source_name: Option<String>,
+    pub loc_sources: Vec<String>,
+    loc_source_map: BTreeMap<telora_core::source::SourceId, usize>,
+    pub loc_entries: Vec<[u32; 7]>,
+    loc_entry_map: BTreeMap<(telora_core::source::SourceId, u32, u32), u32>,
 }
 
 fn push_indented(dst: &mut Vec<EmittedLine>, lines: Vec<EmittedLine>) {
@@ -155,7 +162,14 @@ fn sanitize_js_ident(name: &str) -> Option<String> {
 }
 
 impl<'a> Emitter<'a> {
-    pub fn new(mir: &'a Mir, plan: &'a JsPlan, layout: &'a JsTypeRegistry) -> Self {
+    pub fn new(
+        mir: &'a Mir,
+        plan: &'a JsPlan,
+        layout: &'a JsTypeRegistry,
+        provenance: bool,
+        root_source_id: Option<telora_core::source::SourceId>,
+        root_source_name: Option<&str>,
+    ) -> Self {
         Self {
             mir,
             plan,
@@ -185,7 +199,64 @@ impl<'a> Emitter<'a> {
             tco_ctx: None,
             linear_push_targets: BTreeMap::new(),
             linear_set_targets: BTreeSet::new(),
+            provenance,
+            root_source_id,
+            root_source_name: root_source_name.map(str::to_owned),
+            loc_sources: Vec::new(),
+            loc_source_map: BTreeMap::new(),
+            loc_entries: Vec::new(),
+            loc_entry_map: BTreeMap::new(),
         }
+    }
+
+    pub fn intern_loc(&mut self, loc: Location) -> u32 {
+        let key = (loc.source, loc.start, loc.end);
+        if let Some(&id) = self.loc_entry_map.get(&key) {
+            return id;
+        }
+        let src_idx = if let Some(&idx) = self.loc_source_map.get(&loc.source) {
+            idx
+        } else {
+            let file = self.mir.sources.get(loc.source);
+            let display_name = if Some(loc.source) == self.root_source_id {
+                self.root_source_name
+                    .as_deref()
+                    .unwrap_or(file.name.as_ref())
+            } else {
+                file.name.as_ref()
+            };
+            let idx = self.loc_sources.len();
+            self.loc_sources.push(display_name.to_owned());
+            self.loc_source_map.insert(loc.source, idx);
+            idx
+        };
+        let file = self.mir.sources.get(loc.source);
+        let start_pos = file.position(loc.start);
+        let end_pos = file.position(loc.end);
+        let id = self.loc_entries.len() as u32;
+        self.loc_entries.push([
+            src_idx as u32,
+            loc.start,
+            loc.end,
+            start_pos.line as u32,
+            start_pos.column as u32,
+            end_pos.line as u32,
+            end_pos.column as u32,
+        ]);
+        self.loc_entry_map.insert(key, id);
+        id
+    }
+
+    pub fn intern_cur_loc(&mut self) -> i64 {
+        match self.cur_loc {
+            Some(loc) => self.intern_loc(loc) as i64,
+            None => -1,
+        }
+    }
+
+    pub fn intern_node_loc(&mut self, node: HirId) -> u32 {
+        let loc = self.mir.hir[node.index()].location;
+        self.intern_loc(loc)
     }
 
     pub fn fresh(&mut self, prefix: &str) -> String {
@@ -295,9 +366,10 @@ impl<'a> Emitter<'a> {
         for (idx, key) in matching {
             let demand = self.demand_name(key, &format!("chk{idx}"))?;
             let cr = self.fresh("cr");
+            let site_loc = self.intern_cur_loc();
             self.push(format!(
                 "const {cr} = ({demand}())({val_expr});\n\
-                 if ({cr}.tag === \"Err\") __fail(String({cr}.value?.__blame ?? {cr}.value));"
+                 if ({cr}.tag === \"Err\") __failBlame({cr}.value, {site_loc});"
             ));
         }
         Ok(())
@@ -345,15 +417,26 @@ impl<'a> Emitter<'a> {
                             .collect::<Vec<_>>()
                             .join("\n");
                         let fn_var = self.fresh("ctor");
-                        self.push(format!(
-                            "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
-                        ));
+                        if self.provenance {
+                            let site_loc = self.intern_node_loc(node);
+                            self.push(format!(
+                                "const {fn_var} = (_p) => {{ {check_body} return __tag({{ tag: {vlit}, value: _p }}, {site_loc}); }};"
+                            ));
+                        } else {
+                            self.push(format!(
+                                "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
+                            ));
+                        }
                         return Ok(fn_var);
                     }
                     let eff = self.effective_ty(node)?;
                     let vname = self.layout.info(eff).variant_names[index as usize].clone();
                     let vlit = serde_json::to_string(&vname).unwrap();
                     self.emit_construction_check(eff, PropertySite::Variant(index), "null")?;
+                    if self.provenance {
+                        let site_loc = self.intern_node_loc(node);
+                        return Ok(format!("__tag({{ tag: {vlit} }}, {site_loc})"));
+                    }
                     return Ok(format!("{{ tag: {vlit} }}"));
                 }
                 MemberSelection::NewtypeConstructor => {
@@ -523,6 +606,7 @@ impl<'a> Emitter<'a> {
         let ty = self.effective_ty(node)?;
         let kind = self.layout.info(ty).kind;
         let fields = children_with_role(self.mir, node, Role::Field);
+        let site_loc = self.intern_node_loc(node);
         if kind == JsTypeKind::Dict {
             let out = self.fresh("dict");
             let mut acc: Option<String> = None;
@@ -538,7 +622,7 @@ impl<'a> Emitter<'a> {
                     pairs.push(format!("[{nlit}, {val}]"));
                 } else {
                     if !pairs.is_empty() {
-                        let p = format!("__dictNew([{}])", pairs.join(", "));
+                        let p = format!("__dictNew([{}], {site_loc})", pairs.join(", "));
                         pairs.clear();
                         acc = Some(match acc {
                             Some(prev) => format!("__dictMerge({prev}, {p})"),
@@ -553,13 +637,18 @@ impl<'a> Emitter<'a> {
                 }
             }
             if !pairs.is_empty() || acc.is_none() {
-                let p = format!("__dictNew([{}])", pairs.join(", "));
+                let p = format!("__dictNew([{}], {site_loc})", pairs.join(", "));
                 acc = Some(match acc {
                     Some(prev) => format!("__dictMerge({prev}, {p})"),
                     None => p,
                 });
             }
-            self.push(format!("const {out} = {};", acc.unwrap()));
+            let init = acc.unwrap();
+            if self.provenance {
+                self.push(format!("const {out} = __tag({init}, {site_loc});"));
+            } else {
+                self.push(format!("const {out} = {init};"));
+            }
             return Ok(out);
         }
 
@@ -607,6 +696,9 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        if self.provenance {
+            self.push(format!("__tag({out}, {site_loc});"));
+        }
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
         }
@@ -637,6 +729,10 @@ impl<'a> Emitter<'a> {
             ));
         }
         let ty = self.effective_ty(node)?;
+        if self.provenance {
+            let site_loc = self.intern_node_loc(node);
+            self.push(format!("__tag({out}, {site_loc});"));
+        }
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
         }
@@ -647,7 +743,12 @@ impl<'a> Emitter<'a> {
         let left = self.emit_expr(child(self.mir, node, Role::Left)?)?;
         let right = self.emit_expr(child(self.mir, node, Role::Right)?)?;
         let out = self.fresh("upd");
-        self.push(format!("const {out} = {{ ...{left}, ...{right} }};"));
+        if self.provenance {
+            let site_loc = self.intern_node_loc(node);
+            self.push(format!("const {out} = __tag({{ ...{left}, ...{right} }}, {site_loc});"));
+        } else {
+            self.push(format!("const {out} = {{ ...{left}, ...{right} }};"));
+        }
         let ty = self.effective_ty(node)?;
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
@@ -661,7 +762,10 @@ impl<'a> Emitter<'a> {
         let ty = self.ty(op_node)?;
         let out = self.fresh("un");
         match (&self.mir.types[ty.index()].constructor, op) {
-            (T::Int, U::Negate) => self.push(format!("const {out} = __int(-({val}));")),
+            (T::Int, U::Negate) => {
+                let loc_id = self.intern_node_loc(node);
+                self.push(format!("const {out} = __int(-({val}), {loc_id});"));
+            }
             (T::Int, U::BitNot | U::Not) => {
                 self.push(format!("const {out} = Number(~BigInt({val}));"));
             }
@@ -714,12 +818,13 @@ impl<'a> Emitter<'a> {
                 self.push(format!("const {out} = (__cmpStr({left}, {right}) {cmp});"));
             }
             T::Int => {
+                let loc_id = self.intern_node_loc(node);
                 let expr = match op {
-                    B::Add => format!("__int({left} + {right})"),
-                    B::Subtract => format!("__int({left} - {right})"),
-                    B::Multiply => format!("__int({left} * {right})"),
-                    B::Divide => format!("__idiv({left}, {right})"),
-                    B::Remainder => format!("__irem({left}, {right})"),
+                    B::Add => format!("__int({left} + {right}, {loc_id})"),
+                    B::Subtract => format!("__int({left} - {right}, {loc_id})"),
+                    B::Multiply => format!("__int({left} * {right}, {loc_id})"),
+                    B::Divide => format!("__idiv({left}, {right}, {loc_id})"),
+                    B::Remainder => format!("__irem({left}, {right}, {loc_id})"),
                     B::BitAnd => format!("Number(BigInt({left}) & BigInt({right}))"),
                     B::BitOr => format!("Number(BigInt({left}) | BigInt({right}))"),
                     B::BitXor => format!("Number(BigInt({left}) ^ BigInt({right}))"),
@@ -732,12 +837,13 @@ impl<'a> Emitter<'a> {
                 self.push(format!("const {out} = {expr};"));
             }
             T::Float => {
+                let loc_id = self.intern_node_loc(node);
                 let expr = match op {
-                    B::Add => format!("__float({left} + {right})"),
-                    B::Subtract => format!("__float({left} - {right})"),
-                    B::Multiply => format!("__float({left} * {right})"),
-                    B::Divide => format!("__float({left} / {right})"),
-                    B::Remainder => format!("__float({left} % {right})"),
+                    B::Add => format!("__float({left} + {right}, {loc_id})"),
+                    B::Subtract => format!("__float({left} - {right}, {loc_id})"),
+                    B::Multiply => format!("__float({left} * {right}, {loc_id})"),
+                    B::Divide => format!("__float({left} / {right}, {loc_id})"),
+                    B::Remainder => format!("__float({left} % {right}, {loc_id})"),
                     B::LessThan => format!("({left} < {right})"),
                     B::LessThanOrEqual => format!("({left} <= {right})"),
                     B::GreaterThan => format!("({left} > {right})"),
@@ -827,7 +933,8 @@ impl<'a> Emitter<'a> {
         let nlit = serde_json::to_string(name).unwrap();
         let out = self.fresh("fld");
         if self.mir.types[recv_ty.index()].constructor == T::Dict {
-            self.push(format!("const {out} = __dictLookup({recv}, {nlit});"));
+            let loc_id = self.intern_node_loc(node);
+            self.push(format!("const {out} = __dictLookup({recv}, {nlit}, {loc_id});"));
         } else {
             self.push(format!("const {out} = {recv}[{nlit}];"));
         }
@@ -862,13 +969,18 @@ impl<'a> Emitter<'a> {
         let recv = self.emit_expr(recv_node)?;
         let idx = self.emit_expr(child(self.mir, node, Role::Index)?)?;
         let out = self.fresh("ix");
+        let loc_id = self.intern_node_loc(node);
         match self.layout.info(recv_ty).kind {
-            JsTypeKind::Dict => self.push(format!("const {out} = __dictLookup({recv}, {idx});")),
+            JsTypeKind::Dict => {
+                self.push(format!("const {out} = __dictLookup({recv}, {idx}, {loc_id});"));
+            }
             JsTypeKind::Map => {
                 self.needs_map = true;
-                self.push(format!("const {out} = __mapLookup({recv}, {idx});"));
+                self.push(format!("const {out} = __mapLookup({recv}, {idx}, {loc_id});"));
             }
-            JsTypeKind::Array => self.push(format!("const {out} = __idx({recv}, {idx});")),
+            JsTypeKind::Array => {
+                self.push(format!("const {out} = __idx({recv}, {idx}, {loc_id});"));
+            }
             _ => return Err("telora-js: index receiver must be Array, Dict, or Map".into()),
         }
         Ok(out)
@@ -2764,21 +2876,42 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_raise(&mut self, node: HirId, action: BlameAction) -> Result<String, String> {
-        let msg = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+        let msg_node = child(self.mir, node, Role::Value)?;
+        let msg_ty = self.ty(msg_node)?;
+        let is_blame_obj = self.mir.types[msg_ty.index()].constructor
+            == T::Native(telora_core::mir::NativeTypeId::BLAME_ERROR);
+        let msg = self.emit_expr(msg_node)?;
+        let site_loc = self.intern_node_loc(node);
+        let subj_nodes = children_with_role(self.mir, node, Role::Subject);
+        let mut subj_exprs = Vec::with_capacity(subj_nodes.len());
+        for s_node in subj_nodes {
+            let sv = self.emit_expr(s_node)?;
+            let sl = self.intern_node_loc(s_node);
+            subj_exprs.push(format!("__subjLoc({sv}, {sl})"));
+        }
+        let extra = format!("[{}]", subj_exprs.join(", "));
         let out = self.fresh("blame");
         match action {
             BlameAction::Build => {
-                self.push(format!("const {out} = {{ __blame: {msg} }};"));
+                self.push(format!("const {out} = __blame({msg}, {site_loc}, {extra});"));
             }
             BlameAction::Warn => {
-                self.push(format!(
-                    "if (ctx && typeof ctx.onWarn === \"function\") ctx.onWarn(String({msg}?.__blame ?? {msg}));\nconst {out} = null;"
-                ));
+                if is_blame_obj {
+                    self.push(format!("const {out} = __warnBlame({msg}, {site_loc});"));
+                } else {
+                    self.push(format!("const {out} = __warn({msg}, {site_loc}, {extra});"));
+                }
             }
             BlameAction::Fail | BlameAction::Raise => {
-                self.push(format!(
-                    "__fail(String({msg}?.__blame ?? {msg}));\nconst {out} = undefined;"
-                ));
+                if is_blame_obj {
+                    self.push(format!(
+                        "__failBlame({msg}, {site_loc});\nconst {out} = undefined;"
+                    ));
+                } else {
+                    self.push(format!(
+                        "__fail({msg}, {site_loc}, {extra});\nconst {out} = undefined;"
+                    ));
+                }
             }
         }
         Ok(out)

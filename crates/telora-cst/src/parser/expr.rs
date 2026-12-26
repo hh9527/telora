@@ -499,6 +499,16 @@ impl Parser<'_> {
                     self.bump();
                     self.stack.push(Frame::Finish);
                     self.stack.push(Frame::Expr { min_bp: 0 });
+                } else if self.at(Token::Dollar)
+                    && self.nth(1) == Token::LParen
+                    && self.nth(2) == Token::Ellipsis
+                {
+                    self.builder.start(Rule::SpliceSpreadExpr);
+                    self.bump(); // $
+                    self.bump(); // (
+                    self.bump(); // ...
+                    self.stack.push(Frame::EnumVariantAfterLParen); // ) + finish
+                    self.stack.push(Frame::Expr { min_bp: 0 });
                 } else {
                     self.builder.start(Rule::DictField);
                     self.step_expr(Frame::DictFieldAfterDecorators);
@@ -528,6 +538,11 @@ impl Parser<'_> {
                 {
                     self.stack.push(Frame::DictFieldAfterStringKey);
                     self.stack.push(Frame::StringLiteral);
+                } else if self.at(Token::Dollar) && self.nth(1) == Token::LParen {
+                    self.stack.push(Frame::DictFieldAfterStringKey);
+                    self.builder.start(Rule::SpliceExpr);
+                    self.bump(); // $
+                    self.stack.push(Frame::SpliceAfterDollar);
                 } else {
                     self.err_here("invalid syntax, expected dict field name");
                     self.builder.finish();
@@ -593,9 +608,37 @@ impl Parser<'_> {
                     self.builder.finish();
                     return;
                 }
-                self.builder.start(Rule::Parameter);
-                self.expect_ident();
-                self.stack.push(Frame::ParamsList { first: false });
+                if self.at(Token::Dollar)
+                    && self.nth(1) == Token::LParen
+                    && self.nth(2) == Token::Ellipsis
+                {
+                    self.stack.push(Frame::ParamsList { first: false });
+                    self.builder.start(Rule::SpliceSpreadExpr);
+                    self.bump(); // $
+                    self.bump(); // (
+                    self.bump(); // ...
+                    self.stack.push(Frame::EnumVariantAfterLParen); // ) + finish
+                    self.stack.push(Frame::Expr { min_bp: 0 });
+                } else if self.at(Token::Dollar) && self.nth(1) == Token::LParen {
+                    self.builder.start(Rule::Parameter);
+                    self.stack.push(Frame::ParamsList { first: false });
+                    self.stack.push(Frame::ParamAfterSpliceName);
+                    self.builder.start(Rule::SpliceExpr);
+                    self.bump(); // $
+                    self.stack.push(Frame::SpliceAfterDollar);
+                } else {
+                    self.builder.start(Rule::Parameter);
+                    self.expect_ident();
+                    self.stack.push(Frame::ParamsList { first: false });
+                    if self.eat(Token::Colon) {
+                        self.stack.push(Frame::ParamAfterName);
+                        self.stack.push(Frame::Expr { min_bp: 0 });
+                    } else {
+                        self.builder.finish(); // Parameter
+                    }
+                }
+            }
+            Frame::ParamAfterSpliceName => {
                 if self.eat(Token::Colon) {
                     self.stack.push(Frame::ParamAfterName);
                     self.stack.push(Frame::Expr { min_bp: 0 });

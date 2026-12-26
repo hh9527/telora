@@ -629,6 +629,7 @@ impl Mir {
             }
         }
         let construction_inputs = self.record_construction_inputs();
+        let quoted_nodes = self.quote_template_nodes();
         if !self.symbols_closed
             || !self.types_solved
             || self
@@ -708,7 +709,8 @@ impl Mir {
             || !self.valid_callable_boundaries()
             || self.propagation_boundaries.len() != self.hir.len()
             || self.hir.iter().enumerate().any(|(node, hir)| {
-                matches!(hir.kind, HirKind::Propagate)
+                !quoted_nodes[node]
+                    && matches!(hir.kind, HirKind::Propagate)
                     && self.propagation_boundaries[node]
                         .is_none_or(|boundary| boundary.index() >= self.hir.len())
             })

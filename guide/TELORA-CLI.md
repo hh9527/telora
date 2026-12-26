@@ -23,6 +23,12 @@ Telora 从当前目录向上查找最近的 `telora-config.json`，因此命令�
 
 ```text
 telora -C examples/my-crate eval @src/model:answer
+telora -C examples/my-crate eval @src/grammar:emit --raw -o src/syntax.telora
+```
+
+`eval` 默认要求导出 `std/value.Value` 并输出 JSON；追加 `--raw` 时允许导出 `String` 或 `Value::String` 并原样输出（不加 JSON 引号和额外换行）；`-o PATH` 将结果写入指定文件（自动创建父目录）。
+
+```text
 telora -C examples/my-crate run @src/model < request.json
 telora -C examples/my-crate run @src/lib < request.json
 telora -C examples/my-crate run @src/lib --source knowledge=model.json < request.json
