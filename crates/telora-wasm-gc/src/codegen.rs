@@ -1090,6 +1090,20 @@ pub fn compile_with_mode_and_sdk(
             )?);
         }
     }
+    if let (Some(fn_grow), Some(fn_lex_tok), Some(fn_lex_one), Some(fn_ensure)) = (
+        plan.fn_par_grow_i32,
+        plan.fn_par_lex_token,
+        plan.fn_par_lex_one,
+        plan.fn_par_ensure,
+    ) {
+        internal_helpers.extend(crate::emit_parser::build_parser_helpers(
+            &mut types,
+            fn_grow,
+            fn_lex_tok,
+            fn_lex_one,
+            fn_ensure,
+        ));
+    }
 
     let first_helper_idx =
         crate::host_abi::HOST_IMPORT_COUNT + plan.functions.len() as u32 + internal_helpers.len() as u32;
