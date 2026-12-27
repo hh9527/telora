@@ -1667,9 +1667,9 @@ impl Emitter<'_> {
             let val = self.expression(part)?;
             let kind = &self.mir.types[self.effective_ty(part)?.index()].constructor;
             if *kind == T::String {
-                acc = self.emit_fmt_append_str(node, acc, val)?;
+                acc = self.emit_fmt_append_str(node, acc, val, crate::types::FMT_KIND_STR)?;
             } else if matches!(kind, T::Native(id) if (id.module, id.slot) == (20, 1)) {
-                acc = self.emit_fmt_append_fmt(node, acc, val)?;
+                acc = self.emit_fmt_append_fmt(node, acc, val, crate::types::FMT_KIND_FMT)?;
             } else {
                 return Err("WasmGC: interpolation part lacks String/Fmt type".into());
             }

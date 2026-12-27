@@ -14,11 +14,9 @@ fn run_js_answer(source: &str) -> serde_json::Value {
         .parent()
         .unwrap()
         .to_path_buf();
-    let compiler_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_compiler_wasm.wasm");
-    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host_wasm.wasm");
-    let driver = repo.join("crates/telora-compiler-wasm/js/telora-node.mjs");
+    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver = repo.join("crates/telora-host-wasm/js/telora-node.mjs");
     let payload = serde_json::json!({
-        "compiler": compiler_wasm.to_string_lossy(),
         "host": host_wasm.to_string_lossy(),
         "driver": driver.to_string_lossy(),
         "source": source,
@@ -29,7 +27,6 @@ import fs from "node:fs";
 import {{ createTeloraNodeCompiler }} from {driver_url:?};
 const cfg = {payload};
 const c = createTeloraNodeCompiler({{
-  compilerWasm: fs.readFileSync(cfg.compiler),
   hostWasm: fs.readFileSync(cfg.host),
 }});
 const res = c.compileTeloraToJs({{ root_module: "main", source: cfg.source, export: "answer" }});
@@ -444,6 +441,250 @@ pub def answer: String = {
         .find(|s| mir.symbols[s.index()].name == "computed")
         .unwrap();
     assert!(mir.seal_export(export).is_ok());
+}
+
+#[test]
+fn quote_dynamic_splices_try_type_ascription_and_record_parity() {
+    let src = r#"
+use std::json as json;
+use std::meta as meta;
+
+pub def answer: String = {
+    let k = "alpha";
+    let v = quote!(10);
+    let p = "x";
+    let ps = ["y", "z"];
+    let dyn_fields = [("b", quote!(2)), ("c", quote!(3))];
+    let dyn_updates = [("c", quote!(30))];
+    let base = quote!({ a: 1, b: 0, c: 0 });
+    let rec_ty = meta::TypeRef::Record([("a", meta::TypeRef::Int), ("b", meta::TypeRef::Int), ("c", meta::TypeRef::Int)]);
+    let tri_sym: meta::Sym = { module: "", name: "Tri" };
+    let tri_ty = meta::TypeRef::Named((tri_sym, [].ty!(Array(meta::TypeRef))));
+    let loc0 = meta::loc("mini.dsl", 0, 10);
+    let f_a: meta::FieldDecl = { name: "a", ty: meta::TypeRef::Int, attrs: [].ty!(Array(meta::AttrInstance)), loc: loc0 };
+    let f_b: meta::FieldDecl = { name: "b", ty: meta::TypeRef::Int, attrs: [].ty!(Array(meta::AttrInstance)), loc: loc0 };
+    let f_c: meta::FieldDecl = { name: "c", ty: meta::TypeRef::Int, attrs: [].ty!(Array(meta::AttrInstance)), loc: loc0 };
+    let tri_decl: meta::TypeDecl = {
+        sym: tri_sym,
+        kind: meta::TypeKind::Struct,
+        type_params: [].ty!(Array(String)),
+        fields: [f_a, f_b, f_c],
+        variants: [].ty!(Array(meta::VariantDecl)),
+        attrs: [].ty!(Array(meta::AttrInstance)),
+        loc: loc0,
+    };
+    let body = quote!(42);
+
+    let blk = quote!({
+        let $(k) = $(v);
+        $(body)
+    });
+    let wrapped_blk = meta::with_span("mini.dsl", 0, 10, quote!({ $(blk) }));
+    let lam = quote!(fn($(p), $(...ps)) { x + y + z });
+    let dict = quote!(({ a: 1, $(...dyn_fields) }).ty!($(rec_ty)));
+    let keyed = quote!({ $(k): 7 });
+    let updated = quote!(($(base).ty!($(tri_ty))) <~ { $(...dyn_updates) });
+    let static_asc = quote!(ty!(1, Int));
+    let try_raw = quote!($(quote!(r))?);
+    let try_expr = quote!(fn(r) { Some($(try_raw) + 1) });
+
+    let d1: meta::DefDecl = {
+        name: "blk_val",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Int),
+        body: wrapped_blk,
+        loc: Some(meta::loc("mini.dsl", 0, 10)),
+    };
+    let d2: meta::DefDecl = {
+        name: "sum3",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Fn(([meta::TypeRef::Int, meta::TypeRef::Int, meta::TypeRef::Int], meta::TypeRef::Int))),
+        body: lam,
+        loc: None,
+    };
+    let d3: meta::DefDecl = {
+        name: "dict_a",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(rec_ty),
+        body: dict,
+        loc: None,
+    };
+    let d4: meta::DefDecl = {
+        name: "keyed_alpha",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Record([("alpha", meta::TypeRef::Int)])),
+        body: keyed,
+        loc: None,
+    };
+    let d5: meta::DefDecl = {
+        name: "updated_c",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(tri_ty),
+        body: updated,
+        loc: None,
+    };
+    let d6: meta::DefDecl = {
+        name: "one",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Int),
+        body: static_asc,
+        loc: None,
+    };
+    let d7: meta::DefDecl = {
+        name: "inc_opt",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Fn(([meta::TypeRef::Option(meta::TypeRef::Int)], meta::TypeRef::Option(meta::TypeRef::Int)))),
+        body: try_expr,
+        loc: None,
+    };
+    let d8: meta::DefDecl = {
+        name: "answer",
+        is_pub: True,
+        type_params: [].ty!(Array(String)),
+        ty: Some(meta::TypeRef::Int),
+        body: quote!(
+            blk_val
+            + sum3(1, 2, 3)
+            + dict_a.b
+            + keyed_alpha.alpha
+            + updated_c.c
+            + one
+            + match inc_opt(Some(5)) { Some(n) => n, None => 0 }
+        ),
+        loc: None,
+    };
+    let m: meta::Module = {
+        types: [tri_decl],
+        defs: [d1, d2, d3, d4, d5, d6, d7, d8],
+        inherent_impls: [].ty!(Array(meta::InherentImplDecl)),
+        trait_impls: [].ty!(Array(meta::TraitImplDecl)),
+    };
+    json::encode(m)
+};
+"#;
+    let w = eval_val(src);
+    let GcValue::String(w_json) = w else {
+        panic!("expected string, got {w:?}");
+    };
+    let j = run_js_answer(src);
+    let j_json = j.as_str().expect("expected JS string");
+    assert_eq!(w_json, j_json, "dynamic quote! WasmGC vs JS JSON mismatch");
+
+    let meta: telora_core::meta_lower::MetaModule =
+        serde_json::from_str(&w_json).expect("deserialize MetaModule");
+    let inv: Vec<telora_core::module_resolve::ModuleSpec> = telora_core::static_sources::BUILTINS
+        .iter()
+        .map(|&(name, _)| telora_core::module_resolve::ModuleSpec {
+            native: telora_core::static_sources::native_module(name),
+            name: name.to_owned(),
+            kind: telora_core::mir::ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        })
+        .chain(std::iter::once(telora_core::module_resolve::ModuleSpec {
+            native: None,
+            name: "dynq".into(),
+            kind: telora_core::mir::ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        }))
+        .collect();
+    let mut mir = telora_core::module_resolve::resolve_with_meta_root(
+        inv,
+        "dynq",
+        "mini.dsl",
+        "0123456789".to_owned(),
+        &meta,
+        |_, name| {
+            telora_core::static_sources::BUILTINS
+                .iter()
+                .find(|&&(n, _)| n == name)
+                .map(|&(_, t)| t.to_owned())
+                .ok_or_else(|| format!("missing builtin {name}"))
+        },
+    );
+    assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+    telora_core::symbol_resolve::resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "symbol diags: {:?}", mir.diagnostics);
+    telora_core::type_resolve::resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "type diags: {:?}", mir.diagnostics);
+    let export = mir
+        .exports
+        .iter()
+        .flatten()
+        .copied()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .unwrap();
+    let sealed = mir.seal_export(export).expect("seal MetaModule export");
+
+    // Compile generated MetaModule to BOTH WasmGC and JS and verify identical answer:
+    // 42 + 6 + 2 + 7 + 30 + 1 + 6 = 94
+    let engine = crate::GcEngine::new(crate::GcRuntimeConfig::default()).expect("gc engine");
+    let compiled = crate::GcCompiled::compile(&engine, &sealed).expect("compile MetaModule wasm");
+    let exec = crate::GcSession::eval(&engine, &compiled).expect("eval MetaModule wasm");
+    assert!(exec.trap.is_none(), "unexpected trap: {:?}", exec.trap);
+    assert_eq!(exec.value, Some(GcValue::Int(94)));
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let host_wasm = repo.join("target/wasm32-unknown-unknown/release/telora_host.wasm");
+    let driver = repo.join("crates/telora-host-wasm/js/telora-node.mjs");
+    let payload = serde_json::json!({
+        "host": host_wasm.to_string_lossy(),
+        "meta_module": serde_json::from_str::<serde_json::Value>(&w_json).unwrap(),
+    });
+    let script = format!(
+        r#"
+import fs from "node:fs";
+import {{ createTeloraNodeCompiler }} from {driver_url:?};
+const cfg = {payload};
+const c = createTeloraNodeCompiler({{
+  hostWasm: fs.readFileSync(cfg.host),
+}});
+const res = c.compileMetaModuleToJs({{
+  root_module: "dynq",
+  dsl_source_name: "mini.dsl",
+  dsl_source: "0123456789",
+  meta_module: cfg.meta_module,
+  export: "answer",
+}});
+if (!res.ok) {{
+  console.error(JSON.stringify(res));
+  process.exit(1);
+}}
+const ans = await c.runJs(res.js, "answer");
+process.stdout.write(JSON.stringify(ans));
+"#,
+        driver_url = format!("file://{}", driver.display()),
+        payload = serde_json::to_string(&payload).unwrap(),
+    );
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "node JS MetaModule execution failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let js_val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse JS JSON output");
+    assert_eq!(js_val, serde_json::json!(94));
 }
 
 #[test]
@@ -1549,4 +1790,928 @@ pub def answer: (Int, Int, Int, Bool, Int, Int, Bool, Int) = {
     assert_eq!(js_arr[5].as_i64(), Some(err2));
     assert_eq!(js_arr[6].as_bool(), Some(lossless2));
     assert_eq!(js_arr[7].as_i64(), Some(bindings_len));
+}
+
+#[test]
+fn precompiled_telora_bindings_and_typed_cst_views_parity() {
+    let gen_src = r#"
+use std::array as array;
+use std::lexer as lex;
+use std::meta as meta;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "mini_lang",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+            ("Star", "*"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr"),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [
+                par::n_infix_left(10, "Plus", "BinaryExpr"),
+                par::n_infix_left(20, "Star", "BinaryExpr"),
+            ],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (String, String, Bool, Bool) = {
+    let raw_b = b"\0\x00\x54\x4c\xff";
+    let q1 = quote!(b"\0\x54\xff");
+    let q2 = quote!($(raw_b));
+    let ok_q1 = match q1 { meta::Expr::LitBytes(h) => h == "0054ff", _ => False };
+    let ok_q2 = match q2 { meta::Expr::LitBytes(h) => h == "0000544cff", _ => False };
+    (par::emit_telora_bindings(g), par::bytes_to_telora_lit(raw_b), ok_q1, ok_q2)
+};
+"#;
+    let w_gen = eval_val(gen_src);
+    let GcValue::Tuple(gf) = &w_gen else { panic!("expected tuple, got {w_gen:?}"); };
+    let GcValue::String(generated_mod) = &gf[0] else { panic!("expected generated module"); };
+    let GcValue::String(raw_lit) = &gf[1] else { panic!("expected bytes lit"); };
+    assert_eq!(raw_lit, "b\"\\0\\0TL\\xff\"");
+    assert_eq!(gf[2], GcValue::Bool(true), "quote!(b\"...\") mismatch");
+    assert_eq!(gf[3], GcValue::Bool(true), "quote!($(bytes)) mismatch");
+    assert!(
+        !generated_mod.contains("lex::compile") && !generated_mod.contains("par::compile"),
+        "generated precompiled module must not call compile:\n{generated_mod}"
+    );
+
+    let j_gen = run_js_answer(gen_src);
+    let j_arr = j_gen.as_array().expect("js tuple");
+    assert_eq!(j_arr[0].as_str(), Some(generated_mod.as_str()), "WasmGC vs JS emit_telora_bindings mismatch");
+    assert_eq!(j_arr[1].as_str(), Some(raw_lit.as_str()), "WasmGC vs JS bytes_to_telora_lit mismatch");
+    assert_eq!(j_arr[2].as_bool(), Some(true));
+    assert_eq!(j_arr[3].as_bool(), Some(true));
+
+    // Compile a standalone consumer that embeds the generated precompiled module directly (NO compile!).
+    let consumer = format!(
+        r#"
+{generated_mod}
+
+pub def answer: (Array(String), Int, Bool, Bool, Bool) = {{
+    let src = "let a = 1 + 2 * 3;\nlet b = a + 4;\n";
+    let pair = parse_root(src);
+    let root = pair.0;
+    let tree = pair.1;
+    let stmts = root.let_stmts();
+    let names = array::fold(stmts, [].ty!(Array(String)), fn(acc, st) {{
+        match st.ident_text() {{
+            Some(nm) => array::push(acc, nm),
+            None => acc,
+        }}
+    }});
+    let bins = root.syntax().descendants_of(node_to_id(NodeKind::BinaryExpr));
+    let cast_ok = match array::get(bins, 0) {{
+        Some(sn) => match BinaryExprNode::cast(sn) {{
+            Some(bn) => BinaryExprNode::can_cast(NodeKind::BinaryExpr)
+                && array::length(bn.syntax().elements()) == 3
+                && match array::get(stmts, 0) {{
+                    Some(st) => match st.expr() {{ Some(_) => True, None => False }},
+                    None => False,
+                }},
+            None => False,
+        }},
+        None => False,
+    }};
+    let match_ok = match node_kind_of(root.syntax()) {{
+        Some(NodeKind::Program) => True,
+        _ => False,
+    }};
+    let lossless = tree.reconstruct() == src && !tree.has_errors();
+    (names, array::length(bins), cast_ok, match_ok, lossless)
+}};
+"#
+    );
+    let w_use = eval_val(&consumer);
+    let GcValue::Tuple(uf) = &w_use else { panic!("expected tuple, got {w_use:?}"); };
+    assert_eq!(uf[0], GcValue::Array(vec![GcValue::String("a".into()), GcValue::String("b".into())]));
+    assert_eq!(uf[1], GcValue::Int(3));
+    assert_eq!(uf[2], GcValue::Bool(true));
+    assert_eq!(uf[3], GcValue::Bool(true));
+    assert_eq!(uf[4], GcValue::Bool(true));
+
+    let j_use = run_js_answer(&consumer);
+    assert_eq!(
+        j_use,
+        serde_json::json!([["a", "b"], 3, true, true, true])
+    );
+}
+
+#[test]
+fn tlx2_row_dedup_compact_manifest_and_meta_module_frontend_parity() {
+    use std::collections::BTreeMap;
+    use telora_core::{
+        meta_lower::MetaModule,
+        mir::ModuleKind,
+        module_resolve::{self, ModuleSpec},
+        source::Severity,
+        static_sources::BUILTINS,
+        symbol_resolve, type_resolve,
+    };
+
+    let gen_src = r#"
+use std::array as array;
+use std::json as json;
+use std::lexer as lex;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "meta_fe_demo",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+            ("Star", "*"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr"),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [
+                par::n_infix_left(10, "Plus", "BinaryExpr"),
+                par::n_infix_left(20, "Star", "BinaryExpr"),
+            ],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (Bytes, String) = {
+    let mm = par::emit_precompiled_meta_module(g);
+    (par::grammar_tlx2(g), json::encode(mm))
+};
+"#;
+    // 1) Verify TLX2 row-dedup u16 compression + WasmGC === JS byte-for-byte parity + Rust legacy fallback
+    let w_res = eval_val(gen_src);
+    let GcValue::Tuple(wf) = &w_res else {
+        panic!("expected tuple, got {w_res:?}");
+    };
+    let GcValue::Bytes(tlx2_w) = &wf[0] else {
+        panic!("expected TLX2 bytes");
+    };
+    let GcValue::String(meta_json) = &wf[1] else {
+        panic!("expected MetaModule JSON");
+    };
+    assert_eq!(&tlx2_w[0..4], b"TLX2");
+    let flags = u32::from_le_bytes([tlx2_w[36], tlx2_w[37], tlx2_w[38], tlx2_w[39]]);
+    assert_eq!(flags & 1, 1, "expected TLX2_FLAG_ROW_DEDUP_U16 to be set");
+    let parsed_dedup = DfaTable::parse(tlx2_w).expect("Rust DfaTable::parse compressed TLX2");
+
+    // Rebuild a synthetic legacy flat-u32 TLX2 table from parsed_dedup and verify exact equality
+    let off_ms = 296usize;
+    let off_tr = off_ms + parsed_dedup.mode_count * 4;
+    let off_ac = off_tr + parsed_dedup.trans.len() * 4;
+    let off_ra = off_ac + parsed_dedup.num_states * 2;
+    let mut legacy = vec![0u8; off_ra + parsed_dedup.rule_count * 8];
+    legacy[0..4].copy_from_slice(b"TLX2");
+    legacy[4..8].copy_from_slice(&(parsed_dedup.mode_count as u32).to_le_bytes());
+    legacy[8..12].copy_from_slice(&(parsed_dedup.num_classes as u32).to_le_bytes());
+    legacy[12..16].copy_from_slice(&(parsed_dedup.num_states as u32).to_le_bytes());
+    legacy[16..20].copy_from_slice(&(parsed_dedup.rule_count as u32).to_le_bytes());
+    legacy[20..24].copy_from_slice(&(off_ms as u32).to_le_bytes());
+    legacy[24..28].copy_from_slice(&(off_tr as u32).to_le_bytes());
+    legacy[28..32].copy_from_slice(&(off_ac as u32).to_le_bytes());
+    legacy[32..36].copy_from_slice(&(off_ra as u32).to_le_bytes());
+    legacy[36..40].copy_from_slice(&0u32.to_le_bytes());
+    legacy[40..296].copy_from_slice(&parsed_dedup.byte_class);
+    for (i, &s) in parsed_dedup.mode_starts.iter().enumerate() {
+        legacy[off_ms + i * 4..off_ms + i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    }
+    for (i, &s) in parsed_dedup.trans.iter().enumerate() {
+        legacy[off_tr + i * 4..off_tr + i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+    }
+    for (i, &a) in parsed_dedup.accept.iter().enumerate() {
+        legacy[off_ac + i * 2..off_ac + i * 2 + 2].copy_from_slice(&a.to_le_bytes());
+    }
+    for (i, ra) in parsed_dedup.rule_actions.iter().enumerate() {
+        let b = off_ra + i * 8;
+        legacy[b..b + 2].copy_from_slice(&ra.kind_id.to_le_bytes());
+        legacy[b + 2..b + 4].copy_from_slice(&ra.alt_kind_id.to_le_bytes());
+        legacy[b + 4] = ra.flags;
+        legacy[b + 5] = ra.op;
+        legacy[b + 6] = ra.arg_mode;
+        legacy[b + 7] = ra.arg_param;
+    }
+    let parsed_legacy = DfaTable::parse(&legacy).expect("Rust DfaTable::parse legacy TLX2");
+    assert_eq!(parsed_dedup, parsed_legacy, "compressed vs legacy TLX2 mismatch");
+    assert!(
+        tlx2_w.len() < legacy.len(),
+        "expected compressed TLX2 ({}) < legacy ({})",
+        tlx2_w.len(),
+        legacy.len()
+    );
+
+    // 2) Import emit_precompiled_meta_module as a zero-source MetaModule
+    let meta_mod: MetaModule = serde_json::from_str(meta_json).expect("deserialize MetaModule JSON");
+    let consumer_src = r#"
+use std::array as array;
+use my_fe::{ parse_root, node_to_id, node_kind_of, NodeKind, BinaryExprNode };
+
+pub def answer: (Array(String), Int, Bool, Bool, Bool) = {
+    let src = "let a = 1 + 2 * 3;\nlet b = a + 4;\n";
+    let pair = parse_root(src);
+    let root = pair.0;
+    let tree = pair.1;
+    let stmts = root.let_stmts();
+    let names = array::fold(stmts, [].ty!(Array(String)), fn(acc, st) {
+        match st.ident_text() {
+            Some(nm) => array::push(acc, nm),
+            None => acc,
+        }
+    });
+    let bins = root.syntax().descendants_of(node_to_id(NodeKind::BinaryExpr));
+    let cast_ok = match array::get(bins, 0) {
+        Some(sn) => match BinaryExprNode::cast(sn) {
+            Some(bn) => BinaryExprNode::can_cast(NodeKind::BinaryExpr)
+                && array::length(bn.syntax().elements()) == 3
+                && match array::get(stmts, 0) {
+                    Some(st) => match st.expr() { Some(_) => True, None => False },
+                    None => False,
+                },
+            None => False,
+        },
+        None => False,
+    };
+    let match_ok = match node_kind_of(root.syntax()) {
+        Some(NodeKind::Program) => True,
+        _ => False,
+    };
+    let lossless = tree.reconstruct() == src && !tree.has_errors();
+    (names, array::length(bins), cast_ok, match_ok, lossless)
+};
+"#;
+    let mut inventory: Vec<ModuleSpec> = BUILTINS
+        .iter()
+        .map(|&(name, _)| ModuleSpec {
+            native: telora_core::static_sources::native_module(name),
+            name: name.into(),
+            kind: ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" { vec![] } else { vec!["std/prelude".into()] },
+        })
+        .collect();
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "my_fe".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "main".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    let mut meta_map = BTreeMap::new();
+    meta_map.insert("my_fe".into(), ("my_fe (meta)".into(), String::new(), &meta_mod));
+    let mut mir = module_resolve::resolve_with_meta_modules(
+        inventory,
+        &["main".into()],
+        meta_map,
+        |_, name| {
+            if name == "main" {
+                Ok(consumer_src.into())
+            } else {
+                BUILTINS
+                    .iter()
+                    .find(|(b, _)| *b == name)
+                    .map(|(_, s)| (*s).to_owned())
+                    .ok_or_else(|| format!("missing {name}"))
+            }
+        },
+    );
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "module_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    symbol_resolve::resolve(&mut mir);
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "symbol_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    type_resolve::resolve(&mut mir);
+    assert!(
+        !mir.diagnostics.iter().any(|d| d.severity == Severity::Error),
+        "type_resolve errors: {:?}",
+        mir.diagnostics
+    );
+    let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("root unbound");
+    };
+    let ans_sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("answer export");
+    let exe = mir.seal_export(ans_sym).expect("seal_export");
+    let compiled = crate::codegen::compile_export(&exe).expect("compile_export");
+
+    // 3) Verify compact telora.gc.manifest round-trip + legacy array JSON compatibility
+    let art = crate::artifact::read_artifact(&compiled.wasm_bytes).expect("read_artifact");
+    assert_eq!(art.manifest.types.len(), compiled.manifest.types.len());
+    let manifest_val = serde_json::to_value(&compiled.manifest).expect("manifest to_value");
+    assert!(
+        manifest_val["types"].is_object()
+            && manifest_val["types"]["len"].is_u64()
+            && manifest_val["types"]["items"].is_array(),
+        "expected sparse compact manifest.types"
+    );
+    let mut legacy_manifest_val = manifest_val.clone();
+    let expanded_types = serde_json::to_value(&compiled.manifest.types).expect("types vec");
+    legacy_manifest_val["types"] = expanded_types;
+    let legacy_decoded: crate::types::Manifest =
+        serde_json::from_value(legacy_manifest_val).expect("deserialize legacy array manifest");
+    assert_eq!(legacy_decoded.types.len(), compiled.manifest.types.len());
+
+    // Execute compiled WasmGC module in Wasmtime
+    let engine = crate::GcEngine::new(crate::GcRuntimeConfig::default()).expect("engine");
+    let gc_compiled = crate::GcCompiled::compile(&engine, &exe).expect("gc compile");
+    let outcome = crate::GcSession::eval(&engine, &gc_compiled).expect("gc eval");
+    assert!(outcome.trap.is_none(), "trap: {:?}, diags: {:?}", outcome.trap, outcome.diagnostics);
+    let val = outcome.value.expect("expected value");
+    let GcValue::Tuple(uf) = &val else { panic!("expected tuple, got {val:?}"); };
+    assert_eq!(uf[0], GcValue::Array(vec![GcValue::String("a".into()), GcValue::String("b".into())]));
+    assert_eq!(uf[1], GcValue::Int(3));
+    assert_eq!(uf[2], GcValue::Bool(true));
+    assert_eq!(uf[3], GcValue::Bool(true));
+    assert_eq!(uf[4], GcValue::Bool(true));
+}
+
+#[test]
+fn lsp_line_index_offset_nav_and_diagnostics_parity() {
+    let source = r#"
+use std::array as array;
+use std::lexer as lex;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "lsp_mini",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwLet", "let"),
+            ("Eq", "="),
+            ("Semi", ";"),
+            ("Plus", "+"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("LetStmt").many()),
+        par::n_rule("LetStmt", par::n_seq([
+            par::n_tok("KwLet"),
+            par::n_expect("Ident"),
+            par::n_expect("Eq"),
+            par::n_ref("Expr").req(),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([par::n_tok("Int"), par::n_tok("Ident")]),
+            prefix: [],
+            infix: [par::n_infix_left(10, "Plus", "BinaryExpr")],
+            postfix: [],
+        })),
+    ],
+});
+
+pub def answer: (Int, String, Int, Int, Int, Int, Int, Int, String, String, String, String, String, Int, String) = {
+    # 1) LineIndex with CRLF, CJK (3B, UTF-16=1), and Emoji (4B, UTF-16=2)
+    let sample = "let a = 甲😀;\r\nlet b = 1;";
+    let li = par::line_index(sample);
+    let after_emoji = 15; # "let a = "(8) + "甲"(3) + "😀"(4)
+    let lc = li.line_col(after_emoji);
+    let lp = li.lsp_pos(after_emoji);
+    let inv_exact = li.offset_of(lp);
+    let inv_mid = li.offset_of({ line: 0, character: 10 }); # inside surrogate pair -> clamp to byte 11
+    let inv_l2 = li.offset_of({ line: 1, character: 4 }); # "let " on line 2 -> byte 14 + 4 = 18
+
+    # 2) Offset navigation
+    let ok_src = "let foo = 1 + 2;\n";
+    let tree = g.parse(ok_src);
+    let tok_inside = match tree.token_at_offset(5) { Some(tk) => tk.text(), None => "" };
+    let tok_left_edge = match tree.token_covering_offset(4) { Some(tk) => tk.text(), None => "" };
+    let tok_right_edge = match tree.token_covering_offset(7) { Some(tk) => tk.text(), None => "" };
+    let tok_eof = match tree.token_covering_offset(17) { Some(tk) => tk.text(), None => "" };
+    let anc = tree.ancestors_at_offset(10); # "1" inside BinaryExpr inside Expr inside LetStmt inside Program
+    let inner_name = g.node_name(tree.node_at_offset(10).kind());
+    let enc_stmt = match tree.enclosing_of(10, g.node_id("LetStmt")) {
+        Some(sn) => g.node_name(sn.kind()),
+        None => "",
+    };
+    let cov_name = g.node_name(tree.covering_node(10, 15).kind());
+
+    # 3) Friendly diagnostics & snippet rendering
+    let bad_src = "let x = 1\nlet y = ;";
+    let bad_tree = g.parse(bad_src);
+    let diags = g.diagnostics(bad_tree, bad_src);
+    let formatted = g.format_diagnostics("demo.mini", bad_tree, bad_src);
+    (
+        li.line_count(),
+        li.line_text(0),
+        lc.line,
+        lc.col,
+        lp.character,
+        inv_exact,
+        inv_mid,
+        inv_l2,
+        tok_inside,
+        tok_left_edge,
+        tok_right_edge,
+        tok_eof,
+        enc_stmt,
+        array::length(anc),
+        formatted,
+    )
+};
+"#;
+    let w_val = eval_val(source);
+    let GcValue::Tuple(f) = &w_val else {
+        panic!("expected tuple, got {w_val:?}");
+    };
+    assert_eq!(f[0], GcValue::Int(2)); // line_count
+    assert_eq!(f[1], GcValue::String("let a = 甲😀;".into())); // line_text(0) strips \r\n
+    assert_eq!(f[2], GcValue::Int(1)); // lc.line
+    assert_eq!(f[3], GcValue::Int(11)); // lc.col (8 + 1 + 1 + 1)
+    assert_eq!(f[4], GcValue::Int(11)); // lsp utf-16 character (8 + 1 + 2)
+    assert_eq!(f[5], GcValue::Int(15)); // inv_exact
+    assert_eq!(f[6], GcValue::Int(11)); // inv_mid clamps before surrogate pair
+    assert_eq!(f[7], GcValue::Int(22)); // "let a = 甲😀;\r\n"(18) + 4 = 22
+    assert_eq!(f[8], GcValue::String("foo".into())); // token_at_offset(5)
+    assert_eq!(f[9], GcValue::String("foo".into())); // |foo
+    assert_eq!(f[10], GcValue::String("foo".into())); // foo| (prefers non-trivia left)
+    assert_eq!(f[11], GcValue::String("\n".into())); // EOF covers trailing newline token
+    assert_eq!(f[12], GcValue::String("LetStmt".into())); // enclosing_of
+    let anc_len = match f[13] { GcValue::Int(n) => n, ref v => panic!("anc_len: {v:?}") };
+    assert!(anc_len >= 3, "expected ancestor chain depth >= 3, got {anc_len}");
+    let GcValue::String(formatted) = &f[14] else {
+        panic!("expected formatted string");
+    };
+    assert!(formatted.contains("demo.mini:"), "missing filename: {formatted}");
+    assert!(formatted.contains("error:"), "missing error header: {formatted}");
+    assert!(formatted.contains("';'"), "expected quoted fixed token: {formatted}");
+    assert!(formatted.contains("^"), "missing caret underline: {formatted}");
+
+    let j_val = run_js_answer(source);
+    let ja = j_val.as_array().expect("js tuple");
+    assert_eq!(ja[0].as_i64(), Some(2));
+    assert_eq!(ja[1].as_str(), Some("let a = 甲😀;"));
+    assert_eq!(ja[2].as_i64(), Some(1));
+    assert_eq!(ja[3].as_i64(), Some(11));
+    assert_eq!(ja[4].as_i64(), Some(11));
+    assert_eq!(ja[5].as_i64(), Some(15));
+    assert_eq!(ja[6].as_i64(), Some(11));
+    assert_eq!(ja[7].as_i64(), Some(22));
+    assert_eq!(ja[8].as_str(), Some("foo"));
+    assert_eq!(ja[9].as_str(), Some("foo"));
+    assert_eq!(ja[10].as_str(), Some("foo"));
+    assert_eq!(ja[11].as_str(), Some("\n"));
+    assert_eq!(ja[12].as_str(), Some("LetStmt"));
+    assert_eq!(ja[13].as_i64(), Some(anc_len));
+    assert_eq!(ja[14].as_str(), Some(formatted.as_str()), "WasmGC vs JS formatted diagnostic mismatch");
+}
+
+#[test]
+fn named_fields_pratt_helpers_and_precompiled_bindings_parity() {
+    use std::collections::BTreeMap;
+    use telora_core::{
+        cst::{CompiledFrontend, StaticTokenRepr, SyntaxSchema},
+        meta_lower::MetaModule,
+        mir::ModuleKind,
+        module_resolve::{self, ModuleSpec},
+        source::Severity,
+        static_sources::BUILTINS,
+        symbol_resolve, type_resolve,
+    };
+
+    let gen_src = r#"
+use std::array as array;
+use std::json as json;
+use std::lexer as lex;
+use std::parser as par;
+
+def g: par::CompiledGrammar = par::define_grammar({
+    name: "field_demo",
+    error_token: "Error",
+    trivia: ["Space", "Nl"],
+    root_node: "Program",
+    error_node: "ErrorNode",
+    lex_rules: par::lex_concat([
+        par::lex_lits("Normal", [
+            ("KwFor", "for"),
+            ("KwAs", "as"),
+            ("Semi", ";"),
+            ("Path", "::"),
+            ("Arrow", "->"),
+            ("Plus", "+"),
+            ("Minus", "-"),
+            ("LParen", "("),
+            ("RParen", ")"),
+        ]),
+        [
+            par::lex_rule_in("Normal", "Space", lex::chars(" \t").plus()),
+            par::lex_rule_in("Normal", "Nl", lex::chars("\n\r").plus()),
+            par::lex_rule_in("Normal", "Ident", lex::seq([lex::chars("a-zA-Z_"), lex::chars("a-zA-Z0-9_").star()])),
+            par::lex_rule_in("Normal", "Int", lex::chars("0-9").plus()),
+        ],
+    ]),
+    parser_rules: [
+        par::n_rule("Program", par::n_ref("Stmt").many()),
+        par::n_rule("PathName", par::n_seq([
+            par::n_tok("Ident"),
+            par::n_seq([par::n_tok("Path"), par::n_tok("Ident")]).many(),
+        ])),
+        par::n_rule("Stmt", par::n_seq([
+            par::n_tok("KwFor"),
+            par::n_ref("Expr").opt().field("init"),
+            par::n_expect("Semi"),
+            par::n_ref("Expr").req().field("cond"),
+            par::n_seq([par::n_tok("KwAs"), par::n_expect("Ident").field("alias")]).opt(),
+            par::n_expect("Semi"),
+        ])),
+        par::n_rule("Expr", par::n_pratt({
+            atom: par::n_choice([
+                par::n_tok("Int"),
+                par::n_ref("PathName"),
+                par::n_ref("Expr").delim("LParen", "RParen").node("Paren"),
+            ]),
+            prefix: [par::n_prefix(30, "Minus", "UnaryExpr")],
+            infix: [par::n_infix_left(10, "Plus", "BinaryExpr")],
+            postfix: [par::n_postfix(40, par::n_seq([par::n_tok("Arrow"), par::n_expect("Ident").field("role")]), "NavExpr")],
+        })),
+    ],
+});
+
+pub def answer: (Bytes, Bytes, String, String, Array(String)) = (
+    par::grammar_tlx2(g),
+    par::grammar_tpx1(g),
+    par::emit_telora_bindings(g),
+    json::encode(par::emit_precompiled_meta_module(g)),
+    g.fields,
+);
+"#;
+
+    let w_gen = eval_val(gen_src);
+    let GcValue::Tuple(gf) = &w_gen else { panic!("expected tuple, got {w_gen:?}"); };
+    let GcValue::Bytes(tlx2) = &gf[0] else { panic!("expected tlx2 bytes"); };
+    let GcValue::Bytes(tpx1) = &gf[1] else { panic!("expected tpx1 bytes"); };
+    let GcValue::String(gen_telora) = &gf[2] else { panic!("expected generated telora bindings"); };
+    let GcValue::String(meta_json) = &gf[3] else { panic!("expected meta module JSON"); };
+    let GcValue::Array(field_vals) = &gf[4] else { panic!("expected fields array"); };
+    let field_names: Vec<String> = field_vals
+        .iter()
+        .map(|v| match v {
+            GcValue::String(s) => s.clone(),
+            other => panic!("expected field name string, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(field_names, vec!["init", "cond", "alias", "role"]);
+
+    // Verify JS generator matches WasmGC byte-for-byte on emitted Telora bindings
+    let j_gen = run_js_answer(gen_src);
+    let j_ga = j_gen.as_array().expect("js tuple");
+    assert_eq!(j_ga[2].as_str(), Some(gen_telora.as_str()), "emit_telora_bindings WasmGC vs JS mismatch");
+    assert_eq!(j_ga[3].as_str(), Some(meta_json.as_str()), "emit_precompiled_meta_module WasmGC vs JS mismatch");
+
+    // 1) Test emit_telora_bindings consumer in BOTH WasmGC and JS
+    let consumer_body = r#"
+pub def answer: (Bool, Bool, String, String, String, String, String, String, String, String, Int, Int, Bool, Bool, String, String, String) = {
+    let ok_src = "for 1; ((foo :: bar)->baz) + -2 as x;\nfor ; 42;\n";
+    let pair = parse_root(ok_src);
+    let root = pair.0;
+    let tree = pair.1;
+    let built = par::build_tree(grammar.lexer, grammar.parser, par::parse_grammar_output(grammar, ok_src));
+    let same_tree = tree == built;
+    let lossless = tree.reconstruct() == ok_src && !tree.has_errors();
+    let stmts = root.stmts();
+    let s0 = stmts[0];
+    let s1 = stmts[1];
+    let s0_init = match s0.init() { Some(n) => n.text(), None => "" };
+    let s0_cond = match s0.cond() { Some(n) => n.text(), None => "" };
+    let s0_alias = match s0.alias_text() { Some(s) => s, None => "" };
+    # Optional init is ABSENT in s1; cond() MUST still be "42", init() MUST be None!
+    let s1_init = match s1.init() { Some(n) => n.text(), None => "<none>" };
+    let s1_cond = match s1.cond() { Some(n) => n.text(), None => "" };
+    let s1_alias = match s1.alias_text() { Some(s) => s, None => "<none>" };
+
+    # Leading trivia before alias token stays unlabeled (field_id == 0)
+    let alias_unlabeled_ok = match s0.alias_tok() {
+        Some(tk) => tk.text() == "x" && !tk.is_trivia(),
+        None => False,
+    };
+
+    # Pratt Binary / Unary / Nav + unwrap_kinds + non_trivia_text
+    let must_sn = fn(o: Option(par::SyntaxNode)) { match o { Some(x) => x, None => fail!("missing SyntaxNode") } };
+    let must_expr = fn(o: Option(ExprNode)) { match o { Some(x) => x, None => fail!("missing ExprNode") } };
+    let bin = match BinaryExprNode::cast(must_sn(must_expr(s0.cond()).syntax().nth_child(0))) {
+        Some(x) => x,
+        None => fail!("expected BinaryExprNode"),
+    };
+    let bin_op = match bin.op_text() { Some(s) => s, None => "" };
+    let lhs_unwrapped = must_sn(bin.lhs()).unwrap_kinds([node_to_id(NodeKind::Expr), node_to_id(NodeKind::Paren)]);
+    let lhs_compact = lhs_unwrapped.non_trivia_text();
+    let rhs_un = match UnaryExprNode::cast(must_sn(bin.rhs()).unwrap_kinds([node_to_id(NodeKind::Expr)])) {
+        Some(x) => x,
+        None => fail!("expected UnaryExprNode"),
+    };
+    let un_op = match rhs_un.op_text() { Some(s) => s, None => "" };
+    let un_operand = rhs_un.syntax().non_trivia_text();
+    let nav = match NavExprNode::cast(lhs_unwrapped) {
+        Some(x) => x,
+        None => fail!("expected NavExprNode"),
+    };
+    let nav_base = must_sn(nav.base()).non_trivia_text();
+    let nav_role = match nav.role_text() { Some(s) => s, None => "" };
+
+    # Error isolation + diagnostics + field_name
+    let bad_src = "for 1; 2;\nfor ; ;\nfor 3; 4;\n";
+    let bad_pair = parse_root(bad_src);
+    let bad_root = bad_pair.0;
+    let bad_tree = bad_pair.1;
+    let bad_stmts = bad_root.stmts();
+    let clean = bad_tree.clean_children();
+    let has_err_flags = !bad_stmts[0].has_error() && bad_stmts[1].has_error() && !bad_stmts[2].has_error();
+    let diag_msg = match array::get(diagnostics(bad_tree, bad_src), 0) {
+        Some(d) => d.message,
+        None => "",
+    };
+    let fmt_diag = format_diagnostics("demo.fd", bad_tree, bad_src);
+    (
+        same_tree,
+        lossless && alias_unlabeled_ok,
+        s0_init,
+        s0_cond,
+        s0_alias,
+        s1_init,
+        s1_cond,
+        s1_alias,
+        bin_op,
+        lhs_compact,
+        array::length(bad_stmts),
+        array::length(clean),
+        has_err_flags,
+        field_name(1) == "init" && field_name(4) == "role" && field_name(0) == "",
+        `\{un_op}:\{un_operand}|\{nav_base}->\{nav_role}`,
+        diag_msg,
+        fmt_diag,
+    )
+};
+"#;
+    let telora_consumer = format!("{gen_telora}\n{consumer_body}");
+    let w_val = eval_val(&telora_consumer);
+    let GcValue::Tuple(f) = &w_val else { panic!("expected tuple, got {w_val:?}"); };
+    assert_eq!(f[0], GcValue::Bool(true), "parse_grammar != build_tree");
+    assert_eq!(f[1], GcValue::Bool(true), "lossless or alias token check failed");
+    assert_eq!(f[2], GcValue::String("1".into()));
+    assert_eq!(f[3], GcValue::String("((foo :: bar)->baz) + -2".into()));
+    assert_eq!(f[4], GcValue::String("x".into()));
+    assert_eq!(f[5], GcValue::String("<none>".into()), "absent optional field must be None");
+    assert_eq!(f[6], GcValue::String("42".into()), "cond() must NOT shift when optional init() is absent");
+    assert_eq!(f[7], GcValue::String("<none>".into()));
+    assert_eq!(f[8], GcValue::String("+".into()));
+    assert_eq!(f[9], GcValue::String("(foo::bar)->baz".into()));
+    assert_eq!(f[10], GcValue::Int(3));
+    assert_eq!(f[11], GcValue::Int(2));
+    assert_eq!(f[12], GcValue::Bool(true));
+    assert_eq!(f[13], GcValue::Bool(true));
+    assert_eq!(f[14], GcValue::String("-:-2|(foo::bar)->baz".into()));
+    let GcValue::String(diag_msg) = &f[15] else { panic!("expected diag_msg"); };
+    assert!(diag_msg.contains("expression"), "unexpected diag_msg: {diag_msg}");
+    let GcValue::String(fmt_diag) = &f[16] else { panic!("expected fmt_diag"); };
+    assert!(fmt_diag.contains("demo.fd:2:"), "unexpected fmt_diag: {fmt_diag}");
+
+    let j_val = run_js_answer(&telora_consumer);
+    let ja = j_val.as_array().expect("js tuple");
+    assert_eq!(ja[0].as_bool(), Some(true));
+    assert_eq!(ja[1].as_bool(), Some(true));
+    assert_eq!(ja[2].as_str(), Some("1"));
+    assert_eq!(ja[3].as_str(), Some("((foo :: bar)->baz) + -2"));
+    assert_eq!(ja[4].as_str(), Some("x"));
+    assert_eq!(ja[5].as_str(), Some("<none>"));
+    assert_eq!(ja[6].as_str(), Some("42"));
+    assert_eq!(ja[7].as_str(), Some("<none>"));
+    assert_eq!(ja[8].as_str(), Some("+"));
+    assert_eq!(ja[9].as_str(), Some("(foo::bar)->baz"));
+    assert_eq!(ja[10].as_i64(), Some(3));
+    assert_eq!(ja[11].as_i64(), Some(2));
+    assert_eq!(ja[12].as_bool(), Some(true));
+    assert_eq!(ja[13].as_bool(), Some(true));
+    assert_eq!(ja[14].as_str(), Some("-:-2|(foo::bar)->baz"));
+    assert_eq!(ja[15].as_str(), Some(diag_msg.as_str()));
+    assert_eq!(ja[16].as_str(), Some(fmt_diag.as_str()));
+
+    // 2) Test emit_precompiled_meta_module consumer in WasmGC
+    let meta_mod: MetaModule = serde_json::from_str(meta_json).expect("deserialize MetaModule JSON");
+    let meta_consumer = format!(
+        r#"
+use std::array as array;
+use std::parser as par;
+use my_fe::{{ grammar, field_name, diagnostics, format_diagnostics, parse_root, node_to_id, NodeKind, ExprNode, BinaryExprNode, UnaryExprNode, NavExprNode }};
+{consumer_body}
+"#
+    );
+    let mut inventory: Vec<ModuleSpec> = BUILTINS
+        .iter()
+        .map(|&(name, _)| ModuleSpec {
+            native: telora_core::static_sources::native_module(name),
+            name: name.into(),
+            kind: ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" { vec![] } else { vec!["std/prelude".into()] },
+        })
+        .collect();
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "my_fe".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    inventory.push(ModuleSpec {
+        native: None,
+        name: "main".into(),
+        kind: ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    let mut meta_map = BTreeMap::new();
+    meta_map.insert("my_fe".into(), ("my_fe (meta)".into(), String::new(), &meta_mod));
+    let mut mir = module_resolve::resolve_with_meta_modules(
+        inventory,
+        &["main".into()],
+        meta_map,
+        |_, name| {
+            if name == "main" {
+                Ok(meta_consumer.clone())
+            } else {
+                BUILTINS
+                    .iter()
+                    .find(|(b, _)| *b == name)
+                    .map(|(_, s)| (*s).to_owned())
+                    .ok_or_else(|| format!("missing {name}"))
+            }
+        },
+    );
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+    symbol_resolve::resolve(&mut mir);
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+    type_resolve::resolve(&mut mir);
+    assert!(!mir.diagnostics.iter().any(|d| d.severity == Severity::Error), "{:?}", mir.diagnostics);
+    let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else { panic!("root unbound"); };
+    let ans_sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("answer export");
+    let exe = mir.seal_export(ans_sym).expect("seal_export");
+    let engine = crate::GcEngine::new(crate::GcRuntimeConfig::default()).expect("engine");
+    let gc_compiled = crate::GcCompiled::compile(&engine, &exe).expect("gc compile");
+    let outcome = crate::GcSession::eval(&engine, &gc_compiled).expect("gc eval");
+    assert!(outcome.trap.is_none(), "trap: {:?}, diags: {:?}", outcome.trap, outcome.diagnostics);
+    let GcValue::Tuple(mf) = outcome.value.expect("expected value") else { panic!("expected tuple"); };
+    assert_eq!(mf, *f, "emit_precompiled_meta_module vs emit_telora_bindings parity mismatch");
+
+    // 3) Rust telora_core::cst::CstTree parity on the exact same TLX2 + TPX1 bytes
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[repr(u16)]
+    enum Rd {
+        KwFor = 0, KwAs = 1, Semi = 2, Path = 3, Arrow = 4, Plus = 5, Minus = 6,
+        LParen = 7, RParen = 8, Space = 9, Nl = 10, Ident = 11, Int = 12, Error = 13,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[repr(u16)]
+    enum Rn {
+        Program = 0, ErrorNode = 1, Stmt = 2, PathName = 3, Expr = 4, Paren = 5,
+        UnaryExpr = 6, BinaryExpr = 7, NavExpr = 8,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum Rm { Normal = 0 }
+    #[derive(Clone, Copy)]
+    struct FieldDemoSchema;
+    impl SyntaxSchema for FieldDemoSchema {
+        type Token = Rd;
+        type Node = Rn;
+        type Mode = Rm;
+        fn token_from_u16(id: u16) -> Option<Self::Token> {
+            Some(match id {
+                0 => Rd::KwFor, 1 => Rd::KwAs, 2 => Rd::Semi, 3 => Rd::Path, 4 => Rd::Arrow,
+                5 => Rd::Plus, 6 => Rd::Minus, 7 => Rd::LParen, 8 => Rd::RParen, 9 => Rd::Space,
+                10 => Rd::Nl, 11 => Rd::Ident, 12 => Rd::Int, 13 => Rd::Error, _ => return None,
+            })
+        }
+        fn token_to_u16(tok: Self::Token) -> u16 { tok as u16 }
+        fn token_name(tok: Self::Token) -> &'static str {
+            match tok {
+                Rd::KwFor => "KwFor", Rd::KwAs => "KwAs", Rd::Semi => "Semi", Rd::Path => "Path",
+                Rd::Arrow => "Arrow", Rd::Plus => "Plus", Rd::Minus => "Minus", Rd::LParen => "LParen",
+                Rd::RParen => "RParen", Rd::Space => "Space", Rd::Nl => "Nl", Rd::Ident => "Ident",
+                Rd::Int => "Int", Rd::Error => "Error",
+            }
+        }
+        fn token_repr(tok: Self::Token) -> StaticTokenRepr {
+            match tok {
+                Rd::KwFor => StaticTokenRepr::Fixed("for"), Rd::KwAs => StaticTokenRepr::Fixed("as"),
+                Rd::Semi => StaticTokenRepr::Fixed(";"), Rd::Path => StaticTokenRepr::Fixed("::"),
+                Rd::Arrow => StaticTokenRepr::Fixed("->"), Rd::Plus => StaticTokenRepr::Fixed("+"),
+                Rd::Minus => StaticTokenRepr::Fixed("-"), Rd::LParen => StaticTokenRepr::Fixed("("),
+                Rd::RParen => StaticTokenRepr::Fixed(")"), _ => StaticTokenRepr::Dynamic,
+            }
+        }
+        fn error_token() -> Self::Token { Rd::Error }
+        fn node_from_u16(id: u16) -> Option<Self::Node> {
+            Some(match id {
+                0 => Rn::Program, 1 => Rn::ErrorNode, 2 => Rn::Stmt, 3 => Rn::PathName, 4 => Rn::Expr,
+                5 => Rn::Paren, 6 => Rn::UnaryExpr, 7 => Rn::BinaryExpr, 8 => Rn::NavExpr, _ => return None,
+            })
+        }
+        fn node_to_u16(node: Self::Node) -> u16 { node as u16 }
+        fn node_name(node: Self::Node) -> &'static str {
+            match node {
+                Rn::Program => "Program", Rn::ErrorNode => "ErrorNode", Rn::Stmt => "Stmt",
+                Rn::PathName => "PathName", Rn::Expr => "Expr", Rn::Paren => "Paren",
+                Rn::UnaryExpr => "UnaryExpr", Rn::BinaryExpr => "BinaryExpr", Rn::NavExpr => "NavExpr",
+            }
+        }
+        fn mode_to_u8(mode: Self::Mode) -> u8 { mode as u8 }
+        fn error_node() -> Option<Self::Node> { Some(Rn::ErrorNode) }
+        fn field_name(id: u16) -> Option<&'static str> {
+            match id { 1 => Some("init"), 2 => Some("cond"), 3 => Some("alias"), 4 => Some("role"), _ => None }
+        }
+    }
+
+    let fe = CompiledFrontend::<FieldDemoSchema>::from_bytes(tlx2, tpx1).expect("rust CompiledFrontend");
+    let r_ok = fe.parse("for 1; ((foo :: bar)->baz) + -2 as x;\nfor ; 42;\n", Rm::Normal).expect("rust parse ok");
+    let r_stmts: Vec<_> = r_ok.root().children().collect();
+    assert_eq!(r_stmts.len(), 2);
+    assert_eq!(r_stmts[0].child_by_field(1).unwrap().text(), "1");
+    assert_eq!(r_stmts[0].token_by_field(3).unwrap().text(), "x");
+    assert!(r_stmts[1].child_by_field(1).is_none());
+    assert_eq!(r_stmts[1].child_by_field(2).unwrap().text(), "42");
+    let r_cond0 = r_stmts[0].child_by_field(2).unwrap();
+    let r_bin = r_cond0.children().next().unwrap();
+    assert_eq!(r_bin.kind(), Rn::BinaryExpr);
+    let r_lhs = r_bin.children().next().unwrap().unwrap_kinds(&[Rn::Expr, Rn::Paren]);
+    assert_eq!(r_lhs.kind(), Rn::NavExpr);
+    assert_eq!(r_lhs.non_trivia_text(), "(foo::bar)->baz");
+    assert_eq!(r_lhs.token_by_field(4).unwrap().text(), "baz");
+
+    let r_bad = fe.parse("for 1; 2;\nfor ; ;\nfor 3; 4;\n", Rm::Normal).expect("rust parse bad");
+    let r_bad_stmts: Vec<_> = r_bad.root().children().collect();
+    assert_eq!(r_bad_stmts.len(), 3);
+    assert!(!r_bad_stmts[0].has_error());
+    assert!(r_bad_stmts[1].has_error());
+    assert!(!r_bad_stmts[2].has_error());
+    assert_eq!(r_bad.clean_children().len(), 2);
 }

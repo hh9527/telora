@@ -468,6 +468,71 @@ fn static_mir_eval_serializes_value_and_rejects_other_contracts_before_execution
 }
 
 #[test]
+fn static_mir_eval_raw_writes_verbatim_string_and_file() {
+    let cwd = fixture();
+    fs::write(
+        cwd.join("src/main.telora"),
+        r#"
+        use std::value::{ Value };
+        pub def emit: String = "line1\nline2 \"quoted\"";
+        pub def val_str: Value = Value.String("hello\nworld");
+        pub def val_int: Value = Value.Int(42);
+    "#,
+    )
+    .unwrap();
+    let expected_emit = "line1\nline2 \"quoted\"";
+
+    let out_raw = telora(&cwd)
+        .args(["eval", "@src/main:emit", "--raw"])
+        .output()
+        .unwrap();
+    assert!(
+        out_raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_raw.stderr)
+    );
+    assert_eq!(String::from_utf8(out_raw.stdout).unwrap(), expected_emit);
+
+    let out_file = cwd.join("out/gen.telora");
+    let out_raw_file = telora(&cwd)
+        .args(["eval", "@src/main:emit", "--raw", "-o"])
+        .arg(&out_file)
+        .output()
+        .unwrap();
+    assert!(
+        out_raw_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_raw_file.stderr)
+    );
+    assert!(out_raw_file.stdout.is_empty());
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), expected_emit);
+
+    let out_val_str = telora(&cwd)
+        .args(["eval", "@src/main:val_str", "--raw"])
+        .output()
+        .unwrap();
+    assert!(
+        out_val_str.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_val_str.stderr)
+    );
+    assert_eq!(String::from_utf8(out_val_str.stdout).unwrap(), "hello\nworld");
+
+    let out_val_int = telora(&cwd)
+        .args(["eval", "@src/main:val_int", "--raw"])
+        .output()
+        .unwrap();
+    assert!(!out_val_int.status.success());
+    assert!(out_val_int.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out_val_int.stderr).contains("String or Value::String"),
+        "{}",
+        String::from_utf8_lossy(&out_val_int.stderr)
+    );
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
 fn static_mir_generic_native_signatures_determine_check_outcome() {
     let cwd = fixture();
     for (annotation, expected_code) in [("Bool", 0), ("String", 1)] {

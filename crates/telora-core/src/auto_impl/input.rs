@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use telora_core::mir::{
+use crate::mir::{
     AutoImplAttrUse, AutoImplRecord, AutoImplSite, AutoInherentRecord, HirId, HirKind, Mir,
     ResolveState, Role, SymbolId, SymbolKind, TypeConstructor, TypeId, TypeOperation, TypeState,
 };
-use telora_core::source::{Location, TextRange};
+use crate::source::{Location, TextRange};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaLoc {
@@ -229,7 +229,7 @@ pub fn meta_type_ref(mir: &Mir, ty: TypeId) -> MetaTypeRef {
     }
 }
 
-fn slot_to_type_ref(mir: &Mir, slot: telora_core::mir::TypeSlotId) -> Option<MetaTypeRef> {
+fn slot_to_type_ref(mir: &Mir, slot: crate::mir::TypeSlotId) -> Option<MetaTypeRef> {
     match mir.ty_slots.get(slot.index()) {
         Some(TypeState::Known(id)) => Some(meta_type_ref(mir, *id)),
         _ => None,
@@ -285,13 +285,13 @@ fn extract_attr_arg(mir: &Mir, node: HirId, is_expr_ref: bool) -> Result<MetaAtt
         HirKind::Variable(name) => {
             if matches!(
                 mir.member_selections.get(node.index()),
-                Some(Some(telora_core::mir::MemberSelection::Boolean(_)))
+                Some(Some(crate::mir::MemberSelection::Boolean(_)))
             ) || matches!(name.as_str(), "True" | "False")
             {
                 let b = name == "True"
                     || matches!(
                         mir.member_selections.get(node.index()),
-                        Some(Some(telora_core::mir::MemberSelection::Boolean(true)))
+                        Some(Some(crate::mir::MemberSelection::Boolean(true)))
                     );
                 Ok(MetaAttrArg::Bool(b))
             } else {
@@ -299,7 +299,7 @@ fn extract_attr_arg(mir: &Mir, node: HirId, is_expr_ref: bool) -> Result<MetaAtt
             }
         }
         HirKind::StaticPath(_) | HirKind::Field | HirKind::MethodTarget => {
-            if let Some(Some(telora_core::mir::MemberSelection::Boolean(b))) =
+            if let Some(Some(crate::mir::MemberSelection::Boolean(b))) =
                 mir.member_selections.get(node.index())
             {
                 return Ok(MetaAttrArg::Bool(*b));

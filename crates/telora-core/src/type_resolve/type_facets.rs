@@ -120,6 +120,12 @@ impl Solver<'_> {
             }
         }
         while let Some(node) = pending.pop() {
+            if matches!(
+                self.mir.hir[node.index()].kind,
+                HirKind::Splice | HirKind::SpliceSpread
+            ) {
+                continue;
+            }
             if std::mem::replace(&mut self.type_uses[node.index()], true) {
                 continue;
             }

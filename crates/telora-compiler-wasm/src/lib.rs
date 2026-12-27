@@ -1,41 +1,46 @@
-//! Wasm32 C-ABI wrapper around the Telora compiler (`telora-core` + `telora-js` + `telora-wasm-gc` codegen).
+//! Compiler engine (`telora-core` + `telora-js` + optional `telora-wasm-gc` codegen)
+//! embedded in the unified `telora-host-wasm` (`telora_host.wasm`) platform artifact.
 //! Designed for zero-native-dependency hosting in Node.js (v22+/24+ V8 WasmGC).
+pub mod sdk_reader;
 pub mod stage0;
 
+use sdk_reader::{SdkBundledData, SdkMetadata, SdkRuntimeOp, SdkStage0Entry, read_sdk_artifact};
 use serde::{Deserialize, Serialize};
 use stage0::{HostTypeFnEvaluator, Stage0Cache, Stage0Stats, WasmAutoImplHost, expand_auto_impls_wasm, sha256_hex};
-use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use telora_core::{
     CompilerOptions,
     meta_lower::MetaModule,
-    mir::{AutoImplId, Mir, ModuleKind, ModuleState, ModuleTarget, Role, SealedMir, SymbolKind},
+    mir::{AutoImplId, Mir, ModuleKind, ModuleState, ModuleTarget, ResolveState, Role, SealedMir, SymbolKind},
+    mir_query::MirQuery,
     module_resolve::{self, ModuleSpec},
-    source::{Diagnostic, Severity},
+    source::{Diagnostic, Severity, TextRange},
     static_sources::{BUILTINS, native_module},
     symbol_resolve,
     syntax::kinds::BindingKind,
     type_resolve,
 };
-use telora_wasm_gc::{
-    artifact::GcBundledData,
-    codegen::compile_export,
-    sdk::{SdkMetadata, read_sdk_artifact},
-    types::Manifest,
-};
+#[cfg(feature = "wasm-gc")]
+use telora_wasm_gc::{codegen::compile_export, types::Manifest};
 
 struct LoadedSdk {
     meta: SdkMetadata,
     sdk_sha256: String,
-    manifest: Manifest,
-    bundled_data: Vec<GcBundledData>,
+    manifest: serde_json::Value,
+    bundled_data: Vec<SdkBundledData>,
     stage0_wasms: BTreeMap<String, Vec<u8>>,
 }
+
+const MAX_BASE_SNAPSHOTS: usize = 4;
 
 struct CompilerState {
     sdk: Option<LoadedSdk>,
     stage0_cache: Stage0Cache,
+    parsed_cache: module_resolve::ParsedModuleCache,
+    base_snapshots: BTreeMap<Vec<String>, Mir>,
+    base_snapshot_order: Vec<Vec<String>>,
+    base_implicit_imports: BTreeMap<String, Vec<String>>,
     out: Vec<u8>,
     out_wasm: Vec<u8>,
 }
@@ -45,9 +50,19 @@ impl CompilerState {
         Self {
             sdk: None,
             stage0_cache: Stage0Cache::default(),
+            parsed_cache: module_resolve::ParsedModuleCache::default(),
+            base_snapshots: BTreeMap::new(),
+            base_snapshot_order: Vec::new(),
+            base_implicit_imports: BTreeMap::new(),
             out: Vec::new(),
             out_wasm: Vec::new(),
         }
+    }
+
+    fn clear_base_snapshots(&mut self) {
+        self.base_snapshots.clear();
+        self.base_snapshot_order.clear();
+        self.base_implicit_imports.clear();
     }
 
     fn set_out_json<T: Serialize>(&mut self, val: &T) -> u32 {
@@ -85,6 +100,12 @@ struct DiagLocOut {
     end: u32,
     line: usize,
     col: usize,
+    end_line: usize,
+    end_col: usize,
+    lsp_start_line: u32,
+    lsp_start_char: u32,
+    lsp_end_line: u32,
+    lsp_end_char: u32,
 }
 
 #[derive(Serialize)]
@@ -109,26 +130,39 @@ fn format_diagnostics(mir: &Mir) -> Vec<DiagOut> {
         .collect()
 }
 
-fn byte_to_line_col(text: &telora_core::source::SourceText, offset: u32) -> (usize, usize) {
-    let target = offset as usize;
+fn byte_to_pos(text: &telora_core::source::SourceText, offset: u32) -> (usize, usize, u32, u32) {
+    let full_len = text.byte_len() as u32;
+    let target = (offset.min(full_len)) as usize;
+    let owned = text
+        .slice(TextRange {
+            start: 0,
+            end: full_len,
+        })
+        .unwrap_or_default();
+    let s = owned.as_ref();
+    let bytes = s.as_bytes();
     let mut line = 1usize;
     let mut col = 0usize;
-    let mut seen = 0usize;
-    for chunk in text.chunks() {
-        for &b in chunk.as_bytes() {
-            if seen == target {
-                return (line, col);
+    let mut utf16_col = 0u32;
+    for (idx, ch) in s.char_indices() {
+        if idx >= target {
+            return (line, col, line.saturating_sub(1) as u32, utf16_col);
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+            utf16_col = 0;
+        } else if ch == '\r' {
+            col += 1;
+            if bytes.get(idx + 1) != Some(&b'\n') {
+                utf16_col += 1;
             }
-            if b == b'\n' {
-                line += 1;
-                col = 0;
-            } else {
-                col += 1;
-            }
-            seen += 1;
+        } else {
+            col += ch.len_utf8();
+            utf16_col += ch.len_utf16() as u32;
         }
     }
-    (line, col)
+    (line, col, line.saturating_sub(1) as u32, utf16_col)
 }
 
 fn diag_to_out(mir: &Mir, d: &Diagnostic) -> DiagOut {
@@ -139,13 +173,20 @@ fn diag_to_out(mir: &Mir, d: &Diagnostic) -> DiagOut {
         .map(|dl| {
             let file = mir.sources.get(dl.source);
             let text = file.text();
-            let (line, col) = byte_to_line_col(text, dl.start);
+            let (line, col, lsp_start_line, lsp_start_char) = byte_to_pos(text, dl.start);
+            let (end_line, end_col, lsp_end_line, lsp_end_char) = byte_to_pos(text, dl.end);
             DiagLocOut {
                 source: file.name.to_string(),
                 start: dl.start,
                 end: dl.end,
                 line,
                 col,
+                end_line,
+                end_col,
+                lsp_start_line,
+                lsp_start_char,
+                lsp_end_line,
+                lsp_end_char,
             }
         })
         .collect();
@@ -177,6 +218,16 @@ struct CompileTeloraReq {
     source: String,
     #[serde(default)]
     export: Option<String>,
+    #[serde(default)]
+    exports: Vec<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
+    #[serde(default)]
+    source_map: Option<String>,
+    #[serde(default)]
+    provenance: bool,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -187,9 +238,103 @@ struct CompileMetaModuleReq {
     dsl_source_name: String,
     #[serde(default)]
     dsl_source: String,
+    #[serde(default)]
+    dsl_sources: BTreeMap<String, String>,
     meta_module: MetaModule,
     #[serde(default)]
     export: Option<String>,
+    #[serde(default)]
+    exports: Vec<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
+    #[serde(default)]
+    source_map: Option<String>,
+    #[serde(default)]
+    provenance: bool,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckTeloraReq {
+    #[serde(default = "default_root_module")]
+    root_module: String,
+    source: String,
+    #[serde(default)]
+    export: Option<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
+}
+
+#[derive(Deserialize)]
+struct CheckMetaModuleReq {
+    #[serde(default = "default_root_module")]
+    root_module: String,
+    #[serde(default = "default_dsl_source_name")]
+    dsl_source_name: String,
+    #[serde(default)]
+    dsl_source: String,
+    #[serde(default)]
+    dsl_sources: BTreeMap<String, String>,
+    meta_module: MetaModule,
+    #[serde(default)]
+    export: Option<String>,
+    #[serde(default)]
+    extra_meta_modules: BTreeMap<String, MetaModule>,
+}
+
+#[derive(Serialize)]
+struct CheckExportOut {
+    name: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CheckSuccessResponse {
+    ok: bool,
+    diagnostics: Vec<DiagOut>,
+    exports: Vec<CheckExportOut>,
+    stats: Stage0Stats,
+}
+
+fn normalize_meta_source(
+    mut dsl_source_name: String,
+    dsl_source: String,
+    dsl_sources: BTreeMap<String, String>,
+) -> (String, String, BTreeMap<String, String>) {
+    if dsl_source.is_empty()
+        && !dsl_sources.is_empty()
+        && !dsl_sources.contains_key(&dsl_source_name)
+        && dsl_source_name == default_dsl_source_name()
+    {
+        if let Some(first_key) = dsl_sources.keys().next().cloned() {
+            dsl_source_name = first_key;
+        }
+    }
+    (dsl_source_name, dsl_source, dsl_sources)
+}
+
+fn parse_source_map_mode(raw: Option<&str>) -> Result<telora_js::SourceMapMode, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("none") => Ok(telora_js::SourceMapMode::None),
+        Some("inline") => Ok(telora_js::SourceMapMode::Inline),
+        Some("external") => Ok(telora_js::SourceMapMode::External),
+        Some(other) => Err(format!(
+            "invalid source_map mode `{other}` (expected \"none\", \"inline\", or \"external\")"
+        )),
+    }
+}
+
+fn parse_js_format(raw: Option<&str>) -> Result<telora_js::JsModuleFormat, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("esm") => Ok(telora_js::JsModuleFormat::Esm),
+        Some("iife") => Ok(telora_js::JsModuleFormat::Iife),
+        Some(other) => Err(format!(
+            "invalid format `{other}` (expected \"esm\" or \"iife\")"
+        )),
+    }
 }
 
 fn default_root_module() -> String {
@@ -205,9 +350,14 @@ struct JsSuccessResponse {
     ok: bool,
     js: String,
     export: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exports: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_map: Option<String>,
     stats: Stage0Stats,
 }
 
+#[cfg(feature = "wasm-gc")]
 #[derive(Serialize)]
 struct WasmSuccessResponse {
     ok: bool,
@@ -220,11 +370,11 @@ struct WasmSuccessResponse {
 struct SdkSummaryResponse {
     ok: bool,
     crate_name: String,
-    runtime_ops: Vec<telora_wasm_gc::sdk::SdkRuntimeOp>,
+    runtime_ops: Vec<SdkRuntimeOp>,
     stage0_plugins: Vec<String>,
-    stage0_entries: Vec<telora_wasm_gc::sdk::SdkStage0Entry>,
+    stage0_entries: Vec<SdkStage0Entry>,
     bundled_data_count: usize,
-    manifest: Manifest,
+    manifest: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -234,43 +384,137 @@ struct BundledDataMeta {
     format: String,
 }
 
-fn build_inventory_and_texts(
-    sdk: Option<&LoadedSdk>,
-    root_module: &str,
-) -> (Vec<ModuleSpec>, BTreeMap<String, String>) {
+fn build_base_inventory(sdk: Option<&LoadedSdk>) -> (Vec<ModuleSpec>, BTreeMap<String, Vec<String>>) {
     let mut inventory = Vec::new();
-    let mut texts = BTreeMap::new();
-    for &(name, text) in BUILTINS {
+    let mut implicits = BTreeMap::new();
+    for &(name, _) in BUILTINS {
+        let imp = if name == "std/prelude" {
+            vec![]
+        } else {
+            vec!["std/prelude".into()]
+        };
+        implicits.insert(name.to_owned(), imp.clone());
         inventory.push(ModuleSpec {
             native: native_module(name),
             name: name.to_owned(),
             kind: ModuleKind::Source,
-            implicit_imports: if name == "std/prelude" {
-                vec![]
-            } else {
-                vec!["std/prelude".into()]
-            },
+            implicit_imports: imp,
         });
-        texts.insert(name.to_owned(), text.to_owned());
     }
     if let Some(sdk) = sdk {
         for iface in &sdk.meta.modules {
+            let imp = vec!["std/prelude".into()];
+            implicits.insert(iface.name.clone(), imp.clone());
             inventory.push(ModuleSpec {
                 native: None,
                 name: iface.name.clone(),
                 kind: ModuleKind::Source,
-                implicit_imports: vec!["std/prelude".into()],
+                implicit_imports: imp,
             });
-            texts.insert(iface.name.clone(), iface.source.clone());
         }
     }
-    inventory.push(ModuleSpec {
-        native: None,
-        name: root_module.to_owned(),
-        kind: ModuleKind::Source,
-        implicit_imports: vec!["std/prelude".into()],
-    });
-    (inventory, texts)
+    (inventory, implicits)
+}
+
+fn read_base_source(sdk: Option<&LoadedSdk>, name: &str) -> Result<String, String> {
+    if let Some(&(_, text)) = BUILTINS.iter().find(|&&(n, _)| n == name) {
+        return Ok(text.to_owned());
+    }
+    if let Some(sdk) = sdk
+        && let Some(iface) = sdk.meta.modules.iter().find(|m| m.name == name)
+    {
+        return Ok(iface.source.clone());
+    }
+    Err(format!("missing module {name:?}"))
+}
+
+fn is_builtin_module(name: &str) -> bool {
+    name != "std/prelude" && BUILTINS.iter().any(|&(n, _)| n == name)
+}
+
+fn collect_std_hints(
+    root_module: &str,
+    root_input: &RootInput<'_>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
+) -> Vec<String> {
+    let mut hints = BTreeSet::new();
+    let mut add_if_builtin = |name: String| {
+        if is_builtin_module(&name) {
+            hints.insert(name);
+        }
+    };
+    match root_input {
+        RootInput::Telora { source } => {
+            let mut rest = source.as_str();
+            while let Some(pos) = rest.find("std::") {
+                rest = &rest[pos + 5..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    add_if_builtin(format!("std/{}", &rest[..end]));
+                }
+            }
+        }
+        RootInput::Meta { meta_module, .. } => {
+            for m in meta_module.referenced_modules(root_module) {
+                add_if_builtin(m);
+            }
+        }
+    }
+    for (name, mm) in extra_meta_modules {
+        for m in mm.referenced_modules(name) {
+            add_if_builtin(m);
+        }
+    }
+    hints.into_iter().collect()
+}
+
+fn ensure_base_snapshot<'a>(
+    sdk: Option<&LoadedSdk>,
+    parsed_cache: &mut module_resolve::ParsedModuleCache,
+    base_snapshots: &'a mut BTreeMap<Vec<String>, Mir>,
+    base_snapshot_order: &mut Vec<Vec<String>>,
+    base_implicit_imports: &mut BTreeMap<String, Vec<String>>,
+    extra_std_roots: &[String],
+) -> &'a Mir {
+    let key = extra_std_roots.to_vec();
+    if let Some(pos) = base_snapshot_order.iter().position(|k| k == &key) {
+        let entry = base_snapshot_order.remove(pos);
+        base_snapshot_order.push(entry);
+    } else {
+        let (inventory, implicits) = build_base_inventory(sdk);
+        if base_implicit_imports.is_empty() {
+            *base_implicit_imports = implicits;
+        }
+        let mut roots = vec!["std/prelude".to_owned()];
+        if let Some(sdk) = sdk {
+            for iface in &sdk.meta.modules {
+                roots.push(iface.name.clone());
+            }
+        }
+        for name in extra_std_roots {
+            if !roots.iter().any(|r| r == name) {
+                roots.push(name.clone());
+            }
+        }
+        let mut mir = module_resolve::resolve_base_with_cache(
+            inventory,
+            &roots,
+            |_, name| read_base_source(sdk, name),
+            parsed_cache,
+        );
+        symbol_resolve::resolve(&mut mir);
+        if base_snapshots.len() >= MAX_BASE_SNAPSHOTS
+            && let Some(oldest) = base_snapshot_order.iter().position(|k| !k.is_empty())
+        {
+            let evicted = base_snapshot_order.remove(oldest);
+            base_snapshots.remove(&evicted);
+        }
+        base_snapshots.insert(key.clone(), mir);
+        base_snapshot_order.push(key.clone());
+    }
+    base_snapshots.get(&key).expect("base snapshot inserted")
 }
 
 fn check_module_conflict(sdk: Option<&LoadedSdk>, root_module: &str) -> Result<(), String> {
@@ -326,28 +570,45 @@ enum RootInput<'a> {
     Meta {
         dsl_source_name: String,
         dsl_source: String,
+        dsl_sources: BTreeMap<String, String>,
         meta_module: &'a MetaModule,
     },
 }
 
 fn resolve_root_mir(
-    sdk: Option<&LoadedSdk>,
-    stage0_cache: &mut Stage0Cache,
+    state: &mut CompilerState,
     root_module: &str,
     root_input: RootInput<'_>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> Result<(Mir, Stage0Stats), ErrorResponse> {
-    if let Err(msg) = check_module_conflict(sdk, root_module) {
+    if let Err(msg) = check_module_conflict(state.sdk.as_ref(), root_module) {
         return Err(error_json(msg, vec![]));
     }
+    let std_hints = collect_std_hints(root_module, &root_input, extra_meta_modules);
+    let base_snapshot = ensure_base_snapshot(
+        state.sdk.as_ref(),
+        &mut state.parsed_cache,
+        &mut state.base_snapshots,
+        &mut state.base_snapshot_order,
+        &mut state.base_implicit_imports,
+        &std_hints,
+    );
+    let sdk = state.sdk.as_ref();
     let sdk_sha256 = sdk.map(|s| s.sdk_sha256.as_str()).unwrap_or("");
-    let before_stats = stage0_cache.stats.clone();
+    let before_stats = state.stage0_cache.stats.clone();
+    let base_implicit_imports = &state.base_implicit_imports;
+    let parsed_cache = &mut state.parsed_cache;
 
     struct WasmHost<'a> {
         sdk: Option<&'a LoadedSdk>,
         sdk_sha256: &'a str,
+        base_snapshot: &'a Mir,
+        base_implicit_imports: &'a BTreeMap<String, Vec<String>>,
+        parsed_cache: &'a mut module_resolve::ParsedModuleCache,
         root_module: String,
         root_source: Option<String>,
-        meta_spec: Option<(String, String, &'a MetaModule)>,
+        meta_spec: Option<(String, String, BTreeMap<String, String>, &'a MetaModule)>,
+        extra_meta_modules: &'a BTreeMap<String, MetaModule>,
         meta_snippets: Vec<String>,
     }
 
@@ -357,41 +618,71 @@ fn resolve_root_mir(
             expanded: &BTreeSet<(String, String)>,
             cache: &mut Stage0Cache,
         ) -> Mir {
-            let (inventory, mut texts) = build_inventory_and_texts(self.sdk, &self.root_module);
-            let mut mir = if let Some((ref dsl_name, ref dsl_text, meta_mod)) = self.meta_spec {
-                let mut m = module_resolve::resolve_with_meta_root(
-                    inventory,
-                    &self.root_module,
-                    dsl_name,
-                    dsl_text.clone(),
-                    meta_mod,
-                    |_, name| {
-                        texts
-                            .get(name)
-                            .cloned()
-                            .ok_or_else(|| format!("missing module {name:?}"))
-                    },
-                );
-                if let ModuleTarget::Bound(root_id) = m.roots[0] {
-                    append_stage0_snippets_to_meta_root(&mut m, root_id, &self.meta_snippets);
+            let mut mir = self.base_snapshot.clone_symbol_snapshot();
+            let mut extra_inventory = Vec::new();
+            for name in self.extra_meta_modules.keys() {
+                if name != &self.root_module && !mir.modules.iter().any(|m| m.name == *name) {
+                    extra_inventory.push(ModuleSpec {
+                        native: None,
+                        name: name.clone(),
+                        kind: ModuleKind::Source,
+                        implicit_imports: vec!["std/prelude".into()],
+                    });
                 }
-                m
-            } else {
-                texts.insert(
+            }
+            if !mir.modules.iter().any(|m| m.name == self.root_module) {
+                extra_inventory.push(ModuleSpec {
+                    native: None,
+                    name: self.root_module.clone(),
+                    kind: ModuleKind::Source,
+                    implicit_imports: vec!["std/prelude".into()],
+                });
+            }
+            let mut meta_map: BTreeMap<String, (String, String, &MetaModule)> = BTreeMap::new();
+            for (name, mm) in self.extra_meta_modules {
+                meta_map.insert(name.clone(), (format!("{name} (meta)"), String::new(), mm));
+            }
+            let empty_sources = BTreeMap::new();
+            let extra_sources = if let Some((ref dsl_name, ref dsl_text, ref dsl_sources, meta_mod)) =
+                self.meta_spec
+            {
+                meta_map.insert(
                     self.root_module.clone(),
-                    self.root_source.clone().unwrap_or_default(),
+                    (dsl_name.clone(), dsl_text.clone(), meta_mod),
                 );
-                module_resolve::resolve(inventory, &[self.root_module.clone()], |_, name| {
-                    texts
-                        .get(name)
-                        .cloned()
-                        .ok_or_else(|| format!("missing module {name:?}"))
-                })
+                dsl_sources
+            } else {
+                &empty_sources
             };
+            let root_name = self.root_module.as_str();
+            let root_source = self.root_source.as_deref();
+            let sdk = self.sdk;
+            let cp = module_resolve::extend_mir_with_roots(
+                &mut mir,
+                self.base_implicit_imports,
+                extra_inventory,
+                &[self.root_module.clone()],
+                meta_map,
+                extra_sources,
+                |_, name| {
+                    if name == root_name
+                        && let Some(src) = root_source
+                    {
+                        return Ok(src.to_owned());
+                    }
+                    read_base_source(sdk, name)
+                },
+                self.parsed_cache,
+            );
+            if self.meta_spec.is_some()
+                && let ModuleTarget::Bound(root_id) = mir.roots[0]
+            {
+                append_stage0_snippets_to_meta_root(&mut mir, root_id, &self.meta_snippets);
+            }
             if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
                 return mir;
             }
-            symbol_resolve::resolve(&mut mir);
+            symbol_resolve::resolve_incremental(&mut mir, cp);
             if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
                 return mir;
             }
@@ -443,33 +734,44 @@ fn resolve_root_mir(
         RootInput::Telora { source } => WasmHost {
             sdk,
             sdk_sha256,
+            base_snapshot,
+            base_implicit_imports,
+            parsed_cache,
             root_module: root_module.to_owned(),
             root_source: Some(source),
             meta_spec: None,
+            extra_meta_modules,
             meta_snippets: Vec::new(),
         },
         RootInput::Meta {
             dsl_source_name,
             dsl_source,
+            dsl_sources,
             meta_module,
         } => WasmHost {
             sdk,
             sdk_sha256,
+            base_snapshot,
+            base_implicit_imports,
+            parsed_cache,
             root_module: root_module.to_owned(),
             root_source: None,
-            meta_spec: Some((dsl_source_name, dsl_source, meta_module)),
+            meta_spec: Some((dsl_source_name, dsl_source, dsl_sources, meta_module)),
+            extra_meta_modules,
             meta_snippets: Vec::new(),
         },
     };
 
-    let res = expand_auto_impls_wasm(sdk_sha256, stage0_cache, &mut host);
+    let res = expand_auto_impls_wasm(sdk_sha256, &mut state.stage0_cache, &mut host);
     let delta_stats = Stage0Stats {
-        rounds: stage0_cache.stats.rounds,
-        executions: stage0_cache
+        rounds: state.stage0_cache.stats.rounds,
+        executions: state
+            .stage0_cache
             .stats
             .executions
             .saturating_sub(before_stats.executions),
-        cache_hits: stage0_cache
+        cache_hits: state
+            .stage0_cache
             .stats
             .cache_hits
             .saturating_sub(before_stats.cache_hits),
@@ -549,13 +851,18 @@ fn compile_to_js_inner(
     root_module: &str,
     root_input: RootInput<'_>,
     export: Option<&str>,
+    exports: &[String],
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
+    source_map: telora_js::SourceMapMode,
+    provenance: bool,
+    format: telora_js::JsModuleFormat,
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
-        state.sdk.as_ref(),
-        &mut state.stage0_cache,
+        state,
         root_module,
         root_input,
+        extra_meta_modules,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -563,32 +870,64 @@ fn compile_to_js_inner(
             return 0;
         }
     };
-    let (export_name, sym) = match select_export(&mir, export) {
-        Ok(v) => v,
-        Err(err) => {
-            state.set_out_json(&err);
-            return 0;
+    let mut selected = Vec::new();
+    if exports.is_empty() {
+        match select_export(&mir, export) {
+            Ok(v) => selected.push(v),
+            Err(err) => {
+                state.set_out_json(&err);
+                return 0;
+            }
         }
-    };
-    let exe = match mir.seal_export(sym) {
-        Ok(e) => e,
-        Err(ds) => {
-            let diags: Vec<_> = ds.iter().map(|d| diag_to_out(&mir, d)).collect();
-            let msg = diags
-                .iter()
-                .map(|d| d.rendered.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            state.set_out_json(&error_json(msg, diags));
-            return 0;
+    } else {
+        for name in exports {
+            match select_export(&mir, Some(name.as_str())) {
+                Ok(v) => selected.push(v),
+                Err(err) => {
+                    state.set_out_json(&err);
+                    return 0;
+                }
+            }
         }
+    }
+    let mut sealed_exes = Vec::with_capacity(selected.len());
+    for (name, sym) in selected {
+        match mir.seal_export(sym) {
+            Ok(exe) => sealed_exes.push((name, exe)),
+            Err(ds) => {
+                let diags: Vec<_> = ds.iter().map(|d| diag_to_out(&mir, d)).collect();
+                let msg = diags
+                    .iter()
+                    .map(|d| d.rendered.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                state.set_out_json(&error_json(msg, diags));
+                return 0;
+            }
+        }
+    }
+    let pairs: Vec<(&str, &telora_core::mir::SealedExecutable<'_>)> = sealed_exes
+        .iter()
+        .map(|(name, exe)| (name.as_str(), exe))
+        .collect();
+    let primary_export = sealed_exes[0].0.clone();
+    let export_names: Vec<String> = sealed_exes.iter().map(|(n, _)| n.clone()).collect();
+    let js_opts = telora_js::CompileJsOptions {
+        source_map,
+        generated_file: None,
+        source_map_url: None,
+        root_source_name: None,
+        provenance,
+        format,
     };
-    match telora_js::compile_export(&exe) {
+    match telora_js::compile_exports_with_options(&pairs, &js_opts) {
         Ok(bundle) => {
             state.set_out_json(&JsSuccessResponse {
                 ok: true,
                 js: bundle.source,
-                export: export_name,
+                export: primary_export,
+                exports: export_names,
+                source_map: bundle.source_map,
                 stats,
             });
             1
@@ -600,18 +939,20 @@ fn compile_to_js_inner(
     }
 }
 
+#[cfg(feature = "wasm-gc")]
 fn compile_to_wasm_inner(
     state: &mut CompilerState,
     root_module: &str,
     root_input: RootInput<'_>,
     export: Option<&str>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
 ) -> i32 {
     state.out_wasm.clear();
     let (mir, stats) = match resolve_root_mir(
-        state.sdk.as_ref(),
-        &mut state.stage0_cache,
+        state,
         root_module,
         root_input,
+        extra_meta_modules,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -657,64 +998,59 @@ fn compile_to_wasm_inner(
     }
 }
 
-// ============================================================================
-// C-ABI exports
-// ============================================================================
-
-#[unsafe(no_mangle)]
-pub extern "C" fn alloc(len: u32) -> u32 {
-    let layout = Layout::from_size_align((len as usize).max(1), 8).unwrap();
-    unsafe { std_alloc(layout) as usize as u32 }
+#[cfg(not(feature = "wasm-gc"))]
+fn compile_to_wasm_inner(
+    state: &mut CompilerState,
+    _root_module: &str,
+    _root_input: RootInput<'_>,
+    _export: Option<&str>,
+    _extra_meta_modules: &BTreeMap<String, MetaModule>,
+) -> i32 {
+    state.out_wasm.clear();
+    state.set_out_json(&error_json(
+        "WasmGC codegen is disabled in this js-only build",
+        vec![],
+    ));
+    0
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn dealloc(ptr: u32, len: u32) {
-    if ptr == 0 {
-        return;
-    }
-    let layout = Layout::from_size_align((len as usize).max(1), 8).unwrap();
-    unsafe { std_dealloc(ptr as usize as *mut u8, layout) };
-}
+// ============================================================================
+// Public wrapper API (re-exported by unified telora-host-wasm)
+// ============================================================================
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_ptr() -> u32 {
+pub fn compiler_out_ptr() -> u32 {
     STATE.with(|s| s.borrow().out.as_ptr() as usize as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_len() -> u32 {
+pub fn compiler_out_len() -> u32 {
     STATE.with(|s| s.borrow().out.len() as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_wasm_ptr() -> u32 {
+pub fn compiler_out_wasm_ptr() -> u32 {
     STATE.with(|s| s.borrow().out_wasm.as_ptr() as usize as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn out_wasm_len() -> u32 {
+pub fn compiler_out_wasm_len() -> u32 {
     STATE.with(|s| s.borrow().out_wasm.len() as u32)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn set_stage0_response(ptr: u32, len: u32) {
+pub fn compiler_set_stage0_response(ptr: u32, len: u32) {
     let bytes = unsafe { slice_from_raw(ptr, len) };
     stage0::set_response(bytes.to_vec());
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn reset_sdk() {
+pub fn compiler_reset_sdk() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.sdk = None;
         st.stage0_cache.clear();
+        st.clear_base_snapshots();
         st.out.clear();
         st.out_wasm.clear();
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
+pub fn compiler_load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(wasm_ptr, wasm_len) };
     let artifact = match read_sdk_artifact(bytes) {
         Ok(a) => a,
@@ -730,17 +1066,18 @@ pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
         runtime_ops: artifact.meta.runtime_ops.clone(),
         stage0_plugins: artifact.stage0_wasms.keys().cloned().collect(),
         stage0_entries: artifact.meta.stage0_entries.clone(),
-        bundled_data_count: artifact.gc.bundled_data.len(),
-        manifest: artifact.gc.manifest.clone(),
+        bundled_data_count: artifact.bundled_data.len(),
+        manifest: artifact.manifest.clone(),
     };
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.stage0_cache.clear();
+        st.clear_base_snapshots();
         st.sdk = Some(LoadedSdk {
             meta: artifact.meta,
             sdk_sha256,
-            manifest: artifact.gc.manifest,
-            bundled_data: artifact.gc.bundled_data,
+            manifest: artifact.manifest,
+            bundled_data: artifact.bundled_data,
             stage0_wasms: artifact.stage0_wasms,
         });
         st.set_out_json(&summary);
@@ -748,8 +1085,7 @@ pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
     1
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
+pub fn compiler_get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
     let entry_bytes = unsafe { slice_from_raw(entry_ptr, entry_len) };
     let Ok(entry) = core::str::from_utf8(entry_bytes) else {
         return 0;
@@ -771,8 +1107,7 @@ pub extern "C" fn get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
+pub fn compiler_get_sdk_bundled_data(index: u32) -> i32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let item = st
@@ -785,7 +1120,7 @@ pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
                 let meta = BundledDataMeta {
                     symbol: d.symbol,
                     name: d.name,
-                    format: format!("{:?}", d.format).to_lowercase(),
+                    format: d.format,
                 };
                 st.set_out_json(&meta);
                 st.set_out_wasm(d.bytes);
@@ -796,8 +1131,7 @@ pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn get_sdk_manifest_json() -> i32 {
+pub fn compiler_get_sdk_manifest_json() -> i32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let manifest = st.sdk.as_ref().map(|sdk| sdk.manifest.clone());
@@ -814,8 +1148,7 @@ pub extern "C" fn get_sdk_manifest_json() -> i32 {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileTeloraReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -827,6 +1160,20 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             return 0;
         }
     };
+    let source_map = match parse_source_map_mode(req.source_map.as_deref()) {
+        Ok(m) => m,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
+    let format = match parse_js_format(req.format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         compile_to_js_inner(
@@ -834,12 +1181,16 @@ pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
             &req.root_module,
             RootInput::Telora { source: req.source },
             req.export.as_deref(),
+            &req.exports,
+            &req.extra_meta_modules,
+            source_map,
+            req.provenance,
+            format,
         )
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileTeloraReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -858,12 +1209,139 @@ pub extern "C" fn compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
             &req.root_module,
             RootInput::Telora { source: req.source },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
+fn check_inner(
+    state: &mut CompilerState,
+    root_module: &str,
+    root_input: RootInput<'_>,
+    export: Option<&str>,
+    extra_meta_modules: &BTreeMap<String, MetaModule>,
+) -> i32 {
+    state.out_wasm.clear();
+    let (mir, stats) = match resolve_root_mir(
+        state,
+        root_module,
+        root_input,
+        extra_meta_modules,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            state.set_out_json(&err);
+            return 0;
+        }
+    };
+    let seal_res = if let Some(name) = export {
+        let (_, sym) = match select_export(&mir, Some(name)) {
+            Ok(v) => v,
+            Err(err) => {
+                state.set_out_json(&err);
+                return 0;
+            }
+        };
+        mir.seal_export(sym).map(|_| ())
+    } else {
+        mir.seal().map(|_| ())
+    };
+    if let Err(ds) = seal_res {
+        let diags: Vec<_> = ds.iter().map(|d| diag_to_out(&mir, d)).collect();
+        let msg = diags
+            .iter()
+            .map(|d| d.rendered.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.set_out_json(&error_json(msg, diags));
+        return 0;
+    }
+    let mut exports = Vec::new();
+    if let ModuleTarget::Bound(root_id) = mir.roots[0] {
+        let query = MirQuery::new(&mir);
+        for &sym in &mir.exports[root_id.index()] {
+            let target = match mir.symbols[sym.index()].resolution {
+                ResolveState::Bound(t) => t,
+                _ => sym,
+            };
+            let kind = match mir.symbols[target.index()].kind {
+                SymbolKind::Declaration(BindingKind::Def | BindingKind::Let) => "def",
+                SymbolKind::Declaration(BindingKind::Type | BindingKind::NativeType) => "type",
+                SymbolKind::Declaration(BindingKind::Trait) => "trait",
+                _ => "other",
+            };
+            exports.push(CheckExportOut {
+                name: mir.symbols[sym.index()].name.clone(),
+                kind,
+                signature: query.symbol_signature(sym),
+            });
+        }
+    }
+    state.set_out_json(&CheckSuccessResponse {
+        ok: true,
+        diagnostics: format_diagnostics(&mir),
+        exports,
+        stats,
+    });
+    1
+}
+
+pub fn compiler_check_telora(req_ptr: u32, req_len: u32) -> i32 {
+    let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
+    let req: CheckTeloraReq = match serde_json::from_slice(bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            STATE.with(|s| {
+                s.borrow_mut()
+                    .set_out_json(&error_json(format!("invalid request JSON: {e}"), vec![]))
+            });
+            return 0;
+        }
+    };
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        check_inner(
+            &mut st,
+            &req.root_module,
+            RootInput::Telora { source: req.source },
+            req.export.as_deref(),
+            &req.extra_meta_modules,
+        )
+    })
+}
+
+pub fn compiler_check_meta_module(req_ptr: u32, req_len: u32) -> i32 {
+    let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
+    let req: CheckMetaModuleReq = match serde_json::from_slice(bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            STATE.with(|s| {
+                s.borrow_mut()
+                    .set_out_json(&error_json(format!("invalid request JSON: {e}"), vec![]))
+            });
+            return 0;
+        }
+    };
+    let (dsl_source_name, dsl_source, dsl_sources) =
+        normalize_meta_source(req.dsl_source_name, req.dsl_source, req.dsl_sources);
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        check_inner(
+            &mut st,
+            &req.root_module,
+            RootInput::Meta {
+                dsl_source_name,
+                dsl_source,
+                dsl_sources,
+                meta_module: &req.meta_module,
+            },
+            req.export.as_deref(),
+            &req.extra_meta_modules,
+        )
+    })
+}
+
+pub fn compiler_compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileMetaModuleReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -875,23 +1353,44 @@ pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
             return 0;
         }
     };
+    let source_map = match parse_source_map_mode(req.source_map.as_deref()) {
+        Ok(m) => m,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
+    let format = match parse_js_format(req.format.as_deref()) {
+        Ok(f) => f,
+        Err(msg) => {
+            STATE.with(|s| s.borrow_mut().set_out_json(&error_json(msg, vec![])));
+            return 0;
+        }
+    };
+    let (dsl_source_name, dsl_source, dsl_sources) =
+        normalize_meta_source(req.dsl_source_name, req.dsl_source, req.dsl_sources);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         compile_to_js_inner(
             &mut st,
             &req.root_module,
             RootInput::Meta {
-                dsl_source_name: req.dsl_source_name,
-                dsl_source: req.dsl_source,
+                dsl_source_name,
+                dsl_source,
+                dsl_sources,
                 meta_module: &req.meta_module,
             },
             req.export.as_deref(),
+            &req.exports,
+            &req.extra_meta_modules,
+            source_map,
+            req.provenance,
+            format,
         )
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+pub fn compiler_compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
     let bytes = unsafe { slice_from_raw(req_ptr, req_len) };
     let req: CompileMetaModuleReq = match serde_json::from_slice(bytes) {
         Ok(r) => r,
@@ -903,17 +1402,21 @@ pub extern "C" fn compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32
             return 0;
         }
     };
+    let (dsl_source_name, dsl_source, dsl_sources) =
+        normalize_meta_source(req.dsl_source_name, req.dsl_source, req.dsl_sources);
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         compile_to_wasm_inner(
             &mut st,
             &req.root_module,
             RootInput::Meta {
-                dsl_source_name: req.dsl_source_name,
-                dsl_source: req.dsl_source,
+                dsl_source_name,
+                dsl_source,
+                dsl_sources,
                 meta_module: &req.meta_module,
             },
             req.export.as_deref(),
+            &req.extra_meta_modules,
         )
     })
 }

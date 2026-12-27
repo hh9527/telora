@@ -1,8 +1,13 @@
-// Zero-dependency Node.js (v22+/24+ V8 WasmGC) driver for `telora-compiler-wasm` + `telora-host-wasm`.
+// Zero-dependency Node.js (v22+/24+ V8 WasmGC) driver for unified `telora_host.wasm`.
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-function makeLinearDriver(exports, memExportName = "memory") {
+function makeLinearDriver(
+  exports,
+  memExportName = "memory",
+  outPtrName = "out_ptr",
+  outLenName = "out_len"
+) {
   function mem() { return new Uint8Array(exports[memExportName].buffer); }
   function view() { return new DataView(exports[memExportName].buffer); }
   function withBytes(bytes, fn) {
@@ -13,8 +18,8 @@ function makeLinearDriver(exports, memExportName = "memory") {
   }
   function withStr(s, fn) { return withBytes(enc.encode(s), fn); }
   function readOut() {
-    const p = exports.out_ptr();
-    const l = exports.out_len();
+    const p = exports[outPtrName]();
+    const l = exports[outLenName]();
     return mem().slice(p, p + l);
   }
   function readOutStr() { return dec.decode(readOut()); }
@@ -492,15 +497,20 @@ function formatNameToId(fmt) {
  * Instantiate the Wasm-hosted Telora compiler in Node.js (v22+/24+).
  * Uses synchronous `new WebAssembly.Module/Instance` so Stage 0 callbacks run synchronously.
  */
-export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
+export function createTeloraNodeCompiler(hostWasmOrOpts) {
+  const hostWasm =
+    hostWasmOrOpts instanceof Uint8Array ? hostWasmOrOpts : hostWasmOrOpts?.hostWasm;
   const hostMod = new WebAssembly.Module(hostWasm);
-  const compilerMod = new WebAssembly.Module(compilerWasm);
 
   let sdkRuntime = null;
   let compiler = null;
 
   function makeHost(manifest) {
-    const inst = new WebAssembly.Instance(hostMod, {});
+    const inst = new WebAssembly.Instance(hostMod, {
+      telora_compiler_host: {
+        host_eval_stage0: () => 0,
+      },
+    });
     const driver = makeLinearDriver(inst.exports, "memory");
     if (manifest) {
       const metaJson = JSON.stringify({
@@ -576,12 +586,22 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     }
   }
 
-  const compilerInst = new WebAssembly.Instance(compilerMod, {
+  const compilerInst = new WebAssembly.Instance(hostMod, {
     telora_compiler_host: {
       host_eval_stage0: callStage0Callback,
     },
   });
-  compiler = makeLinearDriver(compilerInst.exports, "memory");
+  if (typeof compilerInst.exports.compile_meta_module_to_js !== "function") {
+    throw new Error(
+      "telora_host.wasm is missing compiler exports (compile_meta_module_to_js); build telora-host-wasm with compiler support (default)"
+    );
+  }
+  compiler = makeLinearDriver(
+    compilerInst.exports,
+    "memory",
+    "compiler_out_ptr",
+    "compiler_out_len"
+  );
 
   function callOpJsonBytes(opName, planBytes, argsBytes) {
     if (!sdkRuntime) return null;
@@ -705,10 +725,19 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     };
   }
 
-  async function runJs(jsCode, exportName) {
-    const b64 = Buffer.from(jsCode, "utf8").toString("base64");
-    const mod = await import(`data:text/javascript;base64,${b64}`);
-    const instance = mod.createModule({ wasmModel: { callOp: callOpValue } });
+  function loadCreateModule(jsCode) {
+    if (jsCode.trimStart().startsWith("(function ")) {
+      return new Function("return " + jsCode)();
+    }
+    const body = jsCode
+      .replace(/^export function createModule\(ctx = \{\}\) \{/, "function createModule(ctx = {}) {")
+      .replace(/^export default createModule;\s*$/m, "return createModule;");
+    return new Function(body)();
+  }
+
+  function runJs(jsCode, exportName) {
+    const createModule = loadCreateModule(jsCode);
+    const instance = createModule({ wasmModel: { callOp: callOpValue } });
     if (exportName && exportName in instance) {
       return instance[exportName];
     }
@@ -716,10 +745,93 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     return instance;
   }
 
+  function runJsDetailed(jsCode, exportName, opts = {}) {
+    const diagnostics = [];
+    const ctx = {
+      wasmModel: { callOp: callOpValue },
+      onDiagnostic: (d) => {
+        diagnostics.push(d);
+        if (typeof opts.onDiagnostic === "function") opts.onDiagnostic(d);
+      },
+      onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
+    };
+    try {
+      const createModule = loadCreateModule(jsCode);
+      const instance = createModule(ctx);
+      let target = instance;
+      if (exportName && exportName in instance) {
+        target = instance[exportName];
+      } else if ("answer" in instance) {
+        target = instance.answer;
+      }
+      const value =
+        Array.isArray(opts.args) && typeof target === "function"
+          ? target(...opts.args)
+          : target;
+      return { ok: true, value, diagnostics };
+    } catch (e) {
+      return {
+        ok: false,
+        value: null,
+        error: String(e?.teloraMessage ?? e?.message ?? e),
+        loc: e?.loc ?? null,
+        locs: Array.isArray(e?.locs) ? e.locs : [],
+        diagnostics,
+        stack: String(e?.stack ?? ""),
+      };
+    }
+  }
+
+  function instantiateJs(jsCode, opts = {}) {
+    const diagnostics = [];
+    let callDiags = null;
+    const ctx = {
+      wasmModel: { callOp: callOpValue },
+      onDiagnostic: (d) => {
+        diagnostics.push(d);
+        if (callDiags) callDiags.push(d);
+        if (typeof opts.onDiagnostic === "function") opts.onDiagnostic(d);
+      },
+      onWarn: typeof opts.onWarn === "function" ? opts.onWarn : undefined,
+    };
+    const createModule = loadCreateModule(jsCode);
+    const instance = createModule(ctx);
+    return {
+      instance,
+      diagnostics,
+      call(exportName, ...args) {
+        const localDiags = [];
+        callDiags = localDiags;
+        try {
+          if (!(exportName in instance)) {
+            throw new Error(`export "${exportName}" not found in compiled JS module`);
+          }
+          const target = instance[exportName];
+          const value = typeof target === "function" ? target(...args) : target;
+          return { ok: true, value, diagnostics: localDiags };
+        } catch (e) {
+          return {
+            ok: false,
+            value: null,
+            error: String(e?.teloraMessage ?? e?.message ?? e),
+            loc: e?.loc ?? null,
+            locs: Array.isArray(e?.locs) ? e.locs : [],
+            diagnostics: localDiags,
+            stack: String(e?.stack ?? ""),
+          };
+        } finally {
+          callDiags = null;
+        }
+      },
+    };
+  }
+
   return {
     loadSdk,
     callOpValue,
     callOpJsonBytes,
+    checkTelora: (req) => invokeCompilerJson("check_telora", req, false),
+    checkMetaModule: (req) => invokeCompilerJson("check_meta_module", req, false),
     compileTeloraToJs: (req) => invokeCompilerJson("compile_telora_to_js", req, false),
     compileTeloraToWasm: (req) => invokeCompilerJson("compile_telora_to_wasm", req, true),
     compileMetaModuleToJs: (req) => invokeCompilerJson("compile_meta_module_to_js", req, false),
@@ -727,5 +839,7 @@ export function createTeloraNodeCompiler({ compilerWasm, hostWasm }) {
     runWasmEvalJson,
     instantiateWasmInvoke1Json,
     runJs,
+    runJsDetailed,
+    instantiateJs,
   };
 }

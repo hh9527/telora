@@ -915,7 +915,10 @@ impl Solver<'_> {
             TypeOperation::Struct => MetaTypeKind::Struct,
             TypeOperation::Newtype => MetaTypeKind::Newtype,
             TypeOperation::Enum => MetaTypeKind::Enum,
-            TypeOperation::Function | TypeOperation::Tuple | TypeOperation::Unit => {
+            TypeOperation::Function
+            | TypeOperation::Tuple
+            | TypeOperation::Unit
+            | TypeOperation::Record => {
                 return Err(format!("unsupported nominal operation on `{name}`"));
             }
         };

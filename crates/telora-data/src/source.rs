@@ -359,6 +359,18 @@ impl SourceDatabase {
         Ok(id)
     }
 
+    /// Clone an existing `SourceFile`'s `Arc`-backed text and line index under a new `SourceId`.
+    pub fn try_add_cloned(&mut self, template: &SourceFile) -> Result<SourceId, LocationError> {
+        let id = self.next_id()?;
+        self.files.push(SourceFile {
+            id,
+            name: Arc::clone(&template.name),
+            text: template.text.clone(),
+            lines: Arc::clone(&template.lines),
+        });
+        Ok(id)
+    }
+
     pub fn try_add_document(
         &mut self,
         name: impl Into<Arc<str>>,

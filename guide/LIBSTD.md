@@ -24,9 +24,10 @@ use std::value::{Value, ScalarValue};
 
 - `std/prelude`：基础类型、enum 成员与 property 定义。每个源码模块在名称解析时
   获得可遮蔽的 prelude fallback；这不是运行时导入。
-- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠、查找、O(1) 零拷贝 `slice`、`set` 与批量预分配 `init`；WasmGC 与 JS 后端均会对 `map`/`filter`/`fold`/`enumerate`/`init`/`any`/`all`/`find` 链自动融合成单循环。
+- `std/array`：不可变 Array 的读取、组合、映射、过滤、折叠、查找、O(1) 零拷贝 `slice`、`set` 与批量预分配 `init`；WasmGC 与 JS 后端均会对 `map`/`filter`/`fold`/`enumerate`/`init`/`any`/`all`/`find` 链自动融合成单循环（WasmGC 还会对链内 `Int`/`Bool` 自动拆箱），并在自尾递归循环内对线性使用的 `array::push` / `array::set` 执行就地 FBIP 优化。
 - `std/dict`：不可变 Dict 的读取、键值枚举、构造、合并、映射、过滤和折叠。
-- `std/map`：不可变有序 `Map(K, V)`（`Dict(V)` 为 `Map(String, V)` 的透明别名）。
+- `std/map`：不可变有序 `Map(K, V)`（`Dict(V)` 为 `Map(String, V)` 的透明别名）；WasmGC `insert`/`remove` 采用二分查找与 `array.copy`。
+- `std/set`：基于 `Map(T, Unit)` 的不可变有序集合 `Set(T)`（`empty` / `from_array` / `insert` / `remove` / `contains` / `length` / `is_empty` / `to_array` / `union` / `intersection` / `difference` / `is_subset` / `filter` / `fold`），支持固有方法调用。
 - `std/seq` / `std/sink`：不可变流水线组合与终结规约。
 - `std/pipeline`：惰性共享计算图与 `cache` 节点。
 - `std/option`：Option 的变换、默认值和状态判断。
@@ -50,8 +51,8 @@ blame 的 failure，具体契约可通过 `telora query exports` 查看。
 ## 文本与格式
 
 - `std/string`：String 的拆分、连接、查找、替换、缩进、字节级读取（`byte_len` / `byte_at` / `slice_bytes`）和解析 property。
-- `std/lexer`：纯 Telora 声明式多模式有状态词法器编译器（`"TLX2"` 二进制 DFA 表、字符类构造、`Re` 流式方法、自描述 token 压缩与无损重建）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
-- `std/parser`：纯 Telora 声明式 CST 语法组合子编译器（`"TPX1"` 显式栈 VM 表、Pratt 优先级、`WithMode` 上下文词法切换、`Try`/`Peek` 消歧、错误恢复、`NamedPat` 流式方法、`define_grammar` 自动收集、零分配 CST 遍历与 AOT Rust 绑定生成）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
+- `std/lexer`：纯 Telora 声明式多模式有状态词法器编译器（`"TLX2"` 二进制 DFA 表、字符类构造、`Re` 流式方法、自描述 token 压缩、无损重建与 `from_table` 零编译加载）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
+- `std/parser`：纯 Telora 声明式 CST 语法组合子编译器（`"TPX1"` 显式栈 VM 表、Pratt 优先级、`WithMode` 上下文词法切换、`Try`/`Peek` 消歧、`POP_FIELD` 具名字段 `n_field`/`.field(...)`、错误恢复、`NamedPat` 流式方法、`define_grammar` 自动收集、`SyntaxNode`/`SyntaxToken` 视图、`non_trivia_text` / `unwrap_kinds` / `node_has_error` / `clean_children`、`LineIndex` / `LspPos` / 偏移导航 / `ParseDiagnostic` 诊断渲染、`load_grammar` 零编译加载、`emit_telora_bindings` / `emit_precompiled_meta_module` 强类型预编译前端生成与 AOT Rust 绑定）。用法见 [`PARSER-DSL.md`](PARSER-DSL.md)。
 - `std/regex`：正则编译、匹配，以及用于类型字符串解析的 `ParseBy` property。
 - `std/fmt`：`Display` trait、`Fmt` 值、基础格式项和 `@fmt::Display::by` 模板。
 - `std/path`：纯字符串的路径连接、规范化、父路径和文件名操作，不访问文件系统。

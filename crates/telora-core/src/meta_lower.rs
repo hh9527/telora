@@ -125,6 +125,22 @@ pub struct MetaImplBound {
     pub trait_sym: MetaSym,
 }
 
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("meta::Expr::LitBytes expects an even-length hex string".into());
+    }
+    let bs = hex.as_bytes();
+    let mut out = Vec::with_capacity(bs.len() / 2);
+    for pair in bs.chunks_exact(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| "meta::Expr::LitBytes contains non-ASCII character".to_owned())?;
+        let b = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("meta::Expr::LitBytes contains invalid hex byte `{s}`"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum MetaExpr {
     Var(String),
@@ -146,6 +162,7 @@ pub enum MetaExpr {
     LitInt(i64),
     LitFloat(f64),
     LitString(String),
+    LitBytes(String),
     LitBool(bool),
     LitUnit,
     ArrayLit(Vec<MetaExpr>),
@@ -158,6 +175,8 @@ pub enum MetaExpr {
     Fail((String, Vec<MetaExpr>)),
     Index((Box<MetaExpr>, Box<MetaExpr>)),
     TupleProj((Box<MetaExpr>, i64)),
+    TypeAscription((Box<MetaExpr>, MetaTypeRef)),
+    Try(Box<MetaExpr>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -251,7 +270,8 @@ fn record_sym(
 ) {
     if !sym.module.is_empty() && sym.module != current_module {
         modules.insert(sym.module.clone());
-        syms.insert((sym.module.clone(), sym.name.clone()));
+        let head = sym.name.split("::").next().unwrap_or(&sym.name);
+        syms.insert((sym.module.clone(), head.to_owned()));
     }
 }
 
@@ -320,6 +340,7 @@ fn collect_expr_refs(
         | MetaExpr::LitInt(_)
         | MetaExpr::LitFloat(_)
         | MetaExpr::LitString(_)
+        | MetaExpr::LitBytes(_)
         | MetaExpr::LitBool(_)
         | MetaExpr::LitUnit
         | MetaExpr::RawExprRef(_) => {}
@@ -362,8 +383,13 @@ fn collect_expr_refs(
         MetaExpr::FieldAccess((recv, _))
         | MetaExpr::Unary((_, recv))
         | MetaExpr::TupleProj((recv, _))
-        | MetaExpr::Spanned((_, recv)) => {
+        | MetaExpr::Spanned((_, recv))
+        | MetaExpr::Try(recv) => {
             collect_expr_refs(recv, current_module, modules, syms);
+        }
+        MetaExpr::TypeAscription((val, ty)) => {
+            collect_expr_refs(val, current_module, modules, syms);
+            collect_type_refs(ty, current_module, modules, syms);
         }
         MetaExpr::Binary((_, l, r)) | MetaExpr::Index((l, r)) => {
             collect_expr_refs(l, current_module, modules, syms);
@@ -574,20 +600,20 @@ impl<'a> MetaLower<'a> {
     }
 
     fn sym_path_node(&mut self, loc: Location, sym: &MetaSym) -> HirId {
-        if sym.module.is_empty() || sym.module == self.current_module_name {
-            return self.node(loc, HirKind::Variable(sym.name.clone()), vec![]);
-        }
-        if let Some(alias) = self
+        let mut parts = sym.name.split("::");
+        let head_name = parts.next().unwrap_or(&sym.name);
+        let mut acc = if sym.module.is_empty() || sym.module == self.current_module_name {
+            self.node(loc, HirKind::Variable(head_name.to_owned()), vec![])
+        } else if let Some(alias) = self
             .sym_aliases
-            .get(&(sym.module.clone(), sym.name.clone()))
+            .get(&(sym.module.clone(), head_name.to_owned()))
             .cloned()
         {
-            return self.node(loc, HirKind::Variable(alias), vec![]);
-        }
-        if let Some(mod_alias) = self.mod_aliases.get(&sym.module).cloned() {
+            self.node(loc, HirKind::Variable(alias), vec![])
+        } else if let Some(mod_alias) = self.mod_aliases.get(&sym.module).cloned() {
             let recv = self.node(loc, HirKind::Variable(mod_alias), vec![]);
-            let name = self.node(loc, HirKind::Name(sym.name.clone()), vec![]);
-            return self.node(
+            let name = self.node(loc, HirKind::Name(head_name.to_owned()), vec![]);
+            self.node(
                 loc,
                 HirKind::Field,
                 vec![
@@ -600,9 +626,28 @@ impl<'a> MetaLower<'a> {
                         node: name,
                     },
                 ],
+            )
+        } else {
+            self.node(loc, HirKind::Variable(head_name.to_owned()), vec![])
+        };
+        for field in parts {
+            let name = self.node(loc, HirKind::Name(field.to_owned()), vec![]);
+            acc = self.node(
+                loc,
+                HirKind::Field,
+                vec![
+                    Edge {
+                        role: Role::Receiver,
+                        node: acc,
+                    },
+                    Edge {
+                        role: Role::Name,
+                        node: name,
+                    },
+                ],
             );
         }
-        self.node(loc, HirKind::Variable(sym.name.clone()), vec![])
+        acc
     }
 
     fn lower_type_term(&mut self, ty: &MetaTypeRef, loc: Location) -> HirId {
@@ -683,12 +728,23 @@ impl<'a> MetaLower<'a> {
                     children,
                 )
             }
-            MetaTypeRef::Record(_) => {
-                self.errors.push(Diagnostic::error(
-                    "anonymous Record type is not supported in MetaModule",
+            MetaTypeRef::Record(fields) => {
+                let mut children = Vec::with_capacity(fields.len() * 2);
+                for (name, fty) in fields {
+                    children.push(Edge {
+                        role: Role::Name,
+                        node: self.node(loc, HirKind::Name(name.clone()), vec![]),
+                    });
+                    children.push(Edge {
+                        role: Role::Argument,
+                        node: self.lower_type_syntax(fty, loc),
+                    });
+                }
+                self.node(
                     loc,
-                ));
-                self.node(loc, HirKind::Missing, vec![])
+                    HirKind::TypeOperation(TypeOperation::Record),
+                    children,
+                )
             }
         }
     }
@@ -984,7 +1040,7 @@ impl<'a> MetaLower<'a> {
         let loc = self.resolve_loc(imp.loc.as_ref(), self.zero_loc());
         let name_node = self.node(
             loc,
-            HirKind::Name(format!("\0inherent_impl_{}", loc.start)),
+            HirKind::Name(format!("\0inherent_impl_{}_{}", loc.start, self.mir.hir.len())),
             vec![],
         );
         let mut children = vec![Edge {
@@ -1076,7 +1132,7 @@ impl<'a> MetaLower<'a> {
         let loc = self.resolve_loc(imp.loc.as_ref(), self.zero_loc());
         let name_node = self.node(
             loc,
-            HirKind::Name(format!("\0trait_impl_{}", loc.start)),
+            HirKind::Name(format!("\0trait_impl_{}_{}", loc.start, self.mir.hir.len())),
             vec![],
         );
         let mut children = vec![Edge {
@@ -1683,6 +1739,16 @@ impl<'a> MetaLower<'a> {
             MetaExpr::LitInt(v) => self.node(loc, HirKind::Int(*v), vec![]),
             MetaExpr::LitFloat(v) => self.node(loc, HirKind::Float(*v), vec![]),
             MetaExpr::LitString(s) => self.node(loc, HirKind::String(s.clone()), vec![]),
+            MetaExpr::LitBytes(hex) => {
+                let bytes = match decode_hex_bytes(hex) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.errors.push(Diagnostic::error(msg, loc));
+                        vec![]
+                    }
+                };
+                self.node(loc, HirKind::Bytes(bytes), vec![])
+            }
             MetaExpr::LitBool(b) => self.node(
                 loc,
                 HirKind::Variable(if *b { "True" } else { "False" }.into()),
@@ -1789,6 +1855,35 @@ impl<'a> MetaLower<'a> {
                     }],
                 )
             }
+            MetaExpr::TypeAscription((val, ty)) => {
+                let value = self.lower_expr(val, loc);
+                let target = self.lower_type_syntax(ty, loc);
+                self.node(
+                    loc,
+                    HirKind::TypeAscription,
+                    vec![
+                        Edge {
+                            role: Role::Value,
+                            node: value,
+                        },
+                        Edge {
+                            role: Role::Target,
+                            node: target,
+                        },
+                    ],
+                )
+            }
+            MetaExpr::Try(inner) => {
+                let operand = self.lower_expr(inner, loc);
+                self.node(
+                    loc,
+                    HirKind::Propagate,
+                    vec![Edge {
+                        role: Role::Operand,
+                        node: operand,
+                    }],
+                )
+            }
             MetaExpr::RawExprRef(raw) => {
                 self.errors.push(Diagnostic::error(
                     format!("RawExprRef `{raw}` is not supported in direct MetaModule lowering"),
@@ -1802,6 +1897,9 @@ impl<'a> MetaLower<'a> {
     fn lower_match_pattern(&mut self, ctor: &str, bindings: &[String], loc: Location) -> HirId {
         if ctor == "_" && bindings.is_empty() {
             return self.node(loc, HirKind::Wildcard, vec![]);
+        }
+        if bindings.is_empty() && let Ok(v) = ctor.parse::<i64>() {
+            return self.node(loc, HirKind::Int(v), vec![]);
         }
         let parts: Vec<&str> = ctor.split("::").collect();
         let (mut acc, rest_parts) = if parts.len() >= 2 && parts[0].contains('/') {
@@ -2189,5 +2287,187 @@ mod tests {
             .find(|s| mir.symbols[s.index()].name == "answer")
             .unwrap();
         assert!(mir.seal_export(export).is_ok());
+    }
+
+    #[test]
+    fn meta_module_record_type_ascription_and_try_lower_and_seal() {
+        let meta_json = r#"{
+            "defs": [
+                {
+                    "name": "make_rows",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Record": [["score", "Int"], ["label", "String"]] }],
+                            { "Record": [["label", "String"], ["score", "Int"]] }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["row"],
+                            {
+                                "TypeAscription": [
+                                    {
+                                        "DictLit": [
+                                            ["label", { "FieldAccess": [{ "Var": "row" }, "label"] }],
+                                            ["score", { "FieldAccess": [{ "Var": "row" }, "score"] }]
+                                        ]
+                                    },
+                                    { "Record": [["score", "Int"], ["label", "String"]] }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "unwrap_add",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Option": "Int" }, { "Option": "Int" }],
+                            { "Option": "Int" }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["a", "b"],
+                            {
+                                "AssocCall": [
+                                    { "Option": "Int" },
+                                    "Some",
+                                    [],
+                                    [{
+                                        "Binary": [
+                                            "+",
+                                            { "Try": { "Var": "a" } },
+                                            { "Try": { "Var": "b" } }
+                                        ]
+                                    }]
+                                ]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "try_result",
+                    "is_pub": true,
+                    "ty": {
+                        "Fn": [
+                            [{ "Result": ["Int", "String"] }],
+                            { "Result": ["Int", "String"] }
+                        ]
+                    },
+                    "body": {
+                        "Lambda": [
+                            ["r"],
+                            {
+                                "AssocCall": [
+                                    { "Result": ["Int", "String"] },
+                                    "Ok",
+                                    [],
+                                    [{
+                                        "Binary": [
+                                            "+",
+                                            { "Try": { "Var": "r" } },
+                                            { "LitInt": 1 }
+                                        ]
+                                    }]
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        let meta: MetaModule = serde_json::from_str(meta_json).unwrap();
+        let mut mir = module_resolve::resolve_with_meta_root(
+            std_inventory("dsl_root"),
+            "dsl_root",
+            "records.dsl",
+            String::new(),
+            &meta,
+            read_builtin,
+        );
+        assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+        symbol_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "symbol diags: {:?}", mir.diagnostics);
+        type_resolve::resolve(&mut mir);
+        assert!(mir.diagnostics.is_empty(), "type diags: {:?}", mir.diagnostics);
+        for name in ["make_rows", "unwrap_add", "try_result"] {
+            let export = mir
+                .exports
+                .iter()
+                .flatten()
+                .copied()
+                .find(|s| mir.symbols[s.index()].name == name)
+                .unwrap();
+            assert!(mir.seal_export(export).is_ok(), "failed sealing {name}");
+        }
+    }
+
+    #[test]
+    fn meta_module_multi_file_dsl_sources_preserve_distinct_spans() {
+        let schema_src = "type Item = { price: Int }\n";
+        let query_src = "let bad: Int = \"oops\"\n";
+        let oops_start = query_src.find("\"oops\"").unwrap() as i64;
+        let oops_end = oops_start + 6;
+        let meta_json = format!(
+            r#"{{
+                "defs": [
+                    {{
+                        "name": "good",
+                        "is_pub": true,
+                        "ty": "Int",
+                        "body": {{
+                            "Spanned": [
+                                {{ "source": "schema.dari", "start": 0, "end": 10 }},
+                                {{ "LitInt": 7 }}
+                            ]
+                        }}
+                    }},
+                    {{
+                        "name": "bad",
+                        "is_pub": true,
+                        "ty": "Int",
+                        "body": {{
+                            "Spanned": [
+                                {{ "source": "query.dari", "start": {oops_start}, "end": {oops_end} }},
+                                {{ "LitString": "oops" }}
+                            ]
+                        }}
+                    }}
+                ]
+            }}"#
+        );
+        let meta: MetaModule = serde_json::from_str(&meta_json).unwrap();
+        let mut meta_map = BTreeMap::new();
+        meta_map.insert(
+            "dsl_root".to_owned(),
+            ("schema.dari".to_owned(), String::new(), &meta),
+        );
+        let mut extra_sources = BTreeMap::new();
+        extra_sources.insert("schema.dari".to_owned(), schema_src.to_owned());
+        extra_sources.insert("query.dari".to_owned(), query_src.to_owned());
+
+        let mut mir = module_resolve::resolve_with_meta_modules_and_sources(
+            std_inventory("dsl_root"),
+            &["dsl_root".to_owned()],
+            meta_map,
+            &extra_sources,
+            read_builtin,
+        );
+        assert!(mir.diagnostics.is_empty(), "module diags: {:?}", mir.diagnostics);
+        symbol_resolve::resolve(&mut mir);
+        type_resolve::resolve(&mut mir);
+        assert!(!mir.diagnostics.is_empty(), "expected type error in query.dari");
+        let rendered = mir.sources.render(&mir.diagnostics[0]);
+        assert!(
+            rendered.contains("query.dari:1:16"),
+            "expected query.dari:1:16 span in diagnostic, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("type mismatch"),
+            "expected type mismatch in diagnostic, got: {rendered}"
+        );
     }
 }

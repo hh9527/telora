@@ -1041,12 +1041,24 @@ fn scan_raw_text(
 
 fn scan_bytes_escape(cur: &mut ChunkCursor<'_>) -> (Token, Option<&'static str>) {
     cur.advance_bytes(1); // '\\'
+    let after_slash = cur.save();
     let Some(first) = cur.peek_char() else {
         return (Token::EscUnterminated, Some("unterminated bytes escape"));
     };
-    if matches!(first, 'n' | 'r' | 't' | '"' | '\\') {
+    if matches!(first, '0' | 'n' | 'r' | 't' | '"' | '\\') {
         cur.advance_bytes(1);
         (Token::EscChar, None)
+    } else if first == 'x' {
+        cur.advance_bytes(1); // 'x'
+        if cur.peek_byte_at(0).is_some_and(|b| b.is_ascii_hexdigit())
+            && cur.peek_byte_at(1).is_some_and(|b| b.is_ascii_hexdigit())
+        {
+            cur.advance_bytes(2);
+            (Token::EscAscii, None)
+        } else {
+            cur.restore(after_slash);
+            (Token::EscUnknown, Some("unsupported bytes escape"))
+        }
     } else {
         (Token::EscUnknown, Some("unsupported bytes escape"))
     }

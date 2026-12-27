@@ -3,7 +3,7 @@
 //! with fixed 8-byte `(mode, param)` stack frames and zero host imports.
 use crate::{
     emit::Emitter,
-    types::{TY_BYTES, TY_BYTES_VAL, TY_INT, TY_STR, ref_concrete},
+    types::{TY_BYTES, TY_BYTES_VAL, TY_I32_ARR, TY_INT, TY_STR, ref_concrete},
 };
 use wasm_encoder::{BlockType, Instruction as I, ValType};
 
@@ -365,7 +365,32 @@ impl Emitter<'_> {
             I::LocalSet(num_states),
         ]);
 
-        // Compute section offsets
+        // Compute section offsets (row-dedup u16 when num_states <= 65535, else legacy flat u32)
+        let use_dedup = self.local(ValType::I32);
+        let flags_hdr = self.local(ValType::I32);
+        let off_rows = self.local(ValType::I32);
+        let trans_len = self.local(ValType::I32);
+        let trans_i32 = self.local(ref_concrete(true, TY_I32_ARR));
+        let row_map = self.local(ref_concrete(true, TY_I32_ARR));
+        let uniq_states = self.local(ref_concrete(true, TY_I32_ARR));
+        let num_uniq = self.local(ValType::I32);
+        let ht_cap = self.local(ValType::I32);
+        let ht_mask = self.local(ValType::I32);
+        let htab = self.local(ref_concrete(true, TY_I32_ARR));
+        let (t_view_w, t_arr_w, t_start, _) = self.array_len_parts(p_trans, args[4]);
+        let t_back = self.local(ref_concrete(true, t_arr_w));
+        let st_i = self.local(ValType::I32);
+        let cl_i = self.local(ValType::I32);
+        let row_base = self.local(ValType::I32);
+        let cand_base = self.local(ValType::I32);
+        let h = self.local(ValType::I32);
+        let slot = self.local(ValType::I32);
+        let cand = self.local(ValType::I32);
+        let eq_flag = self.local(ValType::I32);
+        let rid = self.local(ValType::I32);
+        let w_val = self.local(ValType::I32);
+        let w_off = self.local(ValType::I32);
+
         self.extend([
             I::I32Const(TLX2_OFF_MODE_STARTS),
             I::LocalTee(off_mode_starts),
@@ -373,14 +398,274 @@ impl Emitter<'_> {
             I::I32Const(4),
             I::I32Mul,
             I::I32Add,
-            I::LocalTee(off_trans),
+            I::LocalSet(off_trans),
             I::LocalGet(num_states),
             I::LocalGet(num_classes),
             I::I32Mul,
+            I::LocalSet(trans_len),
+            I::LocalGet(num_states),
+            I::I32Const(65535),
+            I::I32LeU,
+            I::LocalSet(use_dedup),
+            I::I32Const(0),
+            I::LocalSet(flags_hdr),
+            I::I32Const(0),
+            I::LocalSet(off_rows),
+            I::I32Const(0),
+            I::LocalSet(num_uniq),
+            I::LocalGet(use_dedup),
+            I::If(BlockType::Empty),
+            // 1) Unpack p_trans into flat unboxed TY_I32_ARR
+            I::LocalGet(trans_len),
+            I::ArrayNewDefault(TY_I32_ARR),
+            I::LocalSet(trans_i32),
+        ]);
+        self.push_local(p_trans);
+        self.extend([
+            I::StructGet { struct_type_index: t_view_w, field_index: 1 },
+            I::LocalSet(t_back),
+            I::I32Const(0),
+            I::LocalSet(st_i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(st_i),
+            I::LocalGet(trans_len),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(trans_i32),
+            I::LocalGet(st_i),
+            I::LocalGet(t_back),
+            I::LocalGet(t_start),
+            I::LocalGet(st_i),
+            I::I32Add,
+            I::ArrayGet(t_arr_w),
+            I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+            I::I32WrapI64,
+            I::ArraySet(TY_I32_ARR),
+            I::LocalGet(st_i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(st_i),
+            I::Br(0),
+            I::End,
+            I::End,
+            // 2) Allocate power-of-2 open-addressed hash table filled with -1
+            I::I32Const(16),
+            I::LocalSet(ht_cap),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(ht_cap),
+            I::LocalGet(num_states),
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(ht_cap),
+            I::I32Const(2),
+            I::I32Mul,
+            I::LocalSet(ht_cap),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(ht_cap),
+            I::I32Const(1),
+            I::I32Sub,
+            I::LocalSet(ht_mask),
+            I::LocalGet(ht_cap),
+            I::ArrayNewDefault(TY_I32_ARR),
+            I::LocalSet(htab),
+            I::I32Const(0),
+            I::LocalSet(st_i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(st_i),
+            I::LocalGet(ht_cap),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(htab),
+            I::LocalGet(st_i),
+            I::I32Const(-1),
+            I::ArraySet(TY_I32_ARR),
+            I::LocalGet(st_i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(st_i),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(num_states),
+            I::ArrayNewDefault(TY_I32_ARR),
+            I::LocalSet(row_map),
+            I::LocalGet(num_states),
+            I::ArrayNewDefault(TY_I32_ARR),
+            I::LocalSet(uniq_states),
+            I::I32Const(0),
+            I::LocalSet(num_uniq),
+            // 3) Deduplicate rows in strictly ascending state order (deterministic parity with JS)
+            I::I32Const(0),
+            I::LocalSet(st_i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(st_i),
+            I::LocalGet(num_states),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(st_i),
+            I::LocalGet(num_classes),
+            I::I32Mul,
+            I::LocalSet(row_base),
+            I::I32Const(0),
+            I::LocalSet(h),
+            I::I32Const(0),
+            I::LocalSet(cl_i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(cl_i),
+            I::LocalGet(num_classes),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(h),
+            I::I32Const(31),
+            I::I32Mul,
+            I::LocalGet(trans_i32),
+            I::LocalGet(row_base),
+            I::LocalGet(cl_i),
+            I::I32Add,
+            I::ArrayGet(TY_I32_ARR),
+            I::I32Add,
+            I::LocalSet(h),
+            I::LocalGet(cl_i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(cl_i),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(h),
+            I::LocalGet(ht_mask),
+            I::I32And,
+            I::LocalSet(slot),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(htab),
+            I::LocalGet(slot),
+            I::ArrayGet(TY_I32_ARR),
+            I::LocalTee(cand),
+            I::I32Const(0),
+            I::I32LtS,
+            I::If(BlockType::Empty),
+            // Insert new unique row
+            I::LocalGet(htab),
+            I::LocalGet(slot),
+            I::LocalGet(num_uniq),
+            I::ArraySet(TY_I32_ARR),
+            I::LocalGet(uniq_states),
+            I::LocalGet(num_uniq),
+            I::LocalGet(st_i),
+            I::ArraySet(TY_I32_ARR),
+            I::LocalGet(row_map),
+            I::LocalGet(st_i),
+            I::LocalGet(num_uniq),
+            I::ArraySet(TY_I32_ARR),
+            I::LocalGet(num_uniq),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(num_uniq),
+            I::Br(2),
+            I::End,
+            // Compare row `st_i` against `uniq_states[cand]`
+            I::LocalGet(uniq_states),
+            I::LocalGet(cand),
+            I::ArrayGet(TY_I32_ARR),
+            I::LocalGet(num_classes),
+            I::I32Mul,
+            I::LocalSet(cand_base),
+            I::I32Const(1),
+            I::LocalSet(eq_flag),
+            I::I32Const(0),
+            I::LocalSet(cl_i),
+            I::Block(BlockType::Empty),
+            I::Loop(BlockType::Empty),
+            I::LocalGet(cl_i),
+            I::LocalGet(num_classes),
+            I::I32GeU,
+            I::BrIf(1),
+            I::LocalGet(trans_i32),
+            I::LocalGet(row_base),
+            I::LocalGet(cl_i),
+            I::I32Add,
+            I::ArrayGet(TY_I32_ARR),
+            I::LocalGet(trans_i32),
+            I::LocalGet(cand_base),
+            I::LocalGet(cl_i),
+            I::I32Add,
+            I::ArrayGet(TY_I32_ARR),
+            I::I32Ne,
+            I::If(BlockType::Empty),
+            I::I32Const(0),
+            I::LocalSet(eq_flag),
+            I::Br(2),
+            I::End,
+            I::LocalGet(cl_i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(cl_i),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(eq_flag),
+            I::If(BlockType::Empty),
+            I::LocalGet(row_map),
+            I::LocalGet(st_i),
+            I::LocalGet(cand),
+            I::ArraySet(TY_I32_ARR),
+            I::Br(2),
+            I::End,
+            I::LocalGet(slot),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalGet(ht_mask),
+            I::I32And,
+            I::LocalSet(slot),
+            I::Br(0),
+            I::End,
+            I::End,
+            I::LocalGet(st_i),
+            I::I32Const(1),
+            I::I32Add,
+            I::LocalSet(st_i),
+            I::Br(0),
+            I::End,
+            I::End,
+            // Compute compressed offsets & flags_hdr = 1 | (num_uniq << 8)
+            I::I32Const(1),
+            I::LocalGet(num_uniq),
+            I::I32Const(8),
+            I::I32Shl,
+            I::I32Or,
+            I::LocalSet(flags_hdr),
+            I::LocalGet(off_trans),
+            I::LocalGet(num_states),
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32Add,
+            I::LocalTee(off_rows),
+            I::LocalGet(num_uniq),
+            I::LocalGet(num_classes),
+            I::I32Mul,
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32Add,
+            I::LocalSet(off_accept),
+            I::Else,
+            I::LocalGet(off_trans),
+            I::LocalGet(trans_len),
             I::I32Const(4),
             I::I32Mul,
             I::I32Add,
-            I::LocalTee(off_accept),
+            I::LocalSet(off_accept),
+            I::End,
+            I::LocalGet(off_accept),
             I::LocalGet(num_states),
             I::I32Const(2),
             I::I32Mul,
@@ -394,6 +679,8 @@ impl Emitter<'_> {
             I::ArrayNewDefault(TY_BYTES),
             I::LocalSet(buf),
         ]);
+
+        let _ = zero;
 
         // Magic "TLX2"
         for (idx, byte) in b"TLX2".iter().enumerate() {
@@ -413,7 +700,7 @@ impl Emitter<'_> {
             (24, off_trans),
             (28, off_accept),
             (32, off_rule_actions),
-            (36, zero),
+            (36, flags_hdr),
         ];
         for (h_off, val_local) in header_fields {
             self.extend([I::I32Const(h_off), I::LocalSet(tmp_off)]);
@@ -424,7 +711,46 @@ impl Emitter<'_> {
         self.extend([I::I32Const(TLX2_HEADER_LEN), I::LocalSet(tmp_off)]);
         self.emit_copy_int_array_as_le(p_byte_class, args[1], buf, tmp_off, 1);
         self.emit_copy_int_array_as_le(p_mode_starts, args[0], buf, off_mode_starts, 4);
+
+        self.extend([I::LocalGet(use_dedup), I::If(BlockType::Empty)]);
+        // Write row_map[0..num_states] as u16 LE at off_trans
+        self.extend([
+            I::I32Const(0), I::LocalSet(st_i),
+            I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+            I::LocalGet(st_i), I::LocalGet(num_states), I::I32GeU, I::BrIf(1),
+            I::LocalGet(row_map), I::LocalGet(st_i), I::ArrayGet(TY_I32_ARR), I::LocalSet(w_val),
+            I::LocalGet(off_trans), I::LocalGet(st_i), I::I32Const(2), I::I32Mul, I::I32Add, I::LocalSet(w_off),
+        ]);
+        self.emit_write_u16_le(buf, w_off, w_val);
+        self.extend([
+            I::LocalGet(st_i), I::I32Const(1), I::I32Add, I::LocalSet(st_i),
+            I::Br(0), I::End, I::End,
+            // Write unique rows[0..num_uniq][0..num_classes] as u16 LE at off_rows
+            I::I32Const(0), I::LocalSet(rid),
+            I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+            I::LocalGet(rid), I::LocalGet(num_uniq), I::I32GeU, I::BrIf(1),
+            I::LocalGet(uniq_states), I::LocalGet(rid), I::ArrayGet(TY_I32_ARR),
+            I::LocalGet(num_classes), I::I32Mul, I::LocalSet(row_base),
+            I::LocalGet(off_rows), I::LocalGet(rid), I::LocalGet(num_classes), I::I32Mul,
+            I::I32Const(2), I::I32Mul, I::I32Add, I::LocalSet(cand_base),
+            I::I32Const(0), I::LocalSet(cl_i),
+            I::Block(BlockType::Empty), I::Loop(BlockType::Empty),
+            I::LocalGet(cl_i), I::LocalGet(num_classes), I::I32GeU, I::BrIf(1),
+            I::LocalGet(trans_i32), I::LocalGet(row_base), I::LocalGet(cl_i), I::I32Add,
+            I::ArrayGet(TY_I32_ARR), I::LocalSet(w_val),
+            I::LocalGet(cand_base), I::LocalGet(cl_i), I::I32Const(2), I::I32Mul, I::I32Add, I::LocalSet(w_off),
+        ]);
+        self.emit_write_u16_le(buf, w_off, w_val);
+        self.extend([
+            I::LocalGet(cl_i), I::I32Const(1), I::I32Add, I::LocalSet(cl_i),
+            I::Br(0), I::End, I::End,
+            I::LocalGet(rid), I::I32Const(1), I::I32Add, I::LocalSet(rid),
+            I::Br(0), I::End, I::End,
+            I::Else,
+        ]);
         self.emit_copy_int_array_as_le(p_trans, args[4], buf, off_trans, 4);
+        self.emit(I::End);
+
         self.emit_copy_int_array_as_le(p_accept, args[5], buf, off_accept, 2);
         self.emit_pack_rule_actions(p_rule_actions, args[6], rule_count, buf, off_rule_actions);
 
@@ -449,6 +775,8 @@ impl Emitter<'_> {
         off_mode_starts: u32,
         off_trans: u32,
         off_accept: u32,
+        row_dedup: u32,
+        off_rows: u32,
         s_buf: u32,
         s_off: u32,
         s_len: u32,
@@ -507,6 +835,35 @@ impl Emitter<'_> {
             I::I32Add,
             I::ArrayGetU(TY_BYTES),
             I::LocalSet(cls),
+            I::LocalGet(row_dedup),
+            I::If(BlockType::Empty),
+            I::LocalGet(t_off),
+            I::LocalGet(off_trans),
+            I::I32Add,
+            I::LocalGet(state),
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32Add,
+            I::LocalSet(addr),
+        ]);
+        self.emit_read_u16_le(t_buf, addr, state);
+        self.extend([
+            I::LocalGet(t_off),
+            I::LocalGet(off_rows),
+            I::I32Add,
+            I::LocalGet(state),
+            I::LocalGet(num_classes),
+            I::I32Mul,
+            I::LocalGet(cls),
+            I::I32Add,
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32Add,
+            I::LocalSet(addr),
+        ]);
+        self.emit_read_u16_le(t_buf, addr, state);
+        self.extend([
+            I::Else,
             I::LocalGet(t_off),
             I::LocalGet(off_trans),
             I::I32Add,
@@ -522,6 +879,7 @@ impl Emitter<'_> {
         ]);
         self.emit_read_u32_le(t_buf, addr, state);
         self.extend([
+            I::End,
             I::LocalGet(state),
             I::I32Eqz,
             I::BrIf(1),
@@ -565,8 +923,12 @@ impl Emitter<'_> {
         off_trans: u32,
         off_accept: u32,
         off_rule_actions: u32,
+        row_dedup: u32,
+        off_rows: u32,
     ) {
         let addr = self.local(ValType::I32);
+        let num_states = self.local(ValType::I32);
+        let flags = self.local(ValType::I32);
         self.push_local(table_val);
         self.extend([
             I::StructGet { struct_type_index: TY_BYTES_VAL, field_index: 1 },
@@ -580,10 +942,12 @@ impl Emitter<'_> {
         let fields = [
             (4, mode_count),
             (8, num_classes),
+            (12, num_states),
             (20, off_mode_starts),
             (24, off_trans),
             (28, off_accept),
             (32, off_rule_actions),
+            (36, flags),
         ];
         for (h_off, dst) in fields {
             self.extend([
@@ -594,6 +958,18 @@ impl Emitter<'_> {
             ]);
             self.emit_read_u32_le(t_buf, addr, dst);
         }
+        self.extend([
+            I::LocalGet(flags),
+            I::I32Const(1),
+            I::I32And,
+            I::LocalSet(row_dedup),
+            I::LocalGet(off_trans),
+            I::LocalGet(num_states),
+            I::I32Const(2),
+            I::I32Mul,
+            I::I32Add,
+            I::LocalSet(off_rows),
+        ]);
     }
 
     fn lexer_dfa_step(&mut self) -> Result<u32, String> {
@@ -614,6 +990,8 @@ impl Emitter<'_> {
         let off_trans = self.local(ValType::I32);
         let off_accept = self.local(ValType::I32);
         let off_rule_actions = self.local(ValType::I32);
+        let row_dedup = self.local(ValType::I32);
+        let off_rows = self.local(ValType::I32);
 
         self.emit_load_tlx2_header(
             p_table,
@@ -625,6 +1003,8 @@ impl Emitter<'_> {
             off_trans,
             off_accept,
             off_rule_actions,
+            row_dedup,
+            off_rows,
         );
 
         let s_buf = self.local(ref_concrete(true, TY_BYTES));
@@ -694,6 +1074,8 @@ impl Emitter<'_> {
             off_mode_starts,
             off_trans,
             off_accept,
+            row_dedup,
+            off_rows,
             s_buf,
             s_off,
             s_len,
@@ -917,6 +1299,8 @@ impl Emitter<'_> {
         let off_trans = self.local(ValType::I32);
         let off_accept = self.local(ValType::I32);
         let off_rule_actions = self.local(ValType::I32);
+        let row_dedup = self.local(ValType::I32);
+        let off_rows = self.local(ValType::I32);
 
         self.emit_load_tlx2_header(
             p_table,
@@ -928,6 +1312,8 @@ impl Emitter<'_> {
             off_trans,
             off_accept,
             off_rule_actions,
+            row_dedup,
+            off_rows,
         );
 
         let s_buf = self.local(ref_concrete(true, TY_BYTES));
@@ -1039,6 +1425,8 @@ impl Emitter<'_> {
             off_mode_starts,
             off_trans,
             off_accept,
+            row_dedup,
+            off_rows,
             s_buf,
             s_off,
             s_len,

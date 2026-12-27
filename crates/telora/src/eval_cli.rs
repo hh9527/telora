@@ -11,6 +11,12 @@ pub(crate) struct EvalSelector {
 pub(crate) struct EvalArgs {
     #[arg(value_name = "MODULE:NAME", value_parser = parse_eval_selector)]
     selector: EvalSelector,
+    /// Write String or Value::String verbatim (no JSON quotes or added newline).
+    #[arg(long)]
+    raw: bool,
+    /// Write output to PATH instead of stdout (creates parent directories).
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    output: Option<PathBuf>,
 }
 
 pub(crate) fn parse_eval_selector(value: &str) -> Result<EvalSelector, String> {
@@ -39,5 +45,7 @@ pub(crate) fn run(context: PathBuf, arguments: EvalArgs) -> Result<i32, String> 
         context,
         &arguments.selector.module_id,
         &arguments.selector.export,
+        arguments.raw,
+        arguments.output,
     )
 }

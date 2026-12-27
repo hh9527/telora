@@ -113,21 +113,31 @@ impl Parser<'_> {
                 match self.current() {
                     Token::Let => {
                         self.bump();
-                        let simple = is_pub || self.let_lhs_is_simple();
-                        if simple {
-                            if self.at_ident() {
-                                self.bump_ident();
-                            }
+                        if !is_pub && self.at(Token::Dollar) && self.nth(1) == Token::LParen {
+                            self.builder.start(Rule::SpliceExpr);
+                            self.bump(); // $
                             self.stack.push(Frame::LetAfterName {
                                 cp,
                                 has_simple_name: true,
                             });
+                            self.stack.push(Frame::SpliceAfterDollar);
                         } else {
-                            self.stack.push(Frame::LetAfterColon {
-                                cp,
-                                has_simple_name: false,
-                            });
-                            self.stack.push(Frame::Pattern);
+                            let simple = is_pub || self.let_lhs_is_simple();
+                            if simple {
+                                if self.at_ident() {
+                                    self.bump_ident();
+                                }
+                                self.stack.push(Frame::LetAfterName {
+                                    cp,
+                                    has_simple_name: true,
+                                });
+                            } else {
+                                self.stack.push(Frame::LetAfterColon {
+                                    cp,
+                                    has_simple_name: false,
+                                });
+                                self.stack.push(Frame::Pattern);
+                            }
                         }
                     }
                     Token::Identifier

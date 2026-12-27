@@ -69,7 +69,7 @@ fn compile_app_export(source: &str, data_modules: &[&str], export_name: &str) ->
 
 fn host_wasm_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/wasm32-unknown-unknown/release/telora_host_wasm.wasm")
+        .join("../../target/wasm32-unknown-unknown/release/telora_host.wasm")
 }
 
 #[test]
@@ -325,7 +325,9 @@ function makeImports(host, gcHolder) {
 }
 
 async function runModule(wasmBytes, manifest, dataMap) {
-  const hostMod = await WebAssembly.instantiate(fs.readFileSync(hostWasmPath), {});
+  const hostMod = await WebAssembly.instantiate(fs.readFileSync(hostWasmPath), {
+    telora_compiler_host: { host_eval_stage0: () => 0 },
+  });
   const host = makeHostDriver(hostMod.instance.exports);
   const metaJson = JSON.stringify({
     sources: manifest.sources,
@@ -383,7 +385,9 @@ async function runModule(wasmBytes, manifest, dataMap) {
 
 // 3. Duplicate TOML key via parse_source_data_plan keeps primary & secondary line/col
 {
-  const hostMod = await WebAssembly.instantiate(fs.readFileSync(hostWasmPath), {});
+  const hostMod = await WebAssembly.instantiate(fs.readFileSync(hostWasmPath), {
+    telora_compiler_host: { host_eval_stage0: () => 0 },
+  });
   const host = makeHostDriver(hostMod.instance.exports);
   const ok = host.withStr("dup.toml", (np, nl) =>
     host.withStr('name = "first"\nname = "second"\n', (dp, dl) =>

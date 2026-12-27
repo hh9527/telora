@@ -1050,9 +1050,14 @@ pub fn compile_with_mode_and_sdk(
     }
 
     let mut internal_helpers: Vec<_> =
-        crate::runtime_helpers::build_internal_helpers(&mut types, plan.fn_fmt_fill)
-            .into_iter()
-            .collect();
+        crate::runtime_helpers::build_internal_helpers(
+            &mut types,
+            plan.fn_bytes_eq,
+            plan.fn_fmt_fill,
+            plan.fn_fmt_eq,
+        )
+        .into_iter()
+        .collect();
     if let Some(fn_val) = plan.fn_json_parse_val {
         internal_helpers.extend(crate::emit_json_parse::build_json_parse_helpers(
             &mut types,
@@ -1089,6 +1094,20 @@ pub fn compile_with_mode_and_sdk(
                 fn_val,
             )?);
         }
+    }
+    if let (Some(fn_grow), Some(fn_lex_tok), Some(fn_lex_one), Some(fn_ensure)) = (
+        plan.fn_par_grow_i32,
+        plan.fn_par_lex_token,
+        plan.fn_par_lex_one,
+        plan.fn_par_ensure,
+    ) {
+        internal_helpers.extend(crate::emit_parser::build_parser_helpers(
+            &mut types,
+            fn_grow,
+            fn_lex_tok,
+            fn_lex_one,
+            fn_ensure,
+        ));
     }
 
     let first_helper_idx =

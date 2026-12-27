@@ -10,7 +10,7 @@ use telora_core::{
     },
     source::{Diagnostic, Location, Severity, TextRange},
 };
-use telora_wasm_gc::auto_impl::{
+use telora_core::auto_impl::{
     input::{MetaLoc, build_auto_impl_input, build_auto_inherent_input},
     render::{
         InherentPluginResult, PluginResult, render_auto_impl_snippet, render_auto_inherent_snippet,

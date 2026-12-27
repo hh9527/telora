@@ -826,6 +826,12 @@ impl Order {
 
 Stage 0 只处理 `std::meta` 定义的平凡数据，不持有 Stage 1 运行时值；具体协议见 `RFC 0325`、`RFC 0326`、`RFC 0328` 和 `RFC 0329`。
 
+`std::meta` 与 `quote!` 支持直接构造 `MetaModule`（包括匿名记录类型与动态拼接）：
+- `meta::TypeRef::Record(Array((String, TypeRef)))`：直接 lowering 为内核匿名结构化 `Record` 类型（字段自动按字典序规范化，支持 `DictLit`、`FieldAccess` 与 `.ty!()`）。
+- `meta::Expr::TypeAscription((Expr, TypeRef))` 与 `meta::Expr::Try(Expr)`：分别对应 `.ty!(T)` / `ty!(e, T)` 与 `?` 传播表达式。
+- `meta::loc(source, start, end)`、`meta::spanned(loc, expr)`、`meta::with_span(source, start, end, expr)`：为 lowering 节点附加 DSL 源位置，用于诊断精确溯源。
+- `quote!` 模板支持动态绑定名/参数/字段拼接：`let $(name) = $(val);`、`fn($(p), $(...ps)) { ... }`、`{ $(k): $(v), $(...fields) }`、`$(base) <~ { $(...updates) }`、`$(res)?`、`ty!($(e), $(t))` / `$(e).ty!(T)`；`{ $(body) }` 仍解析为 `Block`。
+
 JSON/TOML/YAML 文件可以由 `data` 声明挂载。静态阶段只建立 `Value` 接口；类型闭合后、
 初始化前才读取并解析内容。它们不授予程序文件 IO 能力：
 

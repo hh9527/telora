@@ -219,6 +219,7 @@ pub struct Plan {
     pub fn_fmt_fill: u32,
     pub fn_fmt_render: u32,
     pub fn_fmt_json_escape: u32,
+    pub fn_fmt_eq: u32,
     pub fn_json_parse_val: Option<u32>,
     pub fn_json_parse: Option<u32>,
     pub regex_dfas: Vec<crate::emit_regex_dfa::CompiledDfa>,
@@ -233,6 +234,11 @@ pub struct Plan {
     pub fn_json_buf_write_int: Option<u32>,
     pub fn_json_buf_write_str: Option<u32>,
     pub fn_json_stringify_val: Option<u32>,
+    pub fn_par_grow_i32: Option<u32>,
+    pub fn_par_lex_token: Option<u32>,
+    pub fn_par_lex_one: Option<u32>,
+    pub fn_par_ensure: Option<u32>,
+    pub fn_par_peek_nt_slow: Option<u32>,
     pub custom_encode_types: BTreeSet<TypeId>,
     pub json_direct_encoders: BTreeMap<TypeId, u32>,
     pub json_encode_closures: BTreeMap<Key, (TypeId, u32)>,
@@ -299,6 +305,7 @@ impl Plan {
             fn_fmt_fill: 0,
             fn_fmt_render: 0,
             fn_fmt_json_escape: 0,
+            fn_fmt_eq: 0,
             fn_json_parse_val: None,
             fn_json_parse: None,
             regex_dfas: Vec::new(),
@@ -313,6 +320,11 @@ impl Plan {
             fn_json_buf_write_int: None,
             fn_json_buf_write_str: None,
             fn_json_stringify_val: None,
+            fn_par_grow_i32: None,
+            fn_par_lex_token: None,
+            fn_par_lex_one: None,
+            fn_par_ensure: None,
+            fn_par_peek_nt_slow: None,
             custom_encode_types: BTreeSet::new(),
             json_direct_encoders: BTreeMap::new(),
             json_encode_closures: BTreeMap::new(),
@@ -1071,18 +1083,21 @@ impl Plan {
         plan.fn_fmt_fill = helper_base + 6;
         plan.fn_fmt_render = helper_base + 7;
         plan.fn_fmt_json_escape = helper_base + 8;
-        let mut next_helper = helper_base + 9;
+        plan.fn_fmt_eq = helper_base + 9;
+        let mut next_helper = helper_base + 10;
 
         let mut has_json_parse = false;
         let mut has_json_stringify = false;
         let mut has_regex_compile = false;
         let mut has_regex_is_match = false;
+        let mut has_parser_vm = false;
         for r in executable.closure().nodes() {
             match native_identity(mir, r.node) {
                 Some((17, "parse_raw")) => has_json_parse = true,
                 Some((17, "stringify")) => has_json_stringify = true,
                 Some((19, "compile")) => has_regex_compile = true,
                 Some((19, "is_match")) => has_regex_is_match = true,
+                Some((44, "parse_source" | "parse_cst_native")) => has_parser_vm = true,
                 _ => {}
             }
         }
@@ -1183,7 +1198,16 @@ impl Plan {
             next_helper += 4;
             if crate::emit_json_encode::extract_value_json_encode_types(types).is_some() {
                 plan.fn_json_stringify_val = Some(next_helper);
+                next_helper += 1;
             }
+        }
+        if has_parser_vm {
+            plan.fn_par_grow_i32 = Some(next_helper);
+            plan.fn_par_lex_token = Some(next_helper + 1);
+            plan.fn_par_lex_one = Some(next_helper + 2);
+            plan.fn_par_ensure = Some(next_helper + 3);
+            plan.fn_par_peek_nt_slow = Some(next_helper + 4);
+            let _ = next_helper + 5;
         }
 
         let def_keys: Vec<Key> = plan

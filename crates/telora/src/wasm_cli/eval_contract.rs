@@ -1,14 +1,25 @@
 //! CLI contracts are checked against admitted standard exports before codegen.
 use telora_core::mir::{Mir, ResolveState, SymbolId, TypeConstructor, TypeState};
 
-pub(super) fn validate(mir: &Mir, symbol: SymbolId) -> Result<(), String> {
+pub(super) fn validate(mir: &Mir, symbol: SymbolId, allow_string: bool) -> Result<(), String> {
     let ResolveState::Bound(target) = mir.symbols[symbol.index()].resolution else {
         return Err("unresolved eval export".into());
     };
     if !mir.symbol_generics[target.index()].is_empty() {
         return Err("eval export must not be polymorphic".into());
     }
-    let message = "eval export: expected Value (std/value.Value)";
+    let message = if allow_string {
+        "eval --raw export: expected String or Value (std/value.Value)"
+    } else {
+        "eval export: expected Value (std/value.Value)"
+    };
+    let actual_state = mir.ty_slots[mir.symbol_types[target.index()].index()];
+    if allow_string
+        && let TypeState::Known(ty) = actual_state
+        && mir.types[ty.index()].constructor == TypeConstructor::String
+    {
+        return Ok(());
+    }
     let (module, name) = ("std/value", "Value");
     let expected = mir
         .modules
@@ -30,7 +41,7 @@ pub(super) fn validate(mir: &Mir, symbol: SymbolId) -> Result<(), String> {
             },
         )
         .ok_or(message)?;
-    if mir.ty_slots[mir.symbol_types[target.index()].index()] != TypeState::Known(expected) {
+    if actual_state != TypeState::Known(expected) {
         return Err(message.into());
     }
     Ok(())

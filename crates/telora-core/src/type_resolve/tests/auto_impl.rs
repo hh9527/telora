@@ -220,6 +220,42 @@ pub def bad_splice_type: Fn() -> meta::Expr = fn() {
         "{:?}",
         bad_mir.diagnostics
     );
+
+    let bad_dynamic_positions = r#"
+use std::meta as meta;
+
+pub def bad_let: Fn() -> Int = fn() {
+    let $("x") = 1;
+    1
+};
+
+pub def bad_param: Fn() -> Int = fn() {
+    let f = fn($("p")) { 1 };
+    0
+};
+
+pub def bad_dict_key: Fn() -> Int = fn() {
+    let d = { $("k"): 1 };
+    0
+};
+
+pub def bad_dict_spread: Fn() -> Int = fn() {
+    let d = { $(...[]) };
+    0
+};
+"#;
+    let mut bad_dyn_mir = graph(&[("@src/main", bad_dynamic_positions)]);
+    resolve(&mut bad_dyn_mir);
+    assert!(
+        bad_dyn_mir
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("only valid inside `quote!"))
+            .count()
+            >= 4,
+        "{:?}",
+        bad_dyn_mir.diagnostics
+    );
 }
 
 #[test]

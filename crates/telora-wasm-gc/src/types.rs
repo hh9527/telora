@@ -24,8 +24,19 @@ pub const TY_ANY_ARR: u32 = 9; // (array (mut (ref null any)))
 pub const TY_TEST: u32 = 10; // (struct i64 i32 (ref null any) i32 (ref null any) i32)
 pub const TY_JSON_BUF: u32 = 11; // (struct (mut (ref $Bytes)) (mut i32))
 pub const TY_I32_ARR: u32 = 12; // (array (mut i32))
-pub const TY_FMT: u32 = 13; // (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
-pub const REC_BASE: u32 = 14;
+pub const TY_FMT: u32 = 13; // (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt) i32))
+pub const FMT_KIND_EMPTY: i32 = 0;
+pub const FMT_KIND_STR: i32 = 1;
+pub const FMT_KIND_INT: i32 = 2;
+pub const FMT_KIND_FLOAT: i32 = 3;
+pub const FMT_KIND_JSON_FLOAT: i32 = 4;
+pub const FMT_KIND_JSON_STR: i32 = 5;
+pub const FMT_KIND_FMT: i32 = 6;
+pub const FMT_KIND_CONCAT_HEAD: i32 = 7;
+pub const FMT_KIND_CONCAT_ITEM: i32 = 8;
+pub const FMT_KIND_CONCAT_STR: i32 = 9;
+pub const TY_PAR_LEX: u32 = 14; // parser pull-lexer & growable buffer state struct
+pub const REC_BASE: u32 = 15;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DataModuleInfo {
@@ -51,19 +62,86 @@ pub struct GlobalInfo {
     pub ty: u32,
 }
 
+mod compact_types {
+    use super::{TypeInfo, TypeKind};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn placeholder() -> TypeInfo {
+        TypeInfo {
+            kind: TypeKind::CompileTime,
+            wasm_type: None,
+            backing_type: None,
+            backing_val_type: None,
+            fields: Vec::new(),
+            variants: Vec::new(),
+            elem: None,
+            key: None,
+            fn_params: Vec::new(),
+            fn_ret: None,
+        }
+    }
+
+    #[derive(Serialize)]
+    struct SparseTypesRef<'a> {
+        len: usize,
+        items: Vec<(usize, &'a TypeInfo)>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawTypes {
+        Array(Vec<TypeInfo>),
+        Sparse {
+            len: usize,
+            items: Vec<(usize, TypeInfo)>,
+        },
+    }
+
+    pub fn serialize<S: Serializer>(types: &[TypeInfo], ser: S) -> Result<S::Ok, S::Error> {
+        let items: Vec<(usize, &TypeInfo)> = types
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| info.kind != TypeKind::CompileTime || info.wasm_type.is_some())
+            .collect();
+        SparseTypesRef {
+            len: types.len(),
+            items,
+        }
+        .serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<TypeInfo>, D::Error> {
+        match RawTypes::deserialize(de)? {
+            RawTypes::Array(vec) => Ok(vec),
+            RawTypes::Sparse { len, items } => {
+                let mut out = vec![placeholder(); len];
+                for (idx, info) in items {
+                    let slot = out
+                        .get_mut(idx)
+                        .ok_or_else(|| serde::de::Error::custom(format!("manifest type index {idx} out of bounds ({len})")))?;
+                    *slot = info;
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub root_type: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_type: Option<u32>,
+    #[serde(with = "compact_types")]
     pub types: Vec<TypeInfo>,
     pub sources: Vec<SourceInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_modules: Vec<DataModuleInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub globals: Vec<GlobalInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_witness_types: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_handler_global: Option<u32>,
 }
 
@@ -116,16 +194,23 @@ pub struct VariantInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypeInfo {
     pub kind: TypeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing_val_type: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<VariantInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elem: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_params: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_ret: Option<u32>,
 }
 
@@ -996,7 +1081,7 @@ impl TypeRegistry {
         ]);
         // 12: $I32Arr = (array (mut i32))
         types.ty().array(&StorageType::Val(ValType::I32), true);
-        // 13: $Fmt = (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt)))
+        // 13: $Fmt = (rec (struct i64 i32 (ref null $Fmt) (ref null $Bytes) i32 i32 (ref null $Fmt) i32))
         types.ty().rec([final_struct(vec![
             f_const(ValType::I64),
             f_const(ValType::I32),
@@ -1005,7 +1090,43 @@ impl TypeRegistry {
             f_const(ValType::I32),
             f_const(ValType::I32),
             f_const(ref_concrete(true, TY_FMT)),
+            f_const(ValType::I32),
         ])]);
+        // 14: $ParLex = pull-lexer & token/snap/dyn buffer state (32 fields, indices 0..=31)
+        types.ty().struct_([
+            f_const(ref_concrete(false, TY_BYTES)), // 0: t_buf
+            f_const(ValType::I32),                  // 1: t_off
+            f_const(ValType::I32),                  // 2: l_mode_count
+            f_const(ValType::I32),                  // 3: l_num_classes
+            f_const(ValType::I32),                  // 4: l_off_mode_starts
+            f_const(ValType::I32),                  // 5: l_off_trans
+            f_const(ValType::I32),                  // 6: l_off_accept
+            f_const(ValType::I32),                  // 7: l_off_rule_actions
+            f_const(ref_concrete(false, TY_BYTES)), // 8: s_buf
+            f_const(ValType::I32),                  // 9: s_off
+            f_const(ValType::I32),                  // 10: s_len
+            f_const(ValType::I32),                  // 11: err_kind
+            f_const(ref_concrete(false, TY_BYTES)), // 12: lex_stack
+            f_const(ref_concrete(false, TY_BYTES)), // 13: p_buf
+            f_const(ValType::I32),                  // 14: p_tok_count
+            f_const(ValType::I32),                  // 15: p_trivia_base
+            f_mut(ValType::I32),                    // 16: byte_pos
+            f_mut(ValType::I32),                    // 17: cur_mode
+            f_mut(ValType::I32),                    // 18: cur_param
+            f_mut(ValType::I32),                    // 19: span_start
+            f_mut(ValType::I32),                    // 20: lex_sp
+            f_mut(ref_concrete(false, TY_I32_ARR)), // 21: tok_buf
+            f_mut(ValType::I32),                    // 22: tok_cap
+            f_mut(ValType::I32),                    // 23: tok_cnt
+            f_mut(ref_concrete(false, TY_I32_ARR)), // 24: snap_buf
+            f_mut(ValType::I32),                    // 25: snap_cap
+            f_mut(ref_concrete(false, TY_I32_ARR)), // 26: dyn_buf (stride 2: start, end)
+            f_mut(ValType::I32),                    // 27: dyn_cap
+            f_mut(ValType::I32),                    // 28: dyn_cnt
+            f_mut(ValType::I32),                    // 29: peek_nt_idx
+            f_const(ValType::I32),                  // 30: l_row_dedup
+            f_const(ValType::I32),                  // 31: l_off_rows
+        ]);
 
         if !self.rec_types.is_empty() {
             types.ty().rec(self.rec_types.iter().cloned());

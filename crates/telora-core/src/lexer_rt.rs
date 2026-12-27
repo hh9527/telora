@@ -7,6 +7,7 @@ pub const TLX2_HEADER_LEN: usize = 40;
 pub const TLX2_BYTE_CLASS_LEN: usize = 256;
 pub const TLX2_OFF_MODE_STARTS: usize = TLX2_HEADER_LEN + TLX2_BYTE_CLASS_LEN; // 296
 pub const RULE_ACTION_STRIDE: usize = 8;
+pub const TLX2_FLAG_ROW_DEDUP_U16: u32 = 1;
 
 pub const RULE_FLAG_PRIMARY_DYNAMIC: u8 = 1;
 pub const RULE_FLAG_ALT_DYNAMIC: u8 = 2;
@@ -85,6 +86,8 @@ impl DfaTable {
         let off_trans = read_u32_le(bytes, 24)? as usize;
         let off_accept = read_u32_le(bytes, 28)? as usize;
         let off_rule_actions = read_u32_le(bytes, 32)? as usize;
+        let flags_and_rows = read_u32_le(bytes, 36)?;
+        let row_dedup = (flags_and_rows & TLX2_FLAG_ROW_DEDUP_U16) != 0;
 
         if mode_count == 0 {
             return Err("TLX2: mode_count must be >= 1".into());
@@ -106,8 +109,29 @@ impl DfaTable {
         let exp_trans = exp_mode_starts
             .checked_add(mode_count.checked_mul(4).ok_or("TLX2: offset overflow")?)
             .ok_or("TLX2: offset overflow")?;
+        let (num_unique_rows, trans_byte_len) = if row_dedup {
+            if num_states > 65535 {
+                return Err(format!(
+                    "TLX2: row-dedup u16 requires num_states <= 65535 ({num_states})"
+                ));
+            }
+            let uniq = (flags_and_rows >> 8) as usize;
+            if uniq == 0 || uniq > num_states {
+                return Err(format!(
+                    "TLX2: invalid unique row count ({uniq} for {num_states} states)"
+                ));
+            }
+            let map_bytes = num_states.checked_mul(2).ok_or("TLX2: offset overflow")?;
+            let row_bytes = uniq
+                .checked_mul(num_classes)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or("TLX2: offset overflow")?;
+            (uniq, map_bytes.checked_add(row_bytes).ok_or("TLX2: offset overflow")?)
+        } else {
+            (0, trans_len.checked_mul(4).ok_or("TLX2: offset overflow")?)
+        };
         let exp_accept = exp_trans
-            .checked_add(trans_len.checked_mul(4).ok_or("TLX2: offset overflow")?)
+            .checked_add(trans_byte_len)
             .ok_or("TLX2: offset overflow")?;
         let exp_rule_actions = exp_accept
             .checked_add(num_states.checked_mul(2).ok_or("TLX2: offset overflow")?)
@@ -154,12 +178,39 @@ impl DfaTable {
         }
 
         let mut trans = Vec::with_capacity(trans_len);
-        for i in 0..trans_len {
-            let st = read_u32_le(bytes, off_trans + i * 4)?;
-            if (st as usize) >= num_states {
-                return Err(format!("TLX2: trans[{i}] = {st} >= {num_states}"));
+        if row_dedup {
+            let off_rows = off_trans + num_states * 2;
+            let mut row_map = Vec::with_capacity(num_states);
+            for st in 0..num_states {
+                let rid = read_u16_le(bytes, off_trans + st * 2)? as usize;
+                if rid >= num_unique_rows {
+                    return Err(format!(
+                        "TLX2: row_map[{st}] = {rid} >= {num_unique_rows}"
+                    ));
+                }
+                row_map.push(rid);
             }
-            trans.push(st);
+            let uniq_len = num_unique_rows * num_classes;
+            let mut unique_rows = Vec::with_capacity(uniq_len);
+            for i in 0..uniq_len {
+                let ns = read_u16_le(bytes, off_rows + i * 2)? as u32;
+                if (ns as usize) >= num_states {
+                    return Err(format!("TLX2: unique_rows[{i}] = {ns} >= {num_states}"));
+                }
+                unique_rows.push(ns);
+            }
+            for &rid in &row_map {
+                let base = rid * num_classes;
+                trans.extend_from_slice(&unique_rows[base..base + num_classes]);
+            }
+        } else {
+            for i in 0..trans_len {
+                let st = read_u32_le(bytes, off_trans + i * 4)?;
+                if (st as usize) >= num_states {
+                    return Err(format!("TLX2: trans[{i}] = {st} >= {num_states}"));
+                }
+                trans.push(st);
+            }
         }
 
         let mut accept = Vec::with_capacity(num_states);

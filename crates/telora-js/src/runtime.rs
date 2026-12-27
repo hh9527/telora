@@ -1,21 +1,49 @@
 //! Compact JS runtime preamble emitted inside `createModule(ctx = {})`.
 
 pub const RUNTIME_PREAMBLE: &str = r#"
-const __fail = (msg) => { throw new Error("Telora runtime error: " + String(msg)); };
-const __int = (n) => {
-  if (typeof n !== "number" || !Number.isSafeInteger(n)) __fail("integer overflow or non-integer");
+const __prov = new WeakMap();
+const __tag = (v, l) => { if (v !== null && typeof v === "object") __prov.set(v, l); return v; };
+const __loc = (id) => { if (id == null || id < 0 || id >= __LOCS.length) return null; const e = __LOCS[id]; return { source: __SRCS[e[0]], start: e[1], end: e[2], line: e[3], col: e[4], endLine: e[5], endCol: e[6] }; };
+const __subjLoc = (v, f) => (v !== null && typeof v === "object" && __prov.has(v)) ? __prov.get(v) : f;
+const __fmtLoc = (l) => (l ? `${l.source}:${l.line}:${l.col}` : "");
+const __diag = (sev, msg, p, ex) => {
+  const locs = [], seen = new Set();
+  const add = (id) => { const l = __loc(id); if (!l) return; const k = `${l.source}:${l.start}:${l.end}`; if (!seen.has(k)) { seen.add(k); locs.push(l); } };
+  add(p); if (Array.isArray(ex)) for (const x of ex) add(x);
+  const m = String(msg), h = locs.length ? __fmtLoc(locs[0]) + ": " : "";
+  const t = locs.length > 1 ? " [also at " + locs.slice(1).map(__fmtLoc).join(", ") + "]" : "";
+  return { severity: sev, message: m, locs, rendered: sev + ": " + h + m + t };
+};
+const __fail = (msg, l = -1, ex = null) => {
+  const d = __diag("Error", msg, l, ex);
+  if (ctx && typeof ctx.onDiagnostic === "function") ctx.onDiagnostic(d);
+  const e = new Error("Telora runtime error: " + (d.locs.length ? __fmtLoc(d.locs[0]) + ": " : "") + d.message);
+  e.name = "TeloraRuntimeError"; e.teloraMessage = d.message; e.loc = d.locs[0] || null; e.locs = d.locs; e.diagnostic = d;
+  throw e;
+};
+const __warn = (msg, l = -1, ex = null) => {
+  const d = __diag("Warning", msg, l, ex);
+  if (ctx && typeof ctx.onDiagnostic === "function") ctx.onDiagnostic(d);
+  if (ctx && typeof ctx.onWarn === "function") ctx.onWarn(d.message, d);
+  return { tag: "None" };
+};
+const __blame = (msg, l = -1, ex = null) => { const ids = l != null && l >= 0 ? [l] : []; if (Array.isArray(ex)) for (const x of ex) if (x != null && x >= 0) ids.push(x); return { __blame: String(msg), __locs: ids }; };
+const __failBlame = (b, l = -1) => __fail(b && typeof b === "object" && "__blame" in b ? b.__blame : b, l, b && b.__locs);
+const __warnBlame = (b, l = -1) => __warn(b && typeof b === "object" && "__blame" in b ? b.__blame : b, l, b && b.__locs);
+const __int = (n, loc = -1) => {
+  if (typeof n !== "number" || !Number.isSafeInteger(n)) __fail("integer overflow or non-integer", loc);
   return n === 0 ? 0 : n;
 };
-const __float = (n) => {
-  if (typeof n !== "number" || !Number.isFinite(n)) __fail("NonFiniteFloat");
+const __float = (n, loc = -1) => {
+  if (typeof n !== "number" || !Number.isFinite(n)) __fail("NonFiniteFloat", loc);
   return n;
 };
-const __idiv = (a, b) => {
-  if (b === 0) __fail("division by zero");
-  return __int(Math.trunc(a / b));
+const __idiv = (a, b, loc = -1) => {
+  if (b === 0) __fail("division by zero", loc);
+  return __int(Math.trunc(a / b), loc);
 };
-const __irem = (a, b) => {
-  if (b === 0) __fail("division by zero");
+const __irem = (a, b, loc = -1) => {
+  if (b === 0) __fail("division by zero", loc);
   const r = a % b;
   return r === 0 ? 0 : r;
 };
@@ -51,15 +79,40 @@ const __cmpBytes = (a, b) => {
   return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
 };
 const __cmpStr = (a, b) => (a === b ? 0 : __cmpBytes(__enc.encode(a), __enc.encode(b)));
-const __idx = (arr, i) => {
-  if (!Number.isSafeInteger(i) || i < 0 || i >= arr.length) __fail("index out of bounds");
+const __B64_LUT = (() => {
+  const t = new Int8Array(128).fill(-1);
+  const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) t[a.charCodeAt(i)] = i;
+  return t;
+})();
+const __b64 = (s) => {
+  const n = s.length;
+  let pad = 0;
+  if (n > 0 && s.charCodeAt(n - 1) === 61) pad++;
+  if (n > 1 && s.charCodeAt(n - 2) === 61) pad++;
+  const out = new Uint8Array(((n * 3) >> 2) - pad);
+  let j = 0;
+  for (let i = 0; i < n; i += 4) {
+    const c0 = __B64_LUT[s.charCodeAt(i)];
+    const c1 = __B64_LUT[s.charCodeAt(i + 1)];
+    const c2 = s.charCodeAt(i + 2) === 61 ? 0 : __B64_LUT[s.charCodeAt(i + 2)];
+    const c3 = s.charCodeAt(i + 3) === 61 ? 0 : __B64_LUT[s.charCodeAt(i + 3)];
+    const v = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (j < out.length) out[j++] = (v >> 16) & 255;
+    if (j < out.length) out[j++] = (v >> 8) & 255;
+    if (j < out.length) out[j++] = v & 255;
+  }
+  return out;
+};
+const __idx = (arr, i, loc = -1) => {
+  if (!Number.isSafeInteger(i) || i < 0 || i >= arr.length) __fail("index out of bounds", loc);
   return arr[i];
 };
-const __dictNew = (entries) => {
+const __dictNew = (entries, loc = -1) => {
   const out = {};
   const sorted = [...entries].sort((a, b) => __cmpStr(a[0], b[0]));
   for (let i = 0; i < sorted.length; i++) {
-    if (i > 0 && sorted[i][0] === sorted[i - 1][0]) __fail("duplicate dictionary key");
+    if (i > 0 && sorted[i][0] === sorted[i - 1][0]) __fail("duplicate dictionary key", loc);
     Object.defineProperty(out, sorted[i][0], { value: sorted[i][1], enumerable: true, configurable: true, writable: true });
   }
   return out;
@@ -76,8 +129,8 @@ const __dictMerge = (a, b) => {
   for (const k of Object.keys(b)) entries.push([k, b[k]]);
   return __dictNew(entries);
 };
-const __dictLookup = (d, k) => {
-  if (!Object.hasOwn(d, k)) __fail("missing dictionary key: " + k);
+const __dictLookup = (d, k, loc = -1) => {
+  if (!Object.hasOwn(d, k)) __fail("missing dictionary key: " + k, loc);
   return d[k];
 };
 const __fmtRender = (parts) => parts.join("");
@@ -180,9 +233,9 @@ const __mapGet = (m, k) => {
   const i = __mapBSearch(m, k);
   return i >= 0 ? { tag: "Some", value: m[i][1] } : { tag: "None" };
 };
-const __mapLookup = (m, k) => {
+const __mapLookup = (m, k, loc = -1) => {
   const i = __mapBSearch(m, k);
-  if (i < 0) __fail("missing map key");
+  if (i < 0) __fail("missing map key", loc);
   return m[i][1];
 };
 const __mapInsert = (m, k, v) => {
@@ -523,7 +576,34 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
   const ruleCount = (ruleActions.length / 6) | 0;
   const offModeStarts = 296;
   const offTrans = offModeStarts + 4 * modeCount;
-  const offAccept = offTrans + 4 * numStates * numClasses;
+  const useDedup = numStates <= 65535;
+  let flags = 0;
+  let rowMap = null;
+  let uniqStates = null;
+  let offAccept = 0;
+  if (useDedup) {
+    rowMap = new Uint16Array(numStates);
+    uniqStates = [];
+    const seen = new Map();
+    for (let st = 0; st < numStates; st++) {
+      const base = st * numClasses;
+      let key = "";
+      for (let cl = 0; cl < numClasses; cl++) {
+        key += (cl > 0 ? "," : "") + (trans[base + cl] >>> 0);
+      }
+      let rid = seen.get(key);
+      if (rid === undefined) {
+        rid = uniqStates.length;
+        seen.set(key, rid);
+        uniqStates.push(st);
+      }
+      rowMap[st] = rid;
+    }
+    flags = 1 | (uniqStates.length << 8);
+    offAccept = offTrans + 2 * numStates + 2 * uniqStates.length * numClasses;
+  } else {
+    offAccept = offTrans + 4 * numStates * numClasses;
+  }
   const offRuleActions = offAccept + 2 * numStates;
   const totalLen = offRuleActions + 8 * ruleCount;
   const out = new Uint8Array(totalLen);
@@ -537,10 +617,22 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
   dv.setUint32(24, offTrans, true);
   dv.setUint32(28, offAccept, true);
   dv.setUint32(32, offRuleActions, true);
-  dv.setUint32(36, 0, true);
+  dv.setUint32(36, flags >>> 0, true);
   for (let i = 0; i < byteClass.length; i++) out[40 + i] = byteClass[i] & 0xFF;
   for (let i = 0; i < modeCount; i++) dv.setUint32(offModeStarts + i * 4, modeStarts[i] >>> 0, true);
-  for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
+  if (useDedup) {
+    for (let st = 0; st < numStates; st++) dv.setUint16(offTrans + st * 2, rowMap[st], true);
+    const offRows = offTrans + 2 * numStates;
+    for (let rid = 0; rid < uniqStates.length; rid++) {
+      const srcBase = uniqStates[rid] * numClasses;
+      const dstBase = offRows + rid * numClasses * 2;
+      for (let cl = 0; cl < numClasses; cl++) {
+        dv.setUint16(dstBase + cl * 2, trans[srcBase + cl] & 0xFFFF, true);
+      }
+    }
+  } else {
+    for (let i = 0; i < trans.length; i++) dv.setUint32(offTrans + i * 4, trans[i] >>> 0, true);
+  }
   for (let i = 0; i < accept.length; i++) dv.setUint16(offAccept + i * 2, accept[i] & 0xFFFF, true);
   for (let r = 0; r < ruleCount; r++) {
     const si = r * 6;
@@ -557,9 +649,12 @@ const __lexPackDfaTable = (modeStarts, byteClass, numClasses, numStates, trans, 
 const __lexStepBytes = (table, dv, bytes, pos, mode) => {
   const modeCount = dv.getUint32(4, true);
   const numClasses = dv.getUint32(8, true);
+  const numStates = dv.getUint32(12, true);
   const offModeStarts = dv.getUint32(20, true);
   const offTrans = dv.getUint32(24, true);
   const offAccept = dv.getUint32(28, true);
+  const rowDedup = (dv.getUint32(36, true) & 1) !== 0;
+  const offRows = offTrans + numStates * 2;
   if (pos < 0 || pos >= bytes.length || mode < 0 || mode >= modeCount) return [0, pos];
   let state = dv.getUint32(offModeStarts + mode * 4, true);
   let i = pos;
@@ -567,7 +662,12 @@ const __lexStepBytes = (table, dv, bytes, pos, mode) => {
   let lastEnd = pos;
   while (i < bytes.length) {
     const cls = table[40 + bytes[i]];
-    state = dv.getUint32(offTrans + (state * numClasses + cls) * 4, true);
+    if (rowDedup) {
+      const row = dv.getUint16(offTrans + state * 2, true);
+      state = dv.getUint16(offRows + (row * numClasses + cls) * 2, true);
+    } else {
+      state = dv.getUint32(offTrans + (state * numClasses + cls) * 4, true);
+    }
     if (state === 0) break;
     i++;
     const acc = dv.getUint16(offAccept + state * 2, true);
@@ -1251,6 +1351,12 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
         cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
         frames.push([17, ci]);
         frames.push([0, nd[3]]);
+      } else if (op === 17) {
+        const ci = cps.length;
+        cps.push([tokPos, rawEvents.length, errors.length, false, 0]);
+        rawEvents.push([4, nd[2], -1]);
+        frames.push([18, ci]);
+        frames.push([0, nd[3]]);
       } else {
         resOk = false; resComm = false;
       }
@@ -1468,6 +1574,10 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
       tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; peekTokPos = -1;
       cps.length = ci;
       resComm = false;
+    } else if (tag === 18) {
+      const ci = fr[1]; const cp = cps[ci]; cps.length = ci;
+      if (resOk || resComm) rawEvents.push([5, 0, -1]);
+      else { tokPos = cp[0]; rawEvents.length = cp[1]; errors.length = cp[2]; peekTokPos = -1; }
     }
   }
 
@@ -1513,12 +1623,28 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
           events.push([0, chain[j]]);
           openDepth = 1;
         } else {
-          pending.push(chain[j]);
+          pending.push([0, chain[j]]);
         }
       }
+    } else if (e[0] === 4) {
+      pending.push([4, e[1]]);
+    } else if (e[0] === 5) {
+      if (pending.length > 0) {
+        for (let p = 0; p < pending.length; p++) {
+          const pe = pending[p];
+          events.push(pe);
+          if (pe[0] === 0) openDepth++;
+        }
+        pending.length = 0;
+      }
+      events.push([5, 0]);
     } else if (e[0] === 1) {
       if (pending.length > 0) {
-        for (let p = 0; p < pending.length; p++) { events.push([0, pending[p]]); openDepth++; }
+        for (let p = 0; p < pending.length; p++) {
+          const pe = pending[p];
+          events.push(pe);
+          if (pe[0] === 0) openDepth++;
+        }
         pending.length = 0;
       }
       events.push([1, 0]);
@@ -1527,13 +1653,17 @@ const __parRunVm = (lt, pt, src, initMode, errKind) => {
       const tidx = e[1];
       const isTr = tidx < tokens.length && isTrivia(tokens[tidx][0]);
       if (!isTr && pending.length > 0) {
-        for (let p = 0; p < pending.length; p++) { events.push([0, pending[p]]); openDepth++; }
+        for (let p = 0; p < pending.length; p++) {
+          const pe = pending[p];
+          events.push(pe);
+          if (pe[0] === 0) openDepth++;
+        }
         pending.length = 0;
       }
       events.push([2, tidx]);
     }
   }
-  for (let p = 0; p < pending.length; p++) events.push([0, pending[p]]);
+  for (let p = 0; p < pending.length; p++) events.push(pending[p]);
   return [events, tokens, tokDyns, dynTexts, errors, rootRule];
 };
 const __parParseSource = (lt, pt, src, initMode, errKind) => {
@@ -1542,6 +1672,10 @@ const __parParseSource = (lt, pt, src, initMode, errKind) => {
 };
 const __parParseCst = (lt, pt, src, initMode, errKind) => {
   const [events, tokens, tokDyns, dynTexts, errors, rootRule] = __parRunVm(lt, pt, src, initMode, errKind);
+  const pView = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+  const tokCount = pView.getUint32(16, true);
+  const offTrivia = pView.getUint32(28, true);
+  const isTrivia = (k) => k >= 0 && k < tokCount && pt[offTrivia + k] !== 0;
   const cstTokens = new Array(tokens.length);
   let off = 0;
   for (let i = 0; i < tokens.length; i++) {
@@ -1552,13 +1686,26 @@ const __parParseCst = (lt, pt, src, initMode, errKind) => {
     cstTokens[i] = { kind: tk[0], start, end, dyn_idx: tokDyns[i] };
   }
   const stack = [];
+  const fieldStack = [];
+  const activeField = (depth) => {
+    for (let j = fieldStack.length - 1; j >= 0; j--) {
+      if (fieldStack[j][0] === depth) return fieldStack[j][1];
+    }
+    return 0;
+  };
   let root = null;
   let curOff = 0;
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
     const ek = ev[0];
     if (ek === 0) {
-      stack.push({ kind: ev[1], start: curOff, children: [] });
+      stack.push({ kind: ev[1], start: curOff, children: [], childFields: [], hasField: false, myField: activeField(stack.length) });
+    } else if (ek === 4) {
+      fieldStack.push([stack.length, ev[1]]);
+    } else if (ek === 5) {
+      for (let j = fieldStack.length - 1; j >= 0; j--) {
+        if (fieldStack[j][0] === stack.length) { fieldStack.splice(j, 1); break; }
+      }
     } else if (ek === 1) {
       if (stack.length > 0) {
         const frame = stack.pop();
@@ -1570,22 +1717,33 @@ const __parParseCst = (lt, pt, src, initMode, errKind) => {
           const cl = ch[ch.length - 1];
           e = cl.tag === "Node" ? cl.value.end : cstTokens[cl.value].end;
         }
-        const nd = { kind: frame.kind, start: s, end: e, children: ch };
+        const nd = { kind: frame.kind, start: s, end: e, children: ch, child_fields: frame.hasField ? frame.childFields : [] };
         if (stack.length === 0) {
           if (root === null) root = nd;
         } else {
-          stack[stack.length - 1].children.push({ tag: "Node", value: nd });
+          const par = stack[stack.length - 1];
+          par.children.push({ tag: "Node", value: nd });
+          par.childFields.push(frame.myField);
+          if (frame.myField !== 0) par.hasField = true;
         }
       }
     } else {
       const tidx = ev[1];
-      if (tidx < cstTokens.length) curOff = cstTokens[tidx].end;
+      let isTr = false;
+      if (tidx < cstTokens.length) {
+        curOff = cstTokens[tidx].end;
+        isTr = isTrivia(cstTokens[tidx].kind);
+      }
       if (stack.length > 0) {
-        stack[stack.length - 1].children.push({ tag: "Token", value: tidx });
+        const par = stack[stack.length - 1];
+        const tf = isTr ? 0 : activeField(stack.length);
+        par.children.push({ tag: "Token", value: tidx });
+        par.childFields.push(tf);
+        if (tf !== 0) par.hasField = true;
       }
     }
   }
-  if (root === null) root = { kind: rootRule, start: 0, end: 0, children: [] };
+  if (root === null) root = { kind: rootRule, start: 0, end: 0, children: [], child_fields: [] };
   return [root, cstTokens, dynTexts, errors];
 };
 "#;

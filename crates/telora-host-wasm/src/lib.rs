@@ -1,4 +1,7 @@
-//! Zero-import wasm32 C-ABI wrapper around `telora-host-core::HostState` for JS WasmGC hosts.
+//! Unified wasm32 platform artifact (`telora_host.wasm`) for JS WasmGC hosts.
+//! Defaults to `--features compiler-wasm-gc` (runtime host + JS compiler + WasmGC compiler,
+//! sharing `alloc`/`dealloc` and isolating compiler JSON output via `compiler_out_ptr`/`compiler_out_len`).
+//! Use `--no-default-features --features compiler` for JS-only, or `--no-default-features` for runtime-only.
 use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
 use std::cell::RefCell;
 use telora_host_core::{
@@ -706,6 +709,89 @@ pub extern "C" fn json_stringify_stream(ptr: u32, len: u32, indent: i32) -> i32 
 #[unsafe(no_mangle)]
 pub extern "C" fn pack_loc(source: u32, start: u32, end: u32) -> i64 {
     loc::pack(source, start, end).unwrap_or(-1)
+}
+
+#[cfg(feature = "compiler")]
+mod compiler_exports {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compiler_out_ptr() -> u32 {
+        telora_compiler_wasm::compiler_out_ptr()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compiler_out_len() -> u32 {
+        telora_compiler_wasm::compiler_out_len()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn out_wasm_ptr() -> u32 {
+        telora_compiler_wasm::compiler_out_wasm_ptr()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn out_wasm_len() -> u32 {
+        telora_compiler_wasm::compiler_out_wasm_len()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn set_stage0_response(ptr: u32, len: u32) {
+        telora_compiler_wasm::compiler_set_stage0_response(ptr, len);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn reset_sdk() {
+        telora_compiler_wasm::compiler_reset_sdk();
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn load_sdk(wasm_ptr: u32, wasm_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_load_sdk(wasm_ptr, wasm_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn get_sdk_stage0_wasm(entry_ptr: u32, entry_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_get_sdk_stage0_wasm(entry_ptr, entry_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn get_sdk_bundled_data(index: u32) -> i32 {
+        telora_compiler_wasm::compiler_get_sdk_bundled_data(index)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn get_sdk_manifest_json() -> i32 {
+        telora_compiler_wasm::compiler_get_sdk_manifest_json()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn check_telora(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_check_telora(req_ptr, req_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn check_meta_module(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_check_meta_module(req_ptr, req_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compile_telora_to_js(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_compile_telora_to_js(req_ptr, req_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compile_telora_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_compile_telora_to_wasm(req_ptr, req_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compile_meta_module_to_js(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_compile_meta_module_to_js(req_ptr, req_len)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn compile_meta_module_to_wasm(req_ptr: u32, req_len: u32) -> i32 {
+        telora_compiler_wasm::compiler_compile_meta_module_to_wasm(req_ptr, req_len)
+    }
 }
 
 #[cfg(test)]

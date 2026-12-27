@@ -30,12 +30,21 @@ pub enum SourceMapMode {
     Inline,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JsModuleFormat {
+    #[default]
+    Esm,
+    Iife,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CompileJsOptions {
     pub source_map: SourceMapMode,
     pub generated_file: Option<String>,
     pub source_map_url: Option<String>,
     pub root_source_name: Option<String>,
+    pub provenance: bool,
+    pub format: JsModuleFormat,
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +108,15 @@ pub fn compile_exports_with_options(
     let mir = exports[0].1.sealed_mir().mir();
     let layout = JsTypeRegistry::build(mir)?;
     let plan = JsPlan::from_exports(exports)?;
-    let mut emitter = Emitter::new(mir, &plan, &layout);
+    let root_source_id = mir.hir[plan.roots[0].1.node.index()].location.source;
+    let mut emitter = Emitter::new(
+        mir,
+        &plan,
+        &layout,
+        options.provenance,
+        Some(root_source_id),
+        options.root_source_name.as_deref(),
+    );
     let root_fns = emitter.emit_exports()?;
 
     let mut export_meta = Vec::with_capacity(plan.roots.len());
@@ -115,6 +132,16 @@ pub fn compile_exports_with_options(
     }
 
     let mut body_lines: Vec<EmittedLine> = Vec::new();
+    let srcs_json = serde_json::to_string(&emitter.loc_sources).unwrap_or_else(|_| "[]".into());
+    let locs_json = serde_json::to_string(&emitter.loc_entries).unwrap_or_else(|_| "[]".into());
+    body_lines.push(EmittedLine {
+        text: format!("const __SRCS = {srcs_json};"),
+        loc: None,
+    });
+    body_lines.push(EmittedLine {
+        text: format!("const __LOCS = {locs_json};"),
+        loc: None,
+    });
     for line in RUNTIME_PREAMBLE.trim().lines() {
         body_lines.push(EmittedLine {
             text: line.to_owned(),
@@ -216,24 +243,44 @@ pub fn compile_exports_with_options(
     });
 
     let mut all_lines = Vec::with_capacity(body_lines.len() + 4);
-    all_lines.push(EmittedLine {
-        text: "export function createModule(ctx = {}) {".into(),
-        loc: None,
-    });
-    for mut line in body_lines {
-        if !line.text.is_empty() {
-            line.text.insert_str(0, "  ");
+    match options.format {
+        JsModuleFormat::Esm => {
+            all_lines.push(EmittedLine {
+                text: "export function createModule(ctx = {}) {".into(),
+                loc: None,
+            });
+            for mut line in body_lines {
+                if !line.text.is_empty() {
+                    line.text.insert_str(0, "  ");
+                }
+                all_lines.push(line);
+            }
+            all_lines.push(EmittedLine {
+                text: "}".into(),
+                loc: None,
+            });
+            all_lines.push(EmittedLine {
+                text: "export default createModule;".into(),
+                loc: None,
+            });
         }
-        all_lines.push(line);
+        JsModuleFormat::Iife => {
+            all_lines.push(EmittedLine {
+                text: "(function createModule(ctx = {}) {".into(),
+                loc: None,
+            });
+            for mut line in body_lines {
+                if !line.text.is_empty() {
+                    line.text.insert_str(0, "  ");
+                }
+                all_lines.push(line);
+            }
+            all_lines.push(EmittedLine {
+                text: "})".into(),
+                loc: None,
+            });
+        }
     }
-    all_lines.push(EmittedLine {
-        text: "}".into(),
-        loc: None,
-    });
-    all_lines.push(EmittedLine {
-        text: "export default createModule;".into(),
-        loc: None,
-    });
 
     let mut source = all_lines
         .iter()

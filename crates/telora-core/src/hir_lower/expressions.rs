@@ -129,7 +129,10 @@ impl Lower<'_> {
                 )
             }
             Some(Rule::DotPostfixExpr) => {
-                if let Ok(suffix) = self.child(node, Rule::SpliceExpr) {
+                let dot = self.token(node, Token::Dot);
+                if let Some(suffix) = self.cst.children(node).find(|c| {
+                    self.rule(*c) == Some(Rule::SpliceExpr) && dot.is_some_and(|d| c.0 > d.0)
+                }) {
                     let [receiver, _] = self.operands(node)?;
                     let [field_expr] = self.operands(suffix)?;
                     Shape::Node(

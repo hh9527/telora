@@ -13,11 +13,13 @@ pub(crate) struct InternalHelper {
 }
 
 /// Returns `[bytes_eq, bytes_cmp, int_to_bytes, bytes_concat, int_dec_len, write_int_bytes,
-/// fmt_fill, fmt_render, fmt_json_escape]` in fixed order matching `Plan`.
+/// fmt_fill, fmt_render, fmt_json_escape, fmt_eq]` in fixed order matching `Plan`.
 pub(crate) fn build_internal_helpers(
     types: &mut TypeRegistry,
+    fn_bytes_eq_idx: u32,
     fn_fmt_fill_idx: u32,
-) -> [InternalHelper; 9] {
+    fn_fmt_eq_idx: u32,
+) -> [InternalHelper; 10] {
     [
         build_bytes_eq(types),
         build_bytes_cmp(types),
@@ -28,7 +30,156 @@ pub(crate) fn build_internal_helpers(
         build_fmt_fill(types, fn_fmt_fill_idx),
         build_fmt_render(types, fn_fmt_fill_idx),
         build_fmt_json_escape(types),
+        build_fmt_eq(types, fn_bytes_eq_idx, fn_fmt_eq_idx),
     ]
+}
+
+// (a: (ref null $TY_FMT), b: (ref null $TY_FMT)) -> i32
+// Structural equality on persistent TY_FMT ropes. Walks `prev` iteratively;
+// recurses only on non-null `other` (`write_fmt` / `concat` items).
+fn build_fmt_eq(
+    types: &mut TypeRegistry,
+    fn_bytes_eq_idx: u32,
+    self_fn_idx: u32,
+) -> InternalHelper {
+    let f_ref = ref_concrete(true, TY_FMT);
+    let ty_idx = types.alloc_fn_type(vec![f_ref, f_ref], vec![ValType::I32]);
+    // locals: 0=a, 1=b, 2=len, 3=start_a, 4=start_b, 5=oa, 6=ob
+    let mut f = Function::new([(3, ValType::I32), (2, f_ref)]);
+    f.instruction(&I::Loop(BlockType::Empty));
+
+    // if ref.eq(a, b) { return 1; }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefEq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // if a.is_null || b.is_null { return 0; }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // if a.total_len != b.total_len { return 0; }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 1 });
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 1 });
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // if a.kind != b.kind { return 0; }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 7 });
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 7 });
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // let len = a.len; if len != b.len { return 0; }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 5 });
+    f.instruction(&I::LocalTee(2));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 5 });
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // if len > 0 && !bytes_eq(a.bytes, a.start, a.start + len, b.bytes, b.start, b.start + len) { return 0; }
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 3 });
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 4 });
+    f.instruction(&I::LocalTee(3));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 3 });
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 4 });
+    f.instruction(&I::LocalTee(4));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::Call(fn_bytes_eq_idx));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // let oa = a.other, ob = b.other; if !oa.is_null || !ob.is_null { if !fmt_eq(oa, ob) { return 0; } }
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 6 });
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 6 });
+    f.instruction(&I::LocalTee(6));
+    f.instruction(&I::RefIsNull);
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::Call(self_fn_idx));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // a = a.prev; b = b.prev; continue;
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 2 });
+    f.instruction(&I::LocalSet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::RefAsNonNull);
+    f.instruction(&I::StructGet { struct_type_index: TY_FMT, field_index: 2 });
+    f.instruction(&I::LocalSet(1));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::End);
+    InternalHelper { ty_idx, func: f }
 }
 
 // (node: (ref null $TY_FMT), out: (ref null $TY_BYTES), end_pos: i32) -> i32

@@ -14,6 +14,30 @@ use telora_core::{
     syntax::kinds::{BinaryOperator as B, BindingKind, BlameAction, UnaryOperator as U},
 };
 
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(LUT[((n >> 18) & 63) as usize]));
+        out.push(char::from(LUT[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(LUT[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(LUT[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub fn format_js_float(f: f64) -> String {
     if f.is_nan() {
         "NaN".into()
@@ -41,12 +65,26 @@ pub struct SelfTailTarget {
     pub inst: Option<GenericInstanceId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JsSroaKind {
+    Record,
+    Tuple,
+}
+
+#[derive(Clone)]
+pub struct JsSroaParam {
+    pub kind: JsSroaKind,
+    pub fields: Vec<(String, String)>,
+}
+
 #[derive(Clone)]
 pub struct TcoContext {
     pub label: String,
     pub param_vars: Vec<String>,
     pub calls: BTreeSet<HirId>,
     pub linear_arrays: BTreeMap<usize, (SymbolId, String)>,
+    pub sroa_params: BTreeMap<SymbolId, JsSroaParam>,
+    pub sroa_by_idx: BTreeMap<usize, SymbolId>,
 }
 
 pub struct Emitter<'a> {
@@ -77,6 +115,14 @@ pub struct Emitter<'a> {
     pub pending_fn_target: Option<SelfTailTarget>,
     pub tco_ctx: Option<TcoContext>,
     pub linear_push_targets: BTreeMap<HirId, String>,
+    pub linear_set_targets: BTreeSet<HirId>,
+    pub provenance: bool,
+    pub root_source_id: Option<telora_core::source::SourceId>,
+    pub root_source_name: Option<String>,
+    pub loc_sources: Vec<String>,
+    loc_source_map: BTreeMap<telora_core::source::SourceId, usize>,
+    pub loc_entries: Vec<[u32; 7]>,
+    loc_entry_map: BTreeMap<(telora_core::source::SourceId, u32, u32), u32>,
 }
 
 fn push_indented(dst: &mut Vec<EmittedLine>, lines: Vec<EmittedLine>) {
@@ -116,7 +162,14 @@ fn sanitize_js_ident(name: &str) -> Option<String> {
 }
 
 impl<'a> Emitter<'a> {
-    pub fn new(mir: &'a Mir, plan: &'a JsPlan, layout: &'a JsTypeRegistry) -> Self {
+    pub fn new(
+        mir: &'a Mir,
+        plan: &'a JsPlan,
+        layout: &'a JsTypeRegistry,
+        provenance: bool,
+        root_source_id: Option<telora_core::source::SourceId>,
+        root_source_name: Option<&str>,
+    ) -> Self {
         Self {
             mir,
             plan,
@@ -145,7 +198,65 @@ impl<'a> Emitter<'a> {
             pending_fn_target: None,
             tco_ctx: None,
             linear_push_targets: BTreeMap::new(),
+            linear_set_targets: BTreeSet::new(),
+            provenance,
+            root_source_id,
+            root_source_name: root_source_name.map(str::to_owned),
+            loc_sources: Vec::new(),
+            loc_source_map: BTreeMap::new(),
+            loc_entries: Vec::new(),
+            loc_entry_map: BTreeMap::new(),
         }
+    }
+
+    pub fn intern_loc(&mut self, loc: Location) -> u32 {
+        let key = (loc.source, loc.start, loc.end);
+        if let Some(&id) = self.loc_entry_map.get(&key) {
+            return id;
+        }
+        let src_idx = if let Some(&idx) = self.loc_source_map.get(&loc.source) {
+            idx
+        } else {
+            let file = self.mir.sources.get(loc.source);
+            let display_name = if Some(loc.source) == self.root_source_id {
+                self.root_source_name
+                    .as_deref()
+                    .unwrap_or(file.name.as_ref())
+            } else {
+                file.name.as_ref()
+            };
+            let idx = self.loc_sources.len();
+            self.loc_sources.push(display_name.to_owned());
+            self.loc_source_map.insert(loc.source, idx);
+            idx
+        };
+        let file = self.mir.sources.get(loc.source);
+        let start_pos = file.position(loc.start);
+        let end_pos = file.position(loc.end);
+        let id = self.loc_entries.len() as u32;
+        self.loc_entries.push([
+            src_idx as u32,
+            loc.start,
+            loc.end,
+            start_pos.line as u32,
+            start_pos.column as u32,
+            end_pos.line as u32,
+            end_pos.column as u32,
+        ]);
+        self.loc_entry_map.insert(key, id);
+        id
+    }
+
+    pub fn intern_cur_loc(&mut self) -> i64 {
+        match self.cur_loc {
+            Some(loc) => self.intern_loc(loc) as i64,
+            None => -1,
+        }
+    }
+
+    pub fn intern_node_loc(&mut self, node: HirId) -> u32 {
+        let loc = self.mir.hir[node.index()].location;
+        self.intern_loc(loc)
     }
 
     pub fn fresh(&mut self, prefix: &str) -> String {
@@ -255,9 +366,10 @@ impl<'a> Emitter<'a> {
         for (idx, key) in matching {
             let demand = self.demand_name(key, &format!("chk{idx}"))?;
             let cr = self.fresh("cr");
+            let site_loc = self.intern_cur_loc();
             self.push(format!(
                 "const {cr} = ({demand}())({val_expr});\n\
-                 if ({cr}.tag === \"Err\") __fail(String({cr}.value?.__blame ?? {cr}.value));"
+                 if ({cr}.tag === \"Err\") __failBlame({cr}.value, {site_loc});"
             ));
         }
         Ok(())
@@ -305,15 +417,26 @@ impl<'a> Emitter<'a> {
                             .collect::<Vec<_>>()
                             .join("\n");
                         let fn_var = self.fresh("ctor");
-                        self.push(format!(
-                            "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
-                        ));
+                        if self.provenance {
+                            let site_loc = self.intern_node_loc(node);
+                            self.push(format!(
+                                "const {fn_var} = (_p) => {{ {check_body} return __tag({{ tag: {vlit}, value: _p }}, {site_loc}); }};"
+                            ));
+                        } else {
+                            self.push(format!(
+                                "const {fn_var} = (_p) => {{ {check_body} return {{ tag: {vlit}, value: _p }}; }};"
+                            ));
+                        }
                         return Ok(fn_var);
                     }
                     let eff = self.effective_ty(node)?;
                     let vname = self.layout.info(eff).variant_names[index as usize].clone();
                     let vlit = serde_json::to_string(&vname).unwrap();
                     self.emit_construction_check(eff, PropertySite::Variant(index), "null")?;
+                    if self.provenance {
+                        let site_loc = self.intern_node_loc(node);
+                        return Ok(format!("__tag({{ tag: {vlit} }}, {site_loc})"));
+                    }
                     return Ok(format!("{{ tag: {vlit} }}"));
                 }
                 MemberSelection::NewtypeConstructor => {
@@ -361,8 +484,13 @@ impl<'a> Emitter<'a> {
             HirKind::Float(v) => Ok(format_js_float(*v)),
             HirKind::String(s) => Ok(serde_json::to_string(s).unwrap()),
             HirKind::Bytes(b) => {
-                let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
-                Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+                if b.len() <= 64 {
+                    let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
+                    Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+                } else {
+                    let encoded = encode_base64(b);
+                    Ok(format!("__b64(\"{encoded}\")"))
+                }
             }
             HirKind::InterpolatedString => self.emit_interpolate(node),
             HirKind::Array => self.emit_array(node),
@@ -478,6 +606,7 @@ impl<'a> Emitter<'a> {
         let ty = self.effective_ty(node)?;
         let kind = self.layout.info(ty).kind;
         let fields = children_with_role(self.mir, node, Role::Field);
+        let site_loc = self.intern_node_loc(node);
         if kind == JsTypeKind::Dict {
             let out = self.fresh("dict");
             let mut acc: Option<String> = None;
@@ -493,7 +622,7 @@ impl<'a> Emitter<'a> {
                     pairs.push(format!("[{nlit}, {val}]"));
                 } else {
                     if !pairs.is_empty() {
-                        let p = format!("__dictNew([{}])", pairs.join(", "));
+                        let p = format!("__dictNew([{}], {site_loc})", pairs.join(", "));
                         pairs.clear();
                         acc = Some(match acc {
                             Some(prev) => format!("__dictMerge({prev}, {p})"),
@@ -508,35 +637,67 @@ impl<'a> Emitter<'a> {
                 }
             }
             if !pairs.is_empty() || acc.is_none() {
-                let p = format!("__dictNew([{}])", pairs.join(", "));
+                let p = format!("__dictNew([{}], {site_loc})", pairs.join(", "));
                 acc = Some(match acc {
                     Some(prev) => format!("__dictMerge({prev}, {p})"),
                     None => p,
                 });
             }
-            self.push(format!("const {out} = {};", acc.unwrap()));
+            let init = acc.unwrap();
+            if self.provenance {
+                self.push(format!("const {out} = __tag({init}, {site_loc});"));
+            } else {
+                self.push(format!("const {out} = {init};"));
+            }
             return Ok(out);
         }
 
-        let out = self.fresh("rec");
-        self.push(format!("const {out} = {{}};"));
-        for field in fields {
+        let mut plain_fields = Vec::with_capacity(fields.len());
+        let mut can_use_literal = true;
+        for &field in &fields {
             let item = child(self.mir, field, Role::Value)?;
-            if let Ok(name_node) = child(self.mir, field, Role::Name) {
-                let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
-                    return Err("telora-js: record field name missing".into());
-                };
-                let nlit = serde_json::to_string(name).unwrap();
-                let val = self.emit_expr(item)?;
-                self.push(format!(
-                    "Object.defineProperty({out}, {nlit}, {{ value: {val}, enumerable: true, configurable: true, writable: true }});"
-                ));
+            if let Ok(name_node) = child(self.mir, field, Role::Name)
+                && let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind
+                && name != "__proto__"
+            {
+                plain_fields.push((name.clone(), item));
             } else {
-                let spread = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
-                self.push(format!(
-                    "for (const _sk of Object.keys({spread})) Object.defineProperty({out}, _sk, {{ value: {spread}[_sk], enumerable: true, configurable: true, writable: true }});"
-                ));
+                can_use_literal = false;
+                break;
             }
+        }
+        let out = self.fresh("rec");
+        if can_use_literal {
+            let mut entries = Vec::with_capacity(plain_fields.len());
+            for (name, item) in plain_fields {
+                let nlit = serde_json::to_string(&name).unwrap();
+                let val = self.emit_expr(item)?;
+                entries.push(format!("{nlit}: {val}"));
+            }
+            self.push(format!("const {out} = {{ {} }};", entries.join(", ")));
+        } else {
+            self.push(format!("const {out} = {{}};"));
+            for field in fields {
+                let item = child(self.mir, field, Role::Value)?;
+                if let Ok(name_node) = child(self.mir, field, Role::Name) {
+                    let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                        return Err("telora-js: record field name missing".into());
+                    };
+                    let nlit = serde_json::to_string(name).unwrap();
+                    let val = self.emit_expr(item)?;
+                    self.push(format!(
+                        "Object.defineProperty({out}, {nlit}, {{ value: {val}, enumerable: true, configurable: true, writable: true }});"
+                    ));
+                } else {
+                    let spread = self.emit_expr(child(self.mir, item, Role::Operand)?)?;
+                    self.push(format!(
+                        "for (const _sk of Object.keys({spread})) Object.defineProperty({out}, _sk, {{ value: {spread}[_sk], enumerable: true, configurable: true, writable: true }});"
+                    ));
+                }
+            }
+        }
+        if self.provenance {
+            self.push(format!("__tag({out}, {site_loc});"));
         }
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
@@ -568,6 +729,10 @@ impl<'a> Emitter<'a> {
             ));
         }
         let ty = self.effective_ty(node)?;
+        if self.provenance {
+            let site_loc = self.intern_node_loc(node);
+            self.push(format!("__tag({out}, {site_loc});"));
+        }
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
         }
@@ -578,7 +743,12 @@ impl<'a> Emitter<'a> {
         let left = self.emit_expr(child(self.mir, node, Role::Left)?)?;
         let right = self.emit_expr(child(self.mir, node, Role::Right)?)?;
         let out = self.fresh("upd");
-        self.push(format!("const {out} = {{ ...{left}, ...{right} }};"));
+        if self.provenance {
+            let site_loc = self.intern_node_loc(node);
+            self.push(format!("const {out} = __tag({{ ...{left}, ...{right} }}, {site_loc});"));
+        } else {
+            self.push(format!("const {out} = {{ ...{left}, ...{right} }};"));
+        }
         let ty = self.effective_ty(node)?;
         if self.mir.value_adjustments[node.index()].is_none() {
             self.emit_construction_check(ty, PropertySite::Type, &out)?;
@@ -592,7 +762,10 @@ impl<'a> Emitter<'a> {
         let ty = self.ty(op_node)?;
         let out = self.fresh("un");
         match (&self.mir.types[ty.index()].constructor, op) {
-            (T::Int, U::Negate) => self.push(format!("const {out} = __int(-({val}));")),
+            (T::Int, U::Negate) => {
+                let loc_id = self.intern_node_loc(node);
+                self.push(format!("const {out} = __int(-({val}), {loc_id});"));
+            }
             (T::Int, U::BitNot | U::Not) => {
                 self.push(format!("const {out} = Number(~BigInt({val}));"));
             }
@@ -645,12 +818,13 @@ impl<'a> Emitter<'a> {
                 self.push(format!("const {out} = (__cmpStr({left}, {right}) {cmp});"));
             }
             T::Int => {
+                let loc_id = self.intern_node_loc(node);
                 let expr = match op {
-                    B::Add => format!("__int({left} + {right})"),
-                    B::Subtract => format!("__int({left} - {right})"),
-                    B::Multiply => format!("__int({left} * {right})"),
-                    B::Divide => format!("__idiv({left}, {right})"),
-                    B::Remainder => format!("__irem({left}, {right})"),
+                    B::Add => format!("__int({left} + {right}, {loc_id})"),
+                    B::Subtract => format!("__int({left} - {right}, {loc_id})"),
+                    B::Multiply => format!("__int({left} * {right}, {loc_id})"),
+                    B::Divide => format!("__idiv({left}, {right}, {loc_id})"),
+                    B::Remainder => format!("__irem({left}, {right}, {loc_id})"),
                     B::BitAnd => format!("Number(BigInt({left}) & BigInt({right}))"),
                     B::BitOr => format!("Number(BigInt({left}) | BigInt({right}))"),
                     B::BitXor => format!("Number(BigInt({left}) ^ BigInt({right}))"),
@@ -663,12 +837,13 @@ impl<'a> Emitter<'a> {
                 self.push(format!("const {out} = {expr};"));
             }
             T::Float => {
+                let loc_id = self.intern_node_loc(node);
                 let expr = match op {
-                    B::Add => format!("__float({left} + {right})"),
-                    B::Subtract => format!("__float({left} - {right})"),
-                    B::Multiply => format!("__float({left} * {right})"),
-                    B::Divide => format!("__float({left} / {right})"),
-                    B::Remainder => format!("__float({left} % {right})"),
+                    B::Add => format!("__float({left} + {right}, {loc_id})"),
+                    B::Subtract => format!("__float({left} - {right}, {loc_id})"),
+                    B::Multiply => format!("__float({left} * {right}, {loc_id})"),
+                    B::Divide => format!("__float({left} / {right}, {loc_id})"),
+                    B::Remainder => format!("__float({left} % {right}, {loc_id})"),
                     B::LessThan => format!("({left} < {right})"),
                     B::LessThanOrEqual => format!("({left} <= {right})"),
                     B::GreaterThan => format!("({left} > {right})"),
@@ -739,15 +914,27 @@ impl<'a> Emitter<'a> {
 
         let recv_node = child(self.mir, node, Role::Receiver)?;
         let recv_ty = self.effective_ty(recv_node)?;
-        let recv = self.emit_expr(recv_node)?;
         let name_node = child(self.mir, node, Role::Name)?;
         let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
             return Err("telora-js: missing field name".into());
         };
+        if self.mir.types[recv_ty.index()].constructor != T::Dict
+            && matches!(self.mir.hir[recv_node.index()].kind, HirKind::Variable(_))
+            && self.key.reference(self.mir, recv_node).is_none()
+            && let Ok(sym) = symbol(self.mir, recv_node)
+            && !self.bindings.contains_key(&sym)
+            && let Some(sp) = self.tco_ctx.as_ref().and_then(|c| c.sroa_params.get(&sym))
+            && sp.kind == JsSroaKind::Record
+            && let Some((_, fvar)) = sp.fields.iter().find(|(fnm, _)| fnm == name)
+        {
+            return Ok(fvar.clone());
+        }
+        let recv = self.emit_expr(recv_node)?;
         let nlit = serde_json::to_string(name).unwrap();
         let out = self.fresh("fld");
         if self.mir.types[recv_ty.index()].constructor == T::Dict {
-            self.push(format!("const {out} = __dictLookup({recv}, {nlit});"));
+            let loc_id = self.intern_node_loc(node);
+            self.push(format!("const {out} = __dictLookup({recv}, {nlit}, {loc_id});"));
         } else {
             self.push(format!("const {out} = {recv}[{nlit}];"));
         }
@@ -757,6 +944,16 @@ impl<'a> Emitter<'a> {
     fn emit_tuple_projection(&mut self, node: HirId, idx: usize) -> Result<String, String> {
         let recv_node = child(self.mir, node, Role::Receiver)?;
         let recv_ty = self.effective_ty(recv_node)?;
+        if matches!(self.mir.hir[recv_node.index()].kind, HirKind::Variable(_))
+            && self.key.reference(self.mir, recv_node).is_none()
+            && let Ok(sym) = symbol(self.mir, recv_node)
+            && !self.bindings.contains_key(&sym)
+            && let Some(sp) = self.tco_ctx.as_ref().and_then(|c| c.sroa_params.get(&sym))
+            && sp.kind == JsSroaKind::Tuple
+            && let Some((_, fvar)) = sp.fields.get(idx)
+        {
+            return Ok(fvar.clone());
+        }
         let recv = self.emit_expr(recv_node)?;
         if self.layout.info(recv_ty).kind == JsTypeKind::Newtype {
             return Ok(recv);
@@ -772,13 +969,18 @@ impl<'a> Emitter<'a> {
         let recv = self.emit_expr(recv_node)?;
         let idx = self.emit_expr(child(self.mir, node, Role::Index)?)?;
         let out = self.fresh("ix");
+        let loc_id = self.intern_node_loc(node);
         match self.layout.info(recv_ty).kind {
-            JsTypeKind::Dict => self.push(format!("const {out} = __dictLookup({recv}, {idx});")),
+            JsTypeKind::Dict => {
+                self.push(format!("const {out} = __dictLookup({recv}, {idx}, {loc_id});"));
+            }
             JsTypeKind::Map => {
                 self.needs_map = true;
-                self.push(format!("const {out} = __mapLookup({recv}, {idx});"));
+                self.push(format!("const {out} = __mapLookup({recv}, {idx}, {loc_id});"));
             }
-            JsTypeKind::Array => self.push(format!("const {out} = __idx({recv}, {idx});")),
+            JsTypeKind::Array => {
+                self.push(format!("const {out} = __idx({recv}, {idx}, {loc_id});"));
+            }
             _ => return Err("telora-js: index receiver must be Array, Dict, or Map".into()),
         }
         Ok(out)
@@ -989,6 +1191,13 @@ impl<'a> Emitter<'a> {
         if let Some(local) = self.bindings.get(&sym) {
             return Ok(local.clone());
         }
+        if let Some(sp) = self
+            .tco_ctx
+            .as_ref()
+            .and_then(|c| c.sroa_params.get(&sym).cloned())
+        {
+            return Ok(self.emit_materialize_sroa(&sp));
+        }
         let key = *self.plan.globals.get(&sym).ok_or_else(|| {
             format!(
                 "telora-js: capture {} ({sym:?}) missing",
@@ -1101,28 +1310,83 @@ impl<'a> Emitter<'a> {
             && symbol(self.mir, node).ok() == Some(sym)
     }
 
-    fn subtree_has_no_non_readonly_use(&self, root: HirId, sym: SymbolId) -> bool {
+    fn match_array_call_any(&self, node: HirId) -> Option<(&'a str, Vec<HirId>)> {
+        if let Some((name, args)) = self.match_array_native_call(node) {
+            return Some((name, args));
+        }
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Call) {
+            return None;
+        }
+        let mut target = child(self.mir, node, Role::Callee).ok()?;
+        while matches!(self.mir.hir[target.index()].kind, HirKind::TypeApply) {
+            target = child(self.mir, target, Role::Callee).ok()?;
+        }
+        if let Some(MemberSelection::InherentMethod { symbol: sym }) =
+            self.mir.member_selections[target.index()]
+        {
+            let sdef = &self.mir.symbols[sym.index()];
+            let is_std_array = sdef.module.is_some_and(|m| {
+                self.mir.modules[m.index()]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.id == 5)
+            });
+            let receiver = child(self.mir, target, Role::Receiver).ok()?;
+            let recv_ty = self.effective_ty(receiver).ok()?;
+            if is_std_array && self.mir.types[recv_ty.index()].constructor == T::Array {
+                let mut args = vec![receiver];
+                args.extend(children_with_role(self.mir, node, Role::Argument));
+                return Some((sdef.name.as_str(), args));
+            }
+        }
+        None
+    }
+
+    fn js_subtree_has_any_sym(&self, root: HirId, forbidden: &BTreeSet<SymbolId>) -> bool {
+        if forbidden.is_empty() {
+            return false;
+        }
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            if matches!(h.kind, HirKind::Variable(_))
+                && self.key.reference(self.mir, cur).is_none()
+                && symbol(self.mir, cur)
+                    .ok()
+                    .is_some_and(|s| forbidden.contains(&s))
+            {
+                return true;
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        false
+    }
+
+    fn js_subtree_readonly_for_sym(
+        &self,
+        root: HirId,
+        active: SymbolId,
+        forbidden: &BTreeSet<SymbolId>,
+    ) -> bool {
         let mut stack = vec![root];
         while let Some(cur) = stack.pop() {
             let h = &self.mir.hir[cur.index()];
             match h.kind {
                 HirKind::Closure => {
-                    let mut inner = vec![cur];
-                    while let Some(ic) = inner.pop() {
-                        if self.var_is_sym(ic, sym) {
-                            return false;
-                        }
-                        for e in &self.mir.hir[ic.index()].children {
-                            inner.push(e.node);
-                        }
+                    if self.js_subtree_has_any_sym(cur, forbidden)
+                        || self.js_subtree_has_any_sym(cur, &BTreeSet::from([active]))
+                    {
+                        return false;
                     }
                     continue;
                 }
                 HirKind::Call => {
-                    if let Some((name, args)) = self.match_array_native_call(cur)
+                    if let Some((name, args)) = self.match_array_call_any(cur)
                         && matches!(name, "length" | "get")
                         && !args.is_empty()
-                        && self.var_is_sym(args[0], sym)
+                        && self.var_is_sym(args[0], active)
                     {
                         for &a in &args[1..] {
                             stack.push(a);
@@ -1132,7 +1396,7 @@ impl<'a> Emitter<'a> {
                 }
                 HirKind::Index => {
                     if let Ok(recv) = child(self.mir, cur, Role::Receiver)
-                        && self.var_is_sym(recv, sym)
+                        && self.var_is_sym(recv, active)
                     {
                         if let Ok(idx) = child(self.mir, cur, Role::Index) {
                             stack.push(idx);
@@ -1141,7 +1405,14 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 HirKind::Variable(_) => {
-                    if self.var_is_sym(cur, sym) {
+                    if self.var_is_sym(cur, active) {
+                        return false;
+                    }
+                    if self.key.reference(self.mir, cur).is_none()
+                        && symbol(self.mir, cur)
+                            .ok()
+                            .is_some_and(|s| forbidden.contains(&s))
+                    {
                         return false;
                     }
                 }
@@ -1154,149 +1425,301 @@ impl<'a> Emitter<'a> {
         true
     }
 
+    fn js_extract_some_pat_sym(&self, pat: HirId) -> Option<SymbolId> {
+        if !matches!(
+            self.mir.member_selections[pat.index()],
+            Some(MemberSelection::EnumVariant { index: 1 })
+        ) {
+            return None;
+        }
+        let inner = child(self.mir, pat, Role::Pattern).ok()?;
+        if !matches!(self.mir.hir[inner.index()].kind, HirKind::PatternName(_)) {
+            return None;
+        }
+        self.mir.hir_symbols[inner.index()]
+    }
+
+    fn js_is_none_or_wildcard_pat(&self, pat: HirId) -> bool {
+        matches!(self.mir.hir[pat.index()].kind, HirKind::Wildcard)
+            || matches!(
+                self.mir.member_selections[pat.index()],
+                Some(MemberSelection::EnumVariant { index: 0 })
+            )
+    }
+
+    fn js_match_linear_set_construct(
+        &self,
+        node: HirId,
+        active: SymbolId,
+    ) -> Option<(HirId, HirId, HirId, SymbolId, HirId, HirId)> {
+        match self.mir.hir[node.index()].kind {
+            HirKind::Match => {
+                let scrut = child(self.mir, node, Role::Value).ok()?;
+                let (nm, args) = self.match_array_call_any(scrut)?;
+                if nm != "set" || args.len() != 3 || !self.var_is_sym(args[0], active) {
+                    return None;
+                }
+                let arms = children_with_role(self.mir, node, Role::Arm);
+                if arms.len() != 2 {
+                    return None;
+                }
+                let mut some_info = None;
+                let mut none_body = None;
+                for arm in arms {
+                    if child(self.mir, arm, Role::Guard).is_ok() {
+                        return None;
+                    }
+                    let pat = child(self.mir, arm, Role::Pattern).ok()?;
+                    let val = child(self.mir, arm, Role::Value).ok()?;
+                    if let Some(sym) = self.js_extract_some_pat_sym(pat)
+                        && some_info.is_none()
+                    {
+                        some_info = Some((sym, val));
+                    } else if self.js_is_none_or_wildcard_pat(pat) && none_body.is_none() {
+                        none_body = Some(val);
+                    } else {
+                        return None;
+                    }
+                }
+                let (some_sym, some_body) = some_info?;
+                Some((scrut, args[1], args[2], some_sym, some_body, none_body?))
+            }
+            HirKind::IfLet => {
+                let scrut = child(self.mir, node, Role::Value).ok()?;
+                let (nm, args) = self.match_array_call_any(scrut)?;
+                if nm != "set" || args.len() != 3 || !self.var_is_sym(args[0], active) {
+                    return None;
+                }
+                let some_sym =
+                    self.js_extract_some_pat_sym(child(self.mir, node, Role::Pattern).ok()?)?;
+                let some_body = child(self.mir, node, Role::Then).ok()?;
+                let none_body = child(self.mir, node, Role::Else).ok()?;
+                Some((scrut, args[1], args[2], some_sym, some_body, none_body))
+            }
+            HirKind::LetElse => {
+                let scrut = child(self.mir, node, Role::Value).ok()?;
+                let (nm, args) = self.match_array_call_any(scrut)?;
+                if nm != "set" || args.len() != 3 || !self.var_is_sym(args[0], active) {
+                    return None;
+                }
+                let some_sym =
+                    self.js_extract_some_pat_sym(child(self.mir, node, Role::Pattern).ok()?)?;
+                let some_body = child(self.mir, node, Role::Body).ok()?;
+                let none_body = child(self.mir, node, Role::Else).ok()?;
+                Some((scrut, args[1], args[2], some_sym, some_body, none_body))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn js_check_linear_tail(
+        &self,
+        node: HirId,
+        active: SymbolId,
+        param_idx: usize,
+        tco_calls: &BTreeSet<HirId>,
+        forbidden: &BTreeSet<SymbolId>,
+        tail_pushes: &mut Vec<HirId>,
+        linear_sets: &mut Vec<HirId>,
+        has_mut: &mut bool,
+    ) -> bool {
+        if let Some((set_call, idx_e, val_e, some_sym, some_body, none_body)) =
+            self.js_match_linear_set_construct(node, active)
+        {
+            if !self.js_subtree_readonly_for_sym(idx_e, active, forbidden)
+                || !self.js_subtree_readonly_for_sym(val_e, active, forbidden)
+            {
+                return false;
+            }
+            let mut next_forbidden = forbidden.clone();
+            next_forbidden.insert(active);
+            if !self.js_check_linear_tail(
+                some_body,
+                some_sym,
+                param_idx,
+                tco_calls,
+                &next_forbidden,
+                tail_pushes,
+                linear_sets,
+                has_mut,
+            ) {
+                return false;
+            }
+            if !self.js_check_linear_tail(
+                none_body,
+                active,
+                param_idx,
+                tco_calls,
+                forbidden,
+                tail_pushes,
+                linear_sets,
+                has_mut,
+            ) {
+                return false;
+            }
+            *has_mut = true;
+            linear_sets.push(set_call);
+            return true;
+        }
+        let h = &self.mir.hir[node.index()];
+        match h.kind {
+            HirKind::Variable(_) => {
+                if self.var_is_sym(node, active) {
+                    return true;
+                }
+                self.js_subtree_readonly_for_sym(node, active, forbidden)
+            }
+            HirKind::Call if tco_calls.contains(&node) => {
+                let args = children_with_role(self.mir, node, Role::Argument);
+                for (ai, &anode) in args.iter().enumerate() {
+                    if ai == param_idx {
+                        if self.var_is_sym(anode, active) {
+                            continue;
+                        }
+                        if let Some(("push", pargs)) = self.match_array_call_any(anode)
+                            && pargs.len() == 2
+                            && self.var_is_sym(pargs[0], active)
+                            && self.js_subtree_readonly_for_sym(pargs[1], active, forbidden)
+                        {
+                            *has_mut = true;
+                            continue;
+                        }
+                        if !self.js_subtree_readonly_for_sym(anode, active, forbidden) {
+                            return false;
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(anode, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::Call => {
+                if let Some(("push", pargs)) = self.match_array_call_any(node)
+                    && pargs.len() == 2
+                    && self.var_is_sym(pargs[0], active)
+                {
+                    if self.js_subtree_readonly_for_sym(pargs[1], active, forbidden) {
+                        *has_mut = true;
+                        tail_pushes.push(node);
+                        return true;
+                    }
+                    return false;
+                }
+                self.js_subtree_readonly_for_sym(node, active, forbidden)
+            }
+            HirKind::Block => {
+                for e in &h.children {
+                    if e.role == Role::Result {
+                        if !self.js_check_linear_tail(
+                            e.node, active, param_idx, tco_calls, forbidden, tail_pushes,
+                            linear_sets, has_mut,
+                        ) {
+                            return false;
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(e.node, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::If | HirKind::IfLet => {
+                for e in &h.children {
+                    if matches!(e.role, Role::Then | Role::Else) {
+                        if !self.js_check_linear_tail(
+                            e.node, active, param_idx, tco_calls, forbidden, tail_pushes,
+                            linear_sets, has_mut,
+                        ) {
+                            return false;
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(e.node, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::LetElse => {
+                for e in &h.children {
+                    if matches!(e.role, Role::Body | Role::Else) {
+                        if !self.js_check_linear_tail(
+                            e.node, active, param_idx, tco_calls, forbidden, tail_pushes,
+                            linear_sets, has_mut,
+                        ) {
+                            return false;
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(e.node, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::TypeAscription => {
+                for e in &h.children {
+                    if e.role == Role::Value {
+                        if !self.js_check_linear_tail(
+                            e.node, active, param_idx, tco_calls, forbidden, tail_pushes,
+                            linear_sets, has_mut,
+                        ) {
+                            return false;
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(e.node, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            HirKind::Match => {
+                for e in &h.children {
+                    if e.role == Role::Arm {
+                        for ae in &self.mir.hir[e.node.index()].children {
+                            if ae.role == Role::Value {
+                                if !self.js_check_linear_tail(
+                                    ae.node, active, param_idx, tco_calls, forbidden,
+                                    tail_pushes, linear_sets, has_mut,
+                                ) {
+                                    return false;
+                                }
+                            } else if !self.js_subtree_readonly_for_sym(
+                                ae.node, active, forbidden,
+                            ) {
+                                return false;
+                            }
+                        }
+                    } else if !self.js_subtree_readonly_for_sym(e.node, active, forbidden) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => self.js_subtree_readonly_for_sym(node, active, forbidden),
+        }
+    }
+
     /// Checks if `sym` (an `Array` param of a self-TCO loop) is used linearly so we can
-    /// clone it once on entry and mutate via `.push(...)` in-place.
-    /// Returns `Some(tail_push_nodes)` if eligible.
+    /// clone it once on entry and mutate via `.push(...)` / in-place `set(...)`.
+    /// Returns `Some((tail_push_nodes, linear_set_nodes))` if eligible.
     fn analyze_linear_tco_array_param(
         &self,
         body: HirId,
         sym: SymbolId,
         param_idx: usize,
         tco_calls: &BTreeSet<HirId>,
-    ) -> Option<Vec<HirId>> {
+    ) -> Option<(Vec<HirId>, Vec<HirId>)> {
         let mut tail_pushes = Vec::new();
-        let mut stack: Vec<(HirId, bool)> = vec![(body, true)];
-        let mut has_push = false;
-        while let Some((cur, is_tail)) = stack.pop() {
-            let h = &self.mir.hir[cur.index()];
-            match h.kind {
-                HirKind::Closure => {
-                    let mut inner = vec![cur];
-                    while let Some(ic) = inner.pop() {
-                        if self.var_is_sym(ic, sym) {
-                            return None;
-                        }
-                        for e in &self.mir.hir[ic.index()].children {
-                            inner.push(e.node);
-                        }
-                    }
-                    continue;
-                }
-                HirKind::Call if tco_calls.contains(&cur) => {
-                    let args = children_with_role(self.mir, cur, Role::Argument);
-                    for (ai, &anode) in args.iter().enumerate() {
-                        if ai == param_idx {
-                            if self.var_is_sym(anode, sym) {
-                                continue;
-                            }
-                            if let Some(("push", push_args)) = self.match_array_native_call(anode)
-                                && push_args.len() == 2
-                                && self.var_is_sym(push_args[0], sym)
-                                && self.subtree_has_no_non_readonly_use(push_args[1], sym)
-                            {
-                                has_push = true;
-                                stack.push((push_args[1], false));
-                                continue;
-                            }
-                            if !self.subtree_has_no_non_readonly_use(anode, sym) {
-                                return None;
-                            }
-                        } else if !self.subtree_has_no_non_readonly_use(anode, sym) {
-                            return None;
-                        }
-                    }
-                    continue;
-                }
-                HirKind::Call => {
-                    if let Some((name, args)) = self.match_array_native_call(cur) {
-                        if matches!(name, "length" | "get")
-                            && !args.is_empty()
-                            && self.var_is_sym(args[0], sym)
-                        {
-                            for &a in &args[1..] {
-                                stack.push((a, false));
-                            }
-                            continue;
-                        }
-                        if is_tail
-                            && name == "push"
-                            && args.len() == 2
-                            && self.var_is_sym(args[0], sym)
-                            && self.subtree_has_no_non_readonly_use(args[1], sym)
-                        {
-                            has_push = true;
-                            tail_pushes.push(cur);
-                            stack.push((args[1], false));
-                            continue;
-                        }
-                    }
-                }
-                HirKind::Index => {
-                    if let Ok(recv) = child(self.mir, cur, Role::Receiver)
-                        && self.var_is_sym(recv, sym)
-                    {
-                        if let Ok(idx) = child(self.mir, cur, Role::Index) {
-                            stack.push((idx, false));
-                        }
-                        continue;
-                    }
-                }
-                HirKind::Variable(_) => {
-                    if self.var_is_sym(cur, sym) {
-                        if is_tail {
-                            continue;
-                        }
-                        return None;
-                    }
-                }
-                HirKind::Block if is_tail => {
-                    for e in &h.children {
-                        stack.push((e.node, e.role == Role::Result));
-                    }
-                    continue;
-                }
-                HirKind::If | HirKind::IfLet if is_tail => {
-                    for e in &h.children {
-                        stack.push((e.node, matches!(e.role, Role::Then | Role::Else)));
-                    }
-                    continue;
-                }
-                HirKind::LetElse if is_tail => {
-                    for e in &h.children {
-                        stack.push((e.node, matches!(e.role, Role::Body | Role::Else)));
-                    }
-                    continue;
-                }
-                HirKind::TypeAscription if is_tail => {
-                    for e in &h.children {
-                        stack.push((e.node, e.role == Role::Value));
-                    }
-                    continue;
-                }
-                HirKind::Match if is_tail => {
-                    for e in &h.children {
-                        if e.role == Role::Arm {
-                            if let Ok(val) = child(self.mir, e.node, Role::Value) {
-                                stack.push((val, true));
-                            }
-                            for ae in &self.mir.hir[e.node.index()].children {
-                                if ae.role != Role::Value {
-                                    stack.push((ae.node, false));
-                                }
-                            }
-                        } else {
-                            stack.push((e.node, false));
-                        }
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            for e in &h.children {
-                stack.push((e.node, false));
-            }
-        }
-        has_push.then_some(tail_pushes)
+        let mut linear_sets = Vec::new();
+        let mut has_mut = false;
+        let forbidden = BTreeSet::new();
+        let ok = self.js_check_linear_tail(
+            body,
+            sym,
+            param_idx,
+            tco_calls,
+            &forbidden,
+            &mut tail_pushes,
+            &mut linear_sets,
+            &mut has_mut,
+        );
+        (ok && has_mut).then_some((tail_pushes, linear_sets))
     }
 
     fn analyze_linear_fold_array_acc(
@@ -1325,7 +1748,140 @@ impl<'a> Emitter<'a> {
                 stack.push(e.node);
             }
         }
-        self.analyze_linear_tco_array_param(body, acc_sym, usize::MAX, &empty)
+        let (tail_pushes, linear_sets) =
+            self.analyze_linear_tco_array_param(body, acc_sym, usize::MAX, &empty)?;
+        linear_sets.is_empty().then_some(tail_pushes)
+    }
+
+    fn js_has_construction_checks(&self, owner: TypeId) -> bool {
+        self.plan
+            .checks
+            .keys()
+            .any(|&idx| self.mir.construction_checks[idx].owner == owner)
+    }
+
+    fn js_param_captured(&self, body: HirId, sym: SymbolId) -> bool {
+        let mut stack = vec![body];
+        while let Some(cur) = stack.pop() {
+            let h = &self.mir.hir[cur.index()];
+            if matches!(h.kind, HirKind::Closure) {
+                let mut inner = vec![cur];
+                while let Some(ic) = inner.pop() {
+                    if self.var_is_sym(ic, sym) {
+                        return true;
+                    }
+                    for e in &self.mir.hir[ic.index()].children {
+                        inner.push(e.node);
+                    }
+                }
+                continue;
+            }
+            for e in &h.children {
+                stack.push(e.node);
+            }
+        }
+        false
+    }
+
+    fn js_plain_dict_fields(&self, node: HirId) -> Option<Vec<(String, HirId)>> {
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Dict) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for e in &self.mir.hir[node.index()].children {
+            if e.role != Role::Field {
+                continue;
+            }
+            let name_node = child(self.mir, e.node, Role::Name).ok()?;
+            let HirKind::Name(name) = &self.mir.hir[name_node.index()].kind else {
+                return None;
+            };
+            let val_node = child(self.mir, e.node, Role::Value).ok()?;
+            out.push((name.clone(), val_node));
+        }
+        Some(out)
+    }
+
+    fn js_plain_tuple_items(&self, node: HirId) -> Option<Vec<HirId>> {
+        if !matches!(self.mir.hir[node.index()].kind, HirKind::Tuple) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for e in &self.mir.hir[node.index()].children {
+            if e.role == Role::Item {
+                if matches!(self.mir.hir[e.node.index()].kind, HirKind::Spread) {
+                    return None;
+                }
+                out.push(e.node);
+            }
+        }
+        Some(out)
+    }
+
+    fn js_param_updated_in_tco(&self, tco_calls: &BTreeSet<HirId>, param_idx: usize) -> bool {
+        for &cn in tco_calls {
+            let args = children_with_role(self.mir, cn, Role::Argument);
+            let Some(&arg) = args.get(param_idx) else {
+                continue;
+            };
+            if matches!(
+                self.mir.hir[arg.index()].kind,
+                HirKind::Binary(B::StructUpdate) | HirKind::Dict | HirKind::Tuple
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn js_sroa_eligible(&self, ty: TypeId) -> Option<(JsSroaKind, Vec<String>)> {
+        if self.js_has_construction_checks(ty) {
+            return None;
+        }
+        let info = self.layout.info(ty);
+        let n = info.field_types.len();
+        if n == 0 || n > 12 {
+            return None;
+        }
+        match info.kind {
+            JsTypeKind::Record if info.field_names.len() == n => {
+                Some((JsSroaKind::Record, info.field_names.clone()))
+            }
+            JsTypeKind::Tuple => {
+                Some((JsSroaKind::Tuple, (0..n).map(|i| i.to_string()).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_materialize_sroa(&mut self, sp: &JsSroaParam) -> String {
+        let out = self.fresh("sroa");
+        match sp.kind {
+            JsSroaKind::Tuple => {
+                let items: Vec<&str> = sp.fields.iter().map(|(_, v)| v.as_str()).collect();
+                self.push(format!("const {out} = [{}];", items.join(", ")));
+            }
+            JsSroaKind::Record => {
+                let has_proto = sp.fields.iter().any(|(k, _)| k == "__proto__");
+                if has_proto {
+                    self.push(format!("const {out} = {{}};"));
+                    for (k, v) in &sp.fields {
+                        let lit = serde_json::to_string(k).unwrap();
+                        self.push(format!(
+                            "Object.defineProperty({out}, {lit}, {{ value: {v}, enumerable: true, configurable: true, writable: true }});"
+                        ));
+                    }
+                } else {
+                    let entries: Vec<String> = sp
+                        .fields
+                        .iter()
+                        .map(|(k, v)| format!("{}: {v}", serde_json::to_string(k).unwrap()))
+                        .collect();
+                    self.push(format!("const {out} = {{ {} }};", entries.join(", ")));
+                }
+            }
+        }
+        out
     }
 
     fn emit_closure(&mut self, node: HirId) -> Result<String, String> {
@@ -1349,11 +1905,12 @@ impl<'a> Emitter<'a> {
         let saved_fn_target = self.pending_fn_target.take();
         let saved_tco = self.tco_ctx.take();
         let saved_linear_pushes = std::mem::take(&mut self.linear_push_targets);
+        let saved_linear_sets = std::mem::take(&mut self.linear_set_targets);
 
         let mut pnames = Vec::with_capacity(params.len());
         let mut param_syms = Vec::with_capacity(params.len());
         let mut param_tys = Vec::with_capacity(params.len());
-        for pnode in params {
+        for &pnode in &params {
             let sym = self.mir.hir_symbols[pnode.index()]
                 .ok_or("telora-js: closure parameter missing symbol")?;
             let pty = self.effective_ty(pnode)?;
@@ -1366,9 +1923,11 @@ impl<'a> Emitter<'a> {
         let use_tco = !tco_calls.is_empty();
         let tco_lbl = if use_tco {
             let mut linear_arrays = BTreeMap::new();
+            let mut sroa_params = BTreeMap::new();
+            let mut sroa_by_idx = BTreeMap::new();
             for (i, (&sym, &pty)) in param_syms.iter().zip(param_tys.iter()).enumerate() {
                 if self.mir.types[pty.index()].constructor == T::Array
-                    && let Some(tail_pushes) =
+                    && let Some((tail_pushes, linear_sets)) =
                         self.analyze_linear_tco_array_param(body, sym, i, &tco_calls)
                 {
                     let la = self.fresh("la");
@@ -1376,7 +1935,31 @@ impl<'a> Emitter<'a> {
                     for pn in tail_pushes {
                         self.linear_push_targets.insert(pn, la.clone());
                     }
+                    for sn in linear_sets {
+                        self.linear_set_targets.insert(sn);
+                    }
                     linear_arrays.insert(i, (sym, la));
+                } else if self.mir.value_adjustments[params[i].index()].is_none()
+                    && !self.js_param_captured(body, sym)
+                    && self.js_param_updated_in_tco(&tco_calls, i)
+                    && let Some((kind, names)) = self.js_sroa_eligible(pty)
+                {
+                    let mut fields = Vec::with_capacity(names.len());
+                    for (fi, fname) in names.into_iter().enumerate() {
+                        let fvar = self.fresh("sf");
+                        match kind {
+                            JsSroaKind::Record => {
+                                let lit = serde_json::to_string(&fname).unwrap();
+                                self.push(format!("let {fvar} = {}[{lit}];", pnames[i]));
+                            }
+                            JsSroaKind::Tuple => {
+                                self.push(format!("let {fvar} = {}[{fi}];", pnames[i]));
+                            }
+                        }
+                        fields.push((fname, fvar));
+                    }
+                    sroa_params.insert(sym, JsSroaParam { kind, fields });
+                    sroa_by_idx.insert(i, sym);
                 }
             }
             let lbl = self.fresh("tco");
@@ -1385,6 +1968,8 @@ impl<'a> Emitter<'a> {
             for (i, (sym, pname)) in param_syms.iter().zip(pnames.iter()).enumerate() {
                 if let Some((_, la)) = linear_arrays.get(&i) {
                     self.bindings.insert(*sym, la.clone());
+                } else if sroa_by_idx.contains_key(&i) {
+                    // Accessed directly via `tco_ctx.sroa_params`.
                 } else {
                     let snap = self.fresh("p");
                     self.push(format!("const {snap} = {pname};"));
@@ -1396,6 +1981,8 @@ impl<'a> Emitter<'a> {
                 param_vars: pnames.clone(),
                 calls: tco_calls,
                 linear_arrays,
+                sroa_params,
+                sroa_by_idx,
             });
             Some(lbl)
         } else {
@@ -1416,6 +2003,7 @@ impl<'a> Emitter<'a> {
         self.pending_fn_target = saved_fn_target;
         self.tco_ctx = saved_tco;
         self.linear_push_targets = saved_linear_pushes;
+        self.linear_set_targets = saved_linear_sets;
 
         let fn_var = self.fresh("fn");
         let params_str = pnames.join(", ");
@@ -1950,16 +2538,40 @@ impl<'a> Emitter<'a> {
     fn emit_call(&mut self, node: HirId) -> Result<String, String> {
         // Linear tail `array::push(acc, elem)` inside TCO loop or inline `fold`.
         if let Some(target_arr) = self.linear_push_targets.get(&node).cloned() {
-            let arg_nodes = children_with_role(self.mir, node, Role::Argument);
-            let elem = self.emit_expr(arg_nodes[1])?;
+            let Some((_, args)) = self.match_array_call_any(node) else {
+                return Err("telora-js: expected linear array::push call".into());
+            };
+            let elem = self.emit_expr(args[1])?;
             self.push(format!("{target_arr}.push({elem});"));
             return Ok(target_arr);
         }
-        if let Some((label, param_vars, linear_arrays)) = self
+        // Linear `array::set(xs, i, v)` inside TCO loop (mutates unique cloned backing array).
+        if self.linear_set_targets.contains(&node) {
+            let Some(("set", args)) = self.match_array_call_any(node) else {
+                return Err("telora-js: expected linear array::set call".into());
+            };
+            let sa = self.emit_expr(args[0])?;
+            let si = self.emit_expr(args[1])?;
+            let sv = self.emit_expr(args[2])?;
+            let out = self.fresh("lset");
+            self.push(format!(
+                "const {out} = (Number.isSafeInteger({si}) && {si} >= 0 && {si} < {sa}.length) ? (({sa}[{si}] = {sv}), {{ tag: \"Some\", value: {sa} }}) : {{ tag: \"None\" }};"
+            ));
+            return Ok(out);
+        }
+        if let Some((label, param_vars, linear_arrays, sroa_params, sroa_by_idx)) = self
             .tco_ctx
             .as_ref()
             .filter(|ctx| ctx.calls.contains(&node))
-            .map(|ctx| (ctx.label.clone(), ctx.param_vars.clone(), ctx.linear_arrays.clone()))
+            .map(|ctx| {
+                (
+                    ctx.label.clone(),
+                    ctx.param_vars.clone(),
+                    ctx.linear_arrays.clone(),
+                    ctx.sroa_params.clone(),
+                    ctx.sroa_by_idx.clone(),
+                )
+            })
         {
             let arg_nodes = children_with_role(self.mir, node, Role::Argument);
             enum TcoAction {
@@ -1974,7 +2586,7 @@ impl<'a> Emitter<'a> {
                         actions.push(TcoAction::Noop);
                         continue;
                     }
-                    if let Some(("push", push_args)) = self.match_array_native_call(anode)
+                    if let Some(("push", push_args)) = self.match_array_call_any(anode)
                         && push_args.len() == 2
                         && self.var_is_sym(push_args[0], *sym)
                     {
@@ -1988,6 +2600,76 @@ impl<'a> Emitter<'a> {
                     let ta = self.fresh("ta");
                     self.push(format!("const {ta} = {val};"));
                     actions.push(TcoAction::Assign(la.clone(), ta));
+                } else if let Some(sym) = sroa_by_idx.get(&i)
+                    && let Some(sp) = sroa_params.get(sym)
+                {
+                    if sp.kind == JsSroaKind::Record
+                        && matches!(
+                            self.mir.hir[anode.index()].kind,
+                            HirKind::Binary(B::StructUpdate)
+                        )
+                        && let (Ok(left), Ok(right)) = (
+                            child(self.mir, anode, Role::Left),
+                            child(self.mir, anode, Role::Right),
+                        )
+                        && self.var_is_sym(left, *sym)
+                        && self.mir.value_adjustments[anode.index()].is_none()
+                        && let Some(patches) = self.js_plain_dict_fields(right)
+                    {
+                        for (fname, fexpr) in patches {
+                            let Some((_, fvar)) = sp.fields.iter().find(|(k, _)| k == &fname)
+                            else {
+                                return Err("telora-js: SROA patch field missing".into());
+                            };
+                            let val = self.emit_expr(fexpr)?;
+                            let ta = self.fresh("ta");
+                            self.push(format!("const {ta} = {val};"));
+                            actions.push(TcoAction::Assign(fvar.clone(), ta));
+                        }
+                        continue;
+                    }
+                    if sp.kind == JsSroaKind::Record
+                        && self.mir.value_adjustments[anode.index()].is_none()
+                        && let Some(dict_fields) = self.js_plain_dict_fields(anode)
+                        && dict_fields.len() == sp.fields.len()
+                    {
+                        for (fname, fexpr) in dict_fields {
+                            let Some((_, fvar)) = sp.fields.iter().find(|(k, _)| k == &fname)
+                            else {
+                                return Err("telora-js: SROA literal field missing".into());
+                            };
+                            let val = self.emit_expr(fexpr)?;
+                            let ta = self.fresh("ta");
+                            self.push(format!("const {ta} = {val};"));
+                            actions.push(TcoAction::Assign(fvar.clone(), ta));
+                        }
+                        continue;
+                    }
+                    if sp.kind == JsSroaKind::Tuple
+                        && self.mir.value_adjustments[anode.index()].is_none()
+                        && let Some(items) = self.js_plain_tuple_items(anode)
+                        && items.len() == sp.fields.len()
+                    {
+                        for ((_, fvar), fexpr) in sp.fields.iter().zip(items) {
+                            let val = self.emit_expr(fexpr)?;
+                            let ta = self.fresh("ta");
+                            self.push(format!("const {ta} = {val};"));
+                            actions.push(TcoAction::Assign(fvar.clone(), ta));
+                        }
+                        continue;
+                    }
+                    let val = self.emit_expr(anode)?;
+                    let ta = self.fresh("ta");
+                    self.push(format!("const {ta} = {val};"));
+                    for (fi, (fname, fvar)) in sp.fields.iter().enumerate() {
+                        let rhs = match sp.kind {
+                            JsSroaKind::Record => {
+                                format!("{ta}[{}]", serde_json::to_string(fname).unwrap())
+                            }
+                            JsSroaKind::Tuple => format!("{ta}[{fi}]"),
+                        };
+                        actions.push(TcoAction::Assign(fvar.clone(), rhs));
+                    }
                 } else {
                     let val = self.emit_expr(anode)?;
                     let ta = self.fresh("ta");
@@ -2194,21 +2876,42 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_raise(&mut self, node: HirId, action: BlameAction) -> Result<String, String> {
-        let msg = self.emit_expr(child(self.mir, node, Role::Value)?)?;
+        let msg_node = child(self.mir, node, Role::Value)?;
+        let msg_ty = self.ty(msg_node)?;
+        let is_blame_obj = self.mir.types[msg_ty.index()].constructor
+            == T::Native(telora_core::mir::NativeTypeId::BLAME_ERROR);
+        let msg = self.emit_expr(msg_node)?;
+        let site_loc = self.intern_node_loc(node);
+        let subj_nodes = children_with_role(self.mir, node, Role::Subject);
+        let mut subj_exprs = Vec::with_capacity(subj_nodes.len());
+        for s_node in subj_nodes {
+            let sv = self.emit_expr(s_node)?;
+            let sl = self.intern_node_loc(s_node);
+            subj_exprs.push(format!("__subjLoc({sv}, {sl})"));
+        }
+        let extra = format!("[{}]", subj_exprs.join(", "));
         let out = self.fresh("blame");
         match action {
             BlameAction::Build => {
-                self.push(format!("const {out} = {{ __blame: {msg} }};"));
+                self.push(format!("const {out} = __blame({msg}, {site_loc}, {extra});"));
             }
             BlameAction::Warn => {
-                self.push(format!(
-                    "if (ctx && typeof ctx.onWarn === \"function\") ctx.onWarn(String({msg}?.__blame ?? {msg}));\nconst {out} = null;"
-                ));
+                if is_blame_obj {
+                    self.push(format!("const {out} = __warnBlame({msg}, {site_loc});"));
+                } else {
+                    self.push(format!("const {out} = __warn({msg}, {site_loc}, {extra});"));
+                }
             }
             BlameAction::Fail | BlameAction::Raise => {
-                self.push(format!(
-                    "__fail(String({msg}?.__blame ?? {msg}));\nconst {out} = undefined;"
-                ));
+                if is_blame_obj {
+                    self.push(format!(
+                        "__failBlame({msg}, {site_loc});\nconst {out} = undefined;"
+                    ));
+                } else {
+                    self.push(format!(
+                        "__fail({msg}, {site_loc}, {extra});\nconst {out} = undefined;"
+                    ));
+                }
             }
         }
         Ok(out)

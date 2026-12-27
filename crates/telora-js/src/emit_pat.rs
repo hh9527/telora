@@ -145,7 +145,8 @@ impl Emitter<'_> {
             self.push(format!("{res} = {bval}; break {lbl}; }} }}"));
             self.bindings = saved_bindings;
         }
-        self.push(format!("__fail(\"non-exhaustive match\"); }}"));
+        let match_loc = self.intern_node_loc(node);
+        self.push(format!("__fail(\"non-exhaustive match\", {match_loc}); }}"));
         Ok(res)
     }
 

@@ -6,6 +6,8 @@
 use std::array as array;
 use std::fmt as fmt;
 use std::lexer as lex;
+use std::meta as meta;
+use std::string as string;
 
 # Native module ID 44
 # pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, nodes_flat[5*N], pool)
@@ -15,6 +17,8 @@ native pack_parser_table: Fn(Int, Int, Array(Int), Array(Int), Array(Int), Array
 native parse_source: Fn(Bytes, Bytes, String, Int, Int) -> (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)));
 # bytes_to_hex(bytes) -> lowercase hex String (zero host imports, JSON-safe AOT export)
 native bytes_to_hex: Fn(Bytes) -> String;
+# bytes_to_telora_lit(bytes) -> single-line Telora b"..." literal (zero host imports)
+native bytes_to_telora_lit: Fn(Bytes) -> String;
 
 # ============================================================================
 # Declarative Combinator AST (integer rule/tok/mode IDs for zero-generic tables)
@@ -49,6 +53,7 @@ type Pat = enum {
     ManyUntil((Pat, Array(Int))),
     Try(Pat),
     Peek(Pat),
+    Field((Int, Pat)),
 };
 
 type RuleDef = struct { rule_id: Int, pat: Pat };
@@ -93,6 +98,7 @@ def required: Fn(Pat) -> Pat = fn(p) { Pat::Required(p) };
 def many_until: Fn(Pat, Array(Int)) -> Pat = fn(p, stop) { Pat::ManyUntil((p, stop)) };
 def try_pat: Fn(Pat) -> Pat = fn(p) { Pat::Try(p) };
 def peek: Fn(Pat) -> Pat = fn(p) { Pat::Peek(p) };
+def field: Fn(Int, Pat) -> Pat = fn(fid, p) { Pat::Field((fid, p)) };
 def prefix: Fn(Int, Int, Int) -> PrefixRule = fn(bp, op_tok, node_rule) {
     { bp: bp, op_tok: op_tok, node_rule: node_rule }
 };
@@ -150,6 +156,7 @@ def check_pat_refs: Fn(Array(RuleDef), Pat, Array(String)) -> Array(String) = fn
         Pat::ManyUntil((inner, _)) => check_pat_refs(rules, inner, errs),
         Pat::Try(inner) => check_pat_refs(rules, inner, errs),
         Pat::Peek(inner) => check_pat_refs(rules, inner, errs),
+        Pat::Field((_, inner)) => check_pat_refs(rules, inner, errs),
     }
 };
 
@@ -171,6 +178,7 @@ def first_ref_is: Fn(Pat, Int) -> Bool = fn(pat, rid) {
         Pat::ManyUntil((inner, _)) => first_ref_is(inner, rid),
         Pat::Try(inner) => first_ref_is(inner, rid),
         Pat::Peek(inner) => first_ref_is(inner, rid),
+        Pat::Field((_, inner)) => first_ref_is(inner, rid),
         _ => False,
     }
 };
@@ -323,6 +331,10 @@ def lower_pat: Fn(BuildBuf, Pat) -> (BuildBuf, Int) = fn(bb, pat) {
             let sub = lower_pat(bb, inner);
             push_node(sub.0, 16, 0, 0, sub.1, 0)
         },
+        Pat::Field((fid, inner)) => {
+            let sub = lower_pat(bb, inner);
+            push_node(sub.0, 17, 0, fid, sub.1, 0)
+        },
     }
 };
 
@@ -447,7 +459,7 @@ def compute_first_node: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo),
         } else if op == 13 || op == 14 {
             let fi = first_at(firsts, b);
             { toks: fi.toks, nullable: True, opaque: True }
-        } else if op == 15 || op == 16 {
+        } else if op == 15 || op == 16 || op == 17 {
             first_at(firsts, b)
         } else {
             # op == 12 (WithMode) or unknown: outer lexer mode may differ, never skip
@@ -754,6 +766,21 @@ def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParse
 
 def table_bytes: Fn(CompiledParser) -> Bytes = fn(cp) { cp.table };
 
+# Wrap precompiled TPX1 table bytes directly with zero compilation overhead.
+def from_table: Fn(Bytes, Int, Int, Int, Int, Array(Int)) -> CompiledParser =
+    fn(table, root_rule, error_rule, rule_count, tok_count, trivia_flags) {
+        {
+            table: table,
+            root_rule: root_rule,
+            error_rule: error_rule,
+            rule_count: rule_count,
+            tok_count: tok_count,
+            node_count: 0,
+            pool_len: 0,
+            trivia_flags: trivia_flags,
+        }
+    };
+
 def parse_with_lexer: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> ParseOutput =
     fn(lx, cp, src) {
         let out = parse_source(lx.table, cp.table, src, 0, lx.error_kind_id);
@@ -843,6 +870,7 @@ type CstNode = struct {
     start: Int,
     end: Int,
     children: Array(CstChild),
+    child_fields: Array(Int),
 };
 
 type CstChild = enum {
@@ -857,6 +885,8 @@ type CstTree = struct {
     reprs: Array(lex::TokenRepr),
     trivia_flags: Array(Int),
     errors: Array((Int, Int, Int)),
+    error_node: Int,
+    error_token: Int,
 };
 
 # Native module ID 44: build CstNode tree & CstToken array directly with zero intermediate tuple boxing
@@ -864,7 +894,37 @@ native parse_cst_native: Fn(Bytes, Bytes, String, Int, Int) -> (CstNode, Array(C
 
 type BuildStack = enum {
     Empty,
-    Frame((Int, Int, Array(CstChild), BuildStack)),
+    Frame((Int, Int, Array(CstChild), Array(Int), Bool, Int, BuildStack)),
+};
+
+def find_active_field: Fn(Array((Int, Int)), Int) -> Int = fn(fstack, depth) {
+    array::fold(fstack, 0, fn(acc, pair) {
+        if pair.0 == depth { pair.1 } else { acc }
+    })
+};
+
+def remove_top_field_at: Fn(Array((Int, Int)), Int, Int, Array((Int, Int))) -> Array((Int, Int)) =
+    fn(fstack, depth, i, acc) {
+        if i < 0 {
+            fstack
+        } else {
+            match array::get(fstack, i) {
+                Some(pair) => if pair.0 == depth {
+                    let prefix = array::slice(fstack, 0, i);
+                    array::fold(acc, prefix, fn(a, x) { array::push(a, x) })
+                } else {
+                    remove_top_field_at(fstack, depth, i - 1, array::concat([[pair], acc]))
+                },
+                None => remove_top_field_at(fstack, depth, i - 1, acc),
+            }
+        }
+    };
+
+def build_stack_depth: Fn(BuildStack, Int) -> Int = fn(stack, acc) {
+    match stack {
+        BuildStack::Empty => acc,
+        BuildStack::Frame((_, _, _, _, _, _, parent)) => build_stack_depth(parent, acc + 1),
+    }
 };
 
 def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree =
@@ -889,18 +949,28 @@ def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree
         let cst_tokens = built_toks.0;
         let ev_state = array::fold(
             out.events,
-            (BuildStack::Empty, [].ty!(Array(CstNode)), 0),
+            (BuildStack::Empty, [].ty!(Array(CstNode)), 0, [].ty!(Array((Int, Int)))),
             fn(acc, ev) {
                 let stack = acc.0;
                 let roots = acc.1;
                 let cur_off = acc.2;
+                let fstack = acc.3;
                 if ev.0 == 0 {
-                    let ns = BuildStack::Frame((ev.1, cur_off, [].ty!(Array(CstChild)), stack));
-                    (ns, roots, cur_off)
+                    let depth = build_stack_depth(stack, 0);
+                    let my_fid = find_active_field(fstack, depth);
+                    let ns = BuildStack::Frame((ev.1, cur_off, [].ty!(Array(CstChild)), [].ty!(Array(Int)), False, my_fid, stack));
+                    (ns, roots, cur_off, fstack)
+                } else if ev.0 == 4 {
+                    let depth = build_stack_depth(stack, 0);
+                    (stack, roots, cur_off, array::push(fstack, (depth, ev.1)))
+                } else if ev.0 == 5 {
+                    let depth = build_stack_depth(stack, 0);
+                    let fstack2 = remove_top_field_at(fstack, depth, array::length(fstack) - 1, [].ty!(Array((Int, Int))));
+                    (stack, roots, cur_off, fstack2)
                 } else if ev.0 == 1 {
                     match stack {
-                        BuildStack::Empty => (stack, roots, cur_off),
-                        BuildStack::Frame((nk, start_off, children, parent)) => {
+                        BuildStack::Empty => (stack, roots, cur_off, fstack),
+                        BuildStack::Frame((nk, start_off, children, cfields, has_f, my_fid, parent)) => {
                             let s = match array::get(children, 0) {
                                 Some(ch0) => match ch0 {
                                     CstChild::Node(n0) => n0.start,
@@ -926,27 +996,51 @@ def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree
                             } else {
                                 cur_off
                             };
-                            let nd: CstNode = { kind: nk, start: s, end: e, children: children };
+                            let final_cf = if has_f { cfields } else { [].ty!(Array(Int)) };
+                            let nd: CstNode = { kind: nk, start: s, end: e, children: children, child_fields: final_cf };
                             match parent {
-                                BuildStack::Empty => (BuildStack::Empty, array::push(roots, nd), cur_off),
-                                BuildStack::Frame((pk, ps, pchildren, pparent)) => {
-                                    let ns = BuildStack::Frame((pk, ps, array::push(pchildren, CstChild::Node(nd)), pparent));
-                                    (ns, roots, cur_off)
+                                BuildStack::Empty => (BuildStack::Empty, array::push(roots, nd), cur_off, fstack),
+                                BuildStack::Frame((pk, ps, pchildren, pcfields, phf, pmyf, pparent)) => {
+                                    let ns = BuildStack::Frame((
+                                        pk, ps,
+                                        array::push(pchildren, CstChild::Node(nd)),
+                                        array::push(pcfields, my_fid),
+                                        phf || my_fid != 0,
+                                        pmyf,
+                                        pparent,
+                                    ));
+                                    (ns, roots, cur_off, fstack)
                                 },
                             }
                         },
                     }
                 } else {
                     let tidx = ev.1;
-                    let next_off = match array::get(cst_tokens, tidx) {
-                        Some(tk) => tk.end,
-                        None => cur_off,
+                    let tok_info = match array::get(cst_tokens, tidx) {
+                        Some(tk) => {
+                            let is_tr = match array::get(cp.trivia_flags, tk.kind) {
+                                Some(v) => v != 0,
+                                None => False,
+                            };
+                            (tk.end, is_tr)
+                        },
+                        None => (cur_off, False),
                     };
+                    let next_off = tok_info.0;
+                    let depth = build_stack_depth(stack, 0);
+                    let tfid = if tok_info.1 { 0 } else { find_active_field(fstack, depth) };
                     match stack {
-                        BuildStack::Empty => (stack, roots, next_off),
-                        BuildStack::Frame((pk, ps, pchildren, pparent)) => {
-                            let ns = BuildStack::Frame((pk, ps, array::push(pchildren, CstChild::Token(tidx)), pparent));
-                            (ns, roots, next_off)
+                        BuildStack::Empty => (stack, roots, next_off, fstack),
+                        BuildStack::Frame((pk, ps, pchildren, pcfields, phf, pmyf, pparent)) => {
+                            let ns = BuildStack::Frame((
+                                pk, ps,
+                                array::push(pchildren, CstChild::Token(tidx)),
+                                array::push(pcfields, tfid),
+                                phf || tfid != 0,
+                                pmyf,
+                                pparent,
+                            ));
+                            (ns, roots, next_off, fstack)
                         },
                     }
                 }
@@ -954,7 +1048,7 @@ def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree
         );
         let root = match array::get(ev_state.1, 0) {
             Some(r) => r,
-            None => { kind: cp.root_rule, start: 0, end: 0, children: [].ty!(Array(CstChild)) },
+            None => { kind: cp.root_rule, start: 0, end: 0, children: [].ty!(Array(CstChild)), child_fields: [].ty!(Array(Int)) },
         };
         {
             root: root,
@@ -963,6 +1057,8 @@ def build_tree: for(K) Fn(lex::Lexer(K), CompiledParser, ParseOutput) -> CstTree
             reprs: lx.reprs,
             trivia_flags: cp.trivia_flags,
             errors: out.errors,
+            error_node: cp.error_rule,
+            error_token: lx.error_kind_id,
         }
     };
 
@@ -976,6 +1072,8 @@ def parse_tree: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> CstTree =
             reprs: lx.reprs,
             trivia_flags: cp.trivia_flags,
             errors: out.3,
+            error_node: cp.error_rule,
+            error_token: lx.error_kind_id,
         }
     };
 
@@ -1037,6 +1135,229 @@ def write_node_text_loop: Fn(CstTree, Array(CstChild), Int, Int, fmt::Fmt) -> fm
 
 def node_text: Fn(CstTree, CstNode) -> String = fn(tree, nd) {
     fmt::render(write_node_text_loop(tree, nd.children, 0, array::length(nd.children), fmt::empty()))
+};
+
+def write_non_trivia_text_loop: Fn(CstTree, Array(CstChild), Int, Int, fmt::Fmt) -> fmt::Fmt =
+    fn(tree, children, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                        Some(tk) => if is_trivia_kind(tree, tk.kind) {
+                            acc
+                        } else {
+                            fmt::write_str(acc, lex::reconstruct_token(tree.reprs, tree.dynamic_texts, tk.kind, tk.end - tk.start, tk.dyn_idx))
+                        },
+                        None => acc,
+                    },
+                    CstChild::Node(sub) => write_non_trivia_text_loop(tree, sub.children, 0, array::length(sub.children), acc),
+                },
+                None => acc,
+            };
+            write_non_trivia_text_loop(tree, children, i + 1, n, next_acc)
+        }
+    };
+
+def non_trivia_text: Fn(CstTree, CstNode) -> String = fn(tree, nd) {
+    fmt::render(write_non_trivia_text_loop(tree, nd.children, 0, array::length(nd.children), fmt::empty()))
+};
+
+def single_child_node_opt: Fn(CstNode) -> Option(CstNode) = fn(nd) {
+    let kids = child_nodes(nd);
+    if array::length(kids) == 1 {
+        array::get(kids, 0)
+    } else {
+        None
+    }
+};
+
+def unwrap_kinds: Fn(CstNode, Array(Int)) -> CstNode = fn(nd, kind_ids) {
+    if array::any(kind_ids, fn(k) { k == nd.kind }) {
+        match single_child_node_opt(nd) {
+            Some(sub) => unwrap_kinds(sub, kind_ids),
+            None => nd,
+        }
+    } else {
+        nd
+    }
+};
+
+def child_field_id: Fn(CstNode, Int) -> Int = fn(nd, idx) {
+    if array::length(nd.child_fields) == 0 || idx < 0 || idx >= array::length(nd.children) {
+        0
+    } else {
+        match array::get(nd.child_fields, idx) {
+            Some(fid) => fid,
+            None => 0,
+        }
+    }
+};
+
+def child_by_field_loop: Fn(CstNode, Int, Int, Int) -> Option(CstNode) =
+    fn(nd, fid, i, n) {
+        if i >= n {
+            None
+        } else if child_field_id(nd, i) == fid {
+            match array::get(nd.children, i) {
+                Some(CstChild::Node(sub)) => Some(sub),
+                _ => child_by_field_loop(nd, fid, i + 1, n),
+            }
+        } else {
+            child_by_field_loop(nd, fid, i + 1, n)
+        }
+    };
+
+def child_by_field: Fn(CstNode, Int) -> Option(CstNode) = fn(nd, fid) {
+    if fid <= 0 || array::length(nd.child_fields) == 0 {
+        None
+    } else {
+        child_by_field_loop(nd, fid, 0, array::length(nd.children))
+    }
+};
+
+def children_by_field_loop: Fn(CstNode, Int, Int, Int, Array(CstNode)) -> Array(CstNode) =
+    fn(nd, fid, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = if child_field_id(nd, i) == fid {
+                match array::get(nd.children, i) {
+                    Some(CstChild::Node(sub)) => array::push(acc, sub),
+                    _ => acc,
+                }
+            } else {
+                acc
+            };
+            children_by_field_loop(nd, fid, i + 1, n, next_acc)
+        }
+    };
+
+def children_by_field: Fn(CstNode, Int) -> Array(CstNode) = fn(nd, fid) {
+    if fid <= 0 || array::length(nd.child_fields) == 0 {
+        [].ty!(Array(CstNode))
+    } else {
+        children_by_field_loop(nd, fid, 0, array::length(nd.children), [].ty!(Array(CstNode)))
+    }
+};
+
+def token_by_field_loop: Fn(CstNode, Int, Int, Int) -> Option(Int) =
+    fn(nd, fid, i, n) {
+        if i >= n {
+            None
+        } else if child_field_id(nd, i) == fid {
+            match array::get(nd.children, i) {
+                Some(CstChild::Token(tidx)) => Some(tidx),
+                _ => token_by_field_loop(nd, fid, i + 1, n),
+            }
+        } else {
+            token_by_field_loop(nd, fid, i + 1, n)
+        }
+    };
+
+def token_by_field: Fn(CstNode, Int) -> Option(Int) = fn(nd, fid) {
+    if fid <= 0 || array::length(nd.child_fields) == 0 {
+        None
+    } else {
+        token_by_field_loop(nd, fid, 0, array::length(nd.children))
+    }
+};
+
+def tokens_by_field_loop: Fn(CstNode, Int, Int, Int, Array(Int)) -> Array(Int) =
+    fn(nd, fid, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = if child_field_id(nd, i) == fid {
+                match array::get(nd.children, i) {
+                    Some(CstChild::Token(tidx)) => array::push(acc, tidx),
+                    _ => acc,
+                }
+            } else {
+                acc
+            };
+            tokens_by_field_loop(nd, fid, i + 1, n, next_acc)
+        }
+    };
+
+def tokens_by_field: Fn(CstNode, Int) -> Array(Int) = fn(nd, fid) {
+    if fid <= 0 || array::length(nd.child_fields) == 0 {
+        [].ty!(Array(Int))
+    } else {
+        tokens_by_field_loop(nd, fid, 0, array::length(nd.children), [].ty!(Array(Int)))
+    }
+};
+
+def token_text_by_field: Fn(CstTree, CstNode, Int) -> Option(String) = fn(tree, nd, fid) {
+    match token_by_field(nd, fid) {
+        Some(tidx) => Some(token_text(tree, tidx)),
+        None => None,
+    }
+};
+
+def first_non_trivia_direct_token_loop: Fn(CstTree, Array(CstChild), Int, Int) -> Option(Int) =
+    fn(tree, children, i, n) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(CstChild::Token(tidx)) => match array::get(tree.tokens, tidx) {
+                    Some(tk) => if is_trivia_kind(tree, tk.kind) {
+                        first_non_trivia_direct_token_loop(tree, children, i + 1, n)
+                    } else {
+                        Some(tidx)
+                    },
+                    None => first_non_trivia_direct_token_loop(tree, children, i + 1, n),
+                },
+                _ => first_non_trivia_direct_token_loop(tree, children, i + 1, n),
+            }
+        }
+    };
+
+def first_non_trivia_token: Fn(CstTree, CstNode) -> Option(Int) = fn(tree, nd) {
+    first_non_trivia_direct_token_loop(tree, nd.children, 0, array::length(nd.children))
+};
+
+def first_non_trivia_token_text: Fn(CstTree, CstNode) -> Option(String) = fn(tree, nd) {
+    match first_non_trivia_token(tree, nd) {
+        Some(tidx) => Some(token_text(tree, tidx)),
+        None => None,
+    }
+};
+
+def node_has_error_subtree: Fn(CstTree, CstNode) -> Bool = fn(tree, nd) {
+    if nd.kind == tree.error_node {
+        True
+    } else {
+        array::any(nd.children, fn(ch) {
+            match ch {
+                CstChild::Node(sub) => node_has_error_subtree(tree, sub),
+                CstChild::Token(tidx) => match array::get(tree.tokens, tidx) {
+                    Some(tk) => tk.kind == tree.error_token,
+                    None => False,
+                },
+            }
+        })
+    }
+};
+
+def node_has_error: Fn(CstTree, CstNode) -> Bool = fn(tree, nd) {
+    if node_has_error_subtree(tree, nd) {
+        True
+    } else {
+        let ns = nd.start;
+        let ne = nd.end;
+        let end_off = tree.root.end;
+        array::any(tree.errors, fn(err) {
+            let es = error_token_span(tree, err.0, err.2, end_off).0;
+            (ns <= es && es < ne) || (ns == ne && es == ns)
+        })
+    }
+};
+
+def clean_children: Fn(CstTree) -> Array(SyntaxNode) = fn(tree) {
+    array::filter(tree.root_view().children(), fn(sn) { !node_has_error(tree, sn.node) })
 };
 
 def first_non_trivia_tok_loop: Fn(CstTree, Array(CstChild), Int, Int) -> Option(Int) =
@@ -1393,6 +1714,7 @@ type NamedPat = enum {
     ManyUntil((NamedPat, Array(String))),
     Try(NamedPat),
     Peek(NamedPat),
+    Field((String, NamedPat)),
 };
 
 type NamedRuleDef = struct { name: String, pat: NamedPat };
@@ -1420,17 +1742,55 @@ type AutoGrammarSpec = struct {
     parser_rules: Array(NamedRuleDef),
 };
 
+type ChildSlot = struct {
+    name: String,
+    is_token: Bool,
+    repeated: Bool,
+};
+
+type FieldSlot = struct {
+    label: String,
+    field_id: Int,
+    target_name: String,
+    is_token: Bool,
+    repeated: Bool,
+};
+
+type RuleShape = struct {
+    name: String,
+    slots: Array(ChildSlot),
+    field_slots: Array(FieldSlot),
+    pratt_role: Int,
+};
+
+type PrecompiledGrammarSpec = struct {
+    name: String,
+    modes: Array(String),
+    tokens: Array(String),
+    nodes: Array(String),
+    fields: Array(String),
+    trivia_tokens: Array(String),
+    root_node: String,
+    error_node: String,
+    error_token: String,
+    reprs: Array(lex::TokenRepr),
+    tlx2_table: Bytes,
+    tpx1_table: Bytes,
+};
+
 type CompiledGrammar = struct {
     name: String,
     modes: Array(String),
     tokens: Array(String),
     nodes: Array(String),
+    fields: Array(String),
     trivia_tokens: Array(String),
     root_node: String,
     error_node: String,
     error_token: String,
     lexer: lex::Lexer(Int),
     parser: CompiledParser,
+    rule_shapes: Array(RuleShape),
 };
 
 # Named action constructors
@@ -1497,6 +1857,7 @@ def n_required: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Required(p) };
 def n_many_until: Fn(NamedPat, Array(String)) -> NamedPat = fn(p, stop) { NamedPat::ManyUntil((p, stop)) };
 def n_try: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Try(p) };
 def n_peek: Fn(NamedPat) -> NamedPat = fn(p) { NamedPat::Peek(p) };
+def n_field: Fn(String, NamedPat) -> NamedPat = fn(label, p) { NamedPat::Field((label, p)) };
 def n_prefix: Fn(Int, String, String) -> NamedPrefixRule = fn(bp, op_tok, node_name) {
     { bp: bp, op_tok: op_tok, node_name: node_name }
 };
@@ -1526,6 +1887,7 @@ impl NamedPat {
     pub def req: Fn(Self) -> Self = fn(p) { n_required(p) };
     pub def try: Fn(Self) -> Self = fn(p) { n_try(p) };
     pub def peek: Fn(Self) -> Self = fn(p) { n_peek(p) };
+    pub def field: Fn(Self, String) -> Self = fn(p, label) { n_field(label, p) };
     pub def node: Fn(Self, String) -> Self = fn(p, name) { n_node(name, p) };
     pub def in_mode: Fn(Self, String) -> Self = fn(p, mode) { n_with_mode(mode, p) };
     pub def recover: Fn(Self, Array(String)) -> Self = fn(p, sync) { n_recover_until(p, sync) };
@@ -1571,29 +1933,29 @@ def lower_named_action: Fn(Array(String), Array(String), NamedAction) -> lex::Ac
         }
     };
 
-def lower_named_pat: Fn(Array(String), Array(String), Array(String), NamedPat) -> Pat =
-    fn(modes, tokens, nodes, np) {
+def lower_named_pat: Fn(Array(String), Array(String), Array(String), Array(String), NamedPat) -> Pat =
+    fn(modes, tokens, nodes, fields, np) {
         match np {
             NamedPat::Tok(t) => tok(require_name_idx("token", tokens, t)),
             NamedPat::Expect(t) => expect(require_name_idx("token", tokens, t)),
             NamedPat::Ref(r) => ref(require_name_idx("node", nodes, r)),
-            NamedPat::Node((r, inner)) => node(require_name_idx("node", nodes, r), lower_named_pat(modes, tokens, nodes, inner)),
-            NamedPat::Seq(ps) => seq(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, p) })),
-            NamedPat::Choice(ps) => choice(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, p) })),
-            NamedPat::Opt(inner) => opt(lower_named_pat(modes, tokens, nodes, inner)),
-            NamedPat::Many(inner) => many(lower_named_pat(modes, tokens, nodes, inner)),
+            NamedPat::Node((r, inner)) => node(require_name_idx("node", nodes, r), lower_named_pat(modes, tokens, nodes, fields, inner)),
+            NamedPat::Seq(ps) => seq(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, fields, p) })),
+            NamedPat::Choice(ps) => choice(array::map(ps, fn(p) { lower_named_pat(modes, tokens, nodes, fields, p) })),
+            NamedPat::Opt(inner) => opt(lower_named_pat(modes, tokens, nodes, fields, inner)),
+            NamedPat::Many(inner) => many(lower_named_pat(modes, tokens, nodes, fields, inner)),
             NamedPat::SepBy((elem, sep, allow_trailing)) => sep_by(
-                lower_named_pat(modes, tokens, nodes, elem),
+                lower_named_pat(modes, tokens, nodes, fields, elem),
                 require_name_idx("token", tokens, sep),
                 allow_trailing,
             ),
             NamedPat::Delimited((open, inner, close)) => delimited(
                 require_name_idx("token", tokens, open),
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
                 require_name_idx("token", tokens, close),
             ),
             NamedPat::Pratt(spec) => pratt({
-                atom: lower_named_pat(modes, tokens, nodes, spec.atom),
+                atom: lower_named_pat(modes, tokens, nodes, fields, spec.atom),
                 prefix: array::map(spec.prefix, fn(pr) {
                     prefix(pr.bp, require_name_idx("token", tokens, pr.op_tok), require_name_idx("node", nodes, pr.node_name))
                 }),
@@ -1606,29 +1968,33 @@ def lower_named_pat: Fn(Array(String), Array(String), Array(String), NamedPat) -
                     }
                 }),
                 postfix: array::map(spec.postfix, fn(pf) {
-                    postfix(pf.bp, lower_named_pat(modes, tokens, nodes, pf.pat), require_name_idx("node", nodes, pf.node_name))
+                    postfix(pf.bp, lower_named_pat(modes, tokens, nodes, fields, pf.pat), require_name_idx("node", nodes, pf.node_name))
                 }),
             }),
             NamedPat::RecoverUntil((inner, sync)) => recover_until(
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
                 array::map(sync, fn(t) { require_name_idx("token", tokens, t) }),
             ),
             NamedPat::WithMode((m, inner)) => with_mode(
                 require_name_idx("mode", modes, m),
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
             ),
             NamedPat::Required(inner) => required(
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
             ),
             NamedPat::ManyUntil((inner, stop)) => many_until(
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
                 array::map(stop, fn(t) { require_name_idx("token", tokens, t) }),
             ),
             NamedPat::Try(inner) => try_pat(
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
             ),
             NamedPat::Peek(inner) => peek(
-                lower_named_pat(modes, tokens, nodes, inner),
+                lower_named_pat(modes, tokens, nodes, fields, inner),
+            ),
+            NamedPat::Field((label, inner)) => field(
+                require_name_idx("field", fields, label) + 1,
+                lower_named_pat(modes, tokens, nodes, fields, inner),
             ),
         }
     };
@@ -1663,6 +2029,7 @@ def collect_modes_from_pat: Fn(NamedPat, Array(String)) -> Array(String) = fn(np
         NamedPat::ManyUntil((inner, _)) => collect_modes_from_pat(inner, acc),
         NamedPat::Try(inner) => collect_modes_from_pat(inner, acc),
         NamedPat::Peek(inner) => collect_modes_from_pat(inner, acc),
+        NamedPat::Field((_, inner)) => collect_modes_from_pat(inner, acc),
     }
 };
 
@@ -1718,7 +2085,40 @@ def collect_nodes_from_pat: Fn(NamedPat, Array(String)) -> Array(String) = fn(np
         NamedPat::ManyUntil((inner, _)) => collect_nodes_from_pat(inner, acc),
         NamedPat::Try(inner) => collect_nodes_from_pat(inner, acc),
         NamedPat::Peek(inner) => collect_nodes_from_pat(inner, acc),
+        NamedPat::Field((_, inner)) => collect_nodes_from_pat(inner, acc),
     }
+};
+
+def collect_fields_from_pat: Fn(NamedPat, Array(String)) -> Array(String) = fn(np, acc) {
+    match np {
+        NamedPat::Tok(_) => acc,
+        NamedPat::Expect(_) => acc,
+        NamedPat::Ref(_) => acc,
+        NamedPat::Node((_, inner)) => collect_fields_from_pat(inner, acc),
+        NamedPat::Seq(ps) => array::fold(ps, acc, fn(a, p) { collect_fields_from_pat(p, a) }),
+        NamedPat::Choice(ps) => array::fold(ps, acc, fn(a, p) { collect_fields_from_pat(p, a) }),
+        NamedPat::Opt(inner) => collect_fields_from_pat(inner, acc),
+        NamedPat::Many(inner) => collect_fields_from_pat(inner, acc),
+        NamedPat::SepBy((elem, _, _)) => collect_fields_from_pat(elem, acc),
+        NamedPat::Delimited((_, inner, _)) => collect_fields_from_pat(inner, acc),
+        NamedPat::Pratt(spec) => {
+            let a1 = collect_fields_from_pat(spec.atom, acc);
+            array::fold(spec.postfix, a1, fn(a, pf) { collect_fields_from_pat(pf.pat, a) })
+        },
+        NamedPat::RecoverUntil((inner, _)) => collect_fields_from_pat(inner, acc),
+        NamedPat::WithMode((_, inner)) => collect_fields_from_pat(inner, acc),
+        NamedPat::Required(inner) => collect_fields_from_pat(inner, acc),
+        NamedPat::ManyUntil((inner, _)) => collect_fields_from_pat(inner, acc),
+        NamedPat::Try(inner) => collect_fields_from_pat(inner, acc),
+        NamedPat::Peek(inner) => collect_fields_from_pat(inner, acc),
+        NamedPat::Field((label, inner)) => collect_fields_from_pat(inner, push_unique_str(acc, label)),
+    }
+};
+
+def collect_fields: Fn(Array(NamedRuleDef)) -> Array(String) = fn(parser_rules) {
+    array::fold(parser_rules, [].ty!(Array(String)), fn(acc, rd) {
+        collect_fields_from_pat(rd.pat, acc)
+    })
 };
 
 def collect_nodes: Fn(String, String, Array(NamedRuleDef)) -> Array(String) = fn(root_node, error_node, parser_rules) {
@@ -1727,6 +2127,261 @@ def collect_nodes: Fn(String, String, Array(NamedRuleDef)) -> Array(String) = fn
         collect_nodes_from_pat(rd.pat, push_unique_str(acc, rd.name))
     })
 };
+
+def upsert_slot: Fn(Array(ChildSlot), String, Bool, Bool) -> Array(ChildSlot) =
+    fn(slots, name, is_token, in_rep) {
+        let found = array::any(slots, fn(s) { s.name == name && s.is_token == is_token });
+        if found {
+            array::map(slots, fn(s) {
+                if s.name == name && s.is_token == is_token {
+                    s <~ { repeated: True }
+                } else {
+                    s
+                }
+            })
+        } else {
+            array::push(slots, { name: name, is_token: is_token, repeated: in_rep })
+        }
+    };
+
+def merge_branch_slots: Fn(Array(ChildSlot), Array(ChildSlot)) -> Array(ChildSlot) =
+    fn(base, branch) {
+        array::fold(branch, base, fn(acc, bs) {
+            let found = array::any(acc, fn(s) { s.name == bs.name && s.is_token == bs.is_token });
+            if found {
+                array::map(acc, fn(s) {
+                    if s.name == bs.name && s.is_token == bs.is_token {
+                        s <~ { repeated: s.repeated || bs.repeated }
+                    } else {
+                        s
+                    }
+                })
+            } else {
+                array::push(acc, bs)
+            }
+        })
+    };
+
+def upsert_field_slot: Fn(Array(FieldSlot), FieldSlot) -> Array(FieldSlot) =
+    fn(fslots, nf) {
+        let found = array::any(fslots, fn(s) { s.label == nf.label });
+        if found {
+            array::map(fslots, fn(s) {
+                if s.label == nf.label {
+                    let same_kind = s.is_token == nf.is_token;
+                    let tgt = if same_kind && s.target_name == nf.target_name { s.target_name } else { "" };
+                    {
+                        label: s.label,
+                        field_id: s.field_id,
+                        target_name: tgt,
+                        is_token: same_kind && s.is_token,
+                        repeated: True,
+                    }
+                } else {
+                    s
+                }
+            })
+        } else {
+            array::push(fslots, nf)
+        }
+    };
+
+def merge_field_slots: Fn(Array(FieldSlot), Array(FieldSlot)) -> Array(FieldSlot) =
+    fn(base, branch) {
+        array::fold(branch, base, fn(acc, bs) {
+            let found = array::any(acc, fn(s) { s.label == bs.label });
+            if found {
+                array::map(acc, fn(s) {
+                    if s.label == bs.label {
+                        let same_kind = s.is_token == bs.is_token;
+                        let tgt = if same_kind && s.target_name == bs.target_name { s.target_name } else { "" };
+                        {
+                            label: s.label,
+                            field_id: s.field_id,
+                            target_name: tgt,
+                            is_token: same_kind && s.is_token,
+                            repeated: s.repeated || bs.repeated,
+                        }
+                    } else {
+                        s
+                    }
+                })
+            } else {
+                array::push(acc, bs)
+            }
+        })
+    };
+
+def extract_field_target: Fn(NamedPat) -> (String, Bool) = fn(np) {
+    match np {
+        NamedPat::Tok(t) => (t, True),
+        NamedPat::Expect(t) => (t, True),
+        NamedPat::Ref(r) => (r, False),
+        NamedPat::Node((nm, _)) => (nm, False),
+        NamedPat::Opt(inner) => extract_field_target(inner),
+        NamedPat::Many(inner) => extract_field_target(inner),
+        NamedPat::SepBy((elem, _, _)) => extract_field_target(elem),
+        NamedPat::RecoverUntil((inner, _)) => extract_field_target(inner),
+        NamedPat::WithMode((_, inner)) => extract_field_target(inner),
+        NamedPat::Required(inner) => extract_field_target(inner),
+        NamedPat::ManyUntil((inner, _)) => extract_field_target(inner),
+        NamedPat::Try(inner) => extract_field_target(inner),
+        NamedPat::Peek(inner) => extract_field_target(inner),
+        NamedPat::Field((_, inner)) => extract_field_target(inner),
+        _ => ("", False),
+    }
+};
+
+def field_inner_repeated: Fn(NamedPat) -> Bool = fn(np) {
+    match np {
+        NamedPat::Many(_) => True,
+        NamedPat::ManyUntil(_) => True,
+        NamedPat::SepBy(_) => True,
+        NamedPat::Opt(inner) => field_inner_repeated(inner),
+        NamedPat::RecoverUntil((inner, _)) => field_inner_repeated(inner),
+        NamedPat::WithMode((_, inner)) => field_inner_repeated(inner),
+        NamedPat::Required(inner) => field_inner_repeated(inner),
+        NamedPat::Try(inner) => field_inner_repeated(inner),
+        NamedPat::Peek(inner) => field_inner_repeated(inner),
+        NamedPat::Field((_, inner)) => field_inner_repeated(inner),
+        _ => False,
+    }
+};
+
+def upsert_rule_shape_full: Fn(Array(RuleShape), String, Array(ChildSlot), Array(FieldSlot), Int) -> Array(RuleShape) =
+    fn(shapes, name, slots, fslots, pratt_role) {
+        let found = array::any(shapes, fn(rs) { rs.name == name });
+        if found {
+            array::map(shapes, fn(rs) {
+                if rs.name == name {
+                    {
+                        name: rs.name,
+                        slots: merge_branch_slots(rs.slots, slots),
+                        field_slots: merge_field_slots(rs.field_slots, fslots),
+                        pratt_role: if rs.pratt_role != 0 { rs.pratt_role } else { pratt_role },
+                    }
+                } else {
+                    rs
+                }
+            })
+        } else {
+            array::push(shapes, { name: name, slots: slots, field_slots: fslots, pratt_role: pratt_role })
+        }
+    };
+
+def is_trivia_name: Fn(Array(String), String) -> Bool = fn(trivia, nm) {
+    array::any(trivia, fn(t) { t == nm })
+};
+
+def extract_pat_slots: Fn(Array(String), Array(String), String, NamedPat, Bool, Array(ChildSlot), Array(FieldSlot), Array(RuleShape)) -> (Array(ChildSlot), Array(FieldSlot), Array(RuleShape)) =
+    fn(trivia, fields, parent_name, np, in_rep, slots, fslots, shapes) {
+        match np {
+            NamedPat::Tok(t) =>
+                if is_trivia_name(trivia, t) { (slots, fslots, shapes) } else { (upsert_slot(slots, t, True, in_rep), fslots, shapes) },
+            NamedPat::Expect(t) =>
+                if is_trivia_name(trivia, t) { (slots, fslots, shapes) } else { (upsert_slot(slots, t, True, in_rep), fslots, shapes) },
+            NamedPat::Ref(r) => (upsert_slot(slots, r, False, in_rep), fslots, shapes),
+            NamedPat::Node((nm, inner)) => {
+                let res = extract_pat_slots(trivia, fields, nm, inner, False, [].ty!(Array(ChildSlot)), [].ty!(Array(FieldSlot)), shapes);
+                let shapes2 = upsert_rule_shape_full(res.2, nm, res.0, res.1, 0);
+                (upsert_slot(slots, nm, False, in_rep), fslots, shapes2)
+            },
+            NamedPat::Seq(ps) =>
+                array::fold(ps, (slots, fslots, shapes), fn(acc, p) {
+                    extract_pat_slots(trivia, fields, parent_name, p, in_rep, acc.0, acc.1, acc.2)
+                }),
+            NamedPat::Choice(ps) => {
+                let bres = array::fold(ps, ([].ty!(Array(ChildSlot)), [].ty!(Array(FieldSlot)), shapes), fn(acc, p) {
+                    let sr = extract_pat_slots(trivia, fields, parent_name, p, in_rep, [].ty!(Array(ChildSlot)), [].ty!(Array(FieldSlot)), acc.2);
+                    (merge_branch_slots(acc.0, sr.0), merge_field_slots(acc.1, sr.1), sr.2)
+                });
+                let merged = array::fold(bres.0, slots, fn(acc, bs) {
+                    let exists = array::any(acc, fn(s) { s.name == bs.name && s.is_token == bs.is_token });
+                    if exists {
+                        array::map(acc, fn(s) {
+                            if s.name == bs.name && s.is_token == bs.is_token {
+                                s <~ { repeated: True }
+                            } else {
+                                s
+                            }
+                        })
+                    } else {
+                        array::push(acc, bs)
+                    }
+                });
+                let merged_f = array::fold(bres.1, fslots, fn(acc, bfs) { upsert_field_slot(acc, bfs) });
+                (merged, merged_f, bres.2)
+            },
+            NamedPat::Opt(inner) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::Many(inner) => extract_pat_slots(trivia, fields, parent_name, inner, True, slots, fslots, shapes),
+            NamedPat::SepBy((elem, sep, _)) => {
+                let r1 = extract_pat_slots(trivia, fields, parent_name, elem, True, slots, fslots, shapes);
+                let s2 = if is_trivia_name(trivia, sep) { r1.0 } else { upsert_slot(r1.0, sep, True, True) };
+                (s2, r1.1, r1.2)
+            },
+            NamedPat::Delimited((open, inner, close)) => {
+                let s1 = if is_trivia_name(trivia, open) { slots } else { upsert_slot(slots, open, True, in_rep) };
+                let r1 = extract_pat_slots(trivia, fields, parent_name, inner, in_rep, s1, fslots, shapes);
+                let s2 = if is_trivia_name(trivia, close) { r1.0 } else { upsert_slot(r1.0, close, True, in_rep) };
+                (s2, r1.1, r1.2)
+            },
+            NamedPat::Pratt(spec) => {
+                let r_atom = extract_pat_slots(trivia, fields, parent_name, spec.atom, in_rep, slots, fslots, shapes);
+                let sh1 = array::fold(spec.prefix, r_atom.2, fn(acc, pr) {
+                    let ps = if is_trivia_name(trivia, pr.op_tok) {
+                        [].ty!(Array(ChildSlot))
+                    } else {
+                        [{ name: pr.op_tok, is_token: True, repeated: False }]
+                    };
+                    upsert_rule_shape_full(acc, pr.node_name, upsert_slot(ps, parent_name, False, False), [].ty!(Array(FieldSlot)), 1)
+                });
+                let sh2 = array::fold(spec.infix, sh1, fn(acc, inf) {
+                    let ps = if is_trivia_name(trivia, inf.op_tok) {
+                        [].ty!(Array(ChildSlot))
+                    } else {
+                        [{ name: inf.op_tok, is_token: True, repeated: False }]
+                    };
+                    upsert_rule_shape_full(acc, inf.node_name, upsert_slot(ps, parent_name, False, True), [].ty!(Array(FieldSlot)), 2)
+                });
+                let sh3 = array::fold(spec.postfix, sh2, fn(acc, pf) {
+                    let pr = extract_pat_slots(trivia, fields, pf.node_name, pf.pat, False, [].ty!(Array(ChildSlot)), [].ty!(Array(FieldSlot)), acc);
+                    upsert_rule_shape_full(pr.2, pf.node_name, upsert_slot(pr.0, parent_name, False, False), pr.1, 3)
+                });
+                (r_atom.0, r_atom.1, sh3)
+            },
+            NamedPat::RecoverUntil((inner, _)) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::WithMode((_, inner)) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::Required(inner) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::ManyUntil((inner, _)) => extract_pat_slots(trivia, fields, parent_name, inner, True, slots, fslots, shapes),
+            NamedPat::Try(inner) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::Peek(inner) => extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes),
+            NamedPat::Field((label, inner)) => {
+                let r1 = extract_pat_slots(trivia, fields, parent_name, inner, in_rep, slots, fslots, shapes);
+                let tgt = extract_field_target(inner);
+                let rep = in_rep || field_inner_repeated(inner);
+                let fid = match find_name_idx(fields, label) {
+                    Some(i) => i + 1,
+                    None => 0,
+                };
+                let nf: FieldSlot = {
+                    label: label,
+                    field_id: fid,
+                    target_name: tgt.0,
+                    is_token: tgt.1,
+                    repeated: rep,
+                };
+                (r1.0, upsert_field_slot(r1.1, nf), r1.2)
+            },
+        }
+    };
+
+def extract_rule_shapes: Fn(Array(String), Array(String), Array(NamedRuleDef)) -> Array(RuleShape) =
+    fn(trivia, fields, parser_rules) {
+        array::fold(parser_rules, [].ty!(Array(RuleShape)), fn(shapes, rd) {
+            let res = extract_pat_slots(trivia, fields, rd.name, rd.pat, False, [].ty!(Array(ChildSlot)), [].ty!(Array(FieldSlot)), shapes);
+            upsert_rule_shape_full(res.2, rd.name, res.0, res.1, 0)
+        })
+    };
 
 def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
     let modes = if array::length(spec.modes) == 0 {
@@ -1752,6 +2407,7 @@ def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
         check_unique_names("mode", modes);
         check_unique_names("token", tokens);
         check_unique_names("node", nodes);
+        let fields = collect_fields(spec.parser_rules);
         let err_tok_id = require_name_idx("token", tokens, spec.error_token);
         let root_id = require_name_idx("node", nodes, spec.root_node);
         let err_node_id = require_name_idx("node", nodes, spec.error_node);
@@ -1772,23 +2428,61 @@ def compile_grammar: Fn(GrammarSpec) -> CompiledGrammar = fn(spec) {
         let lowered_par = array::map(spec.parser_rules, fn(rd) {
             define_rule(
                 require_name_idx("node", nodes, rd.name),
-                lower_named_pat(modes, tokens, nodes, rd.pat),
+                lower_named_pat(modes, tokens, nodes, fields, rd.pat),
             )
         });
         let lx = lex::compile(array::length(tokens), lowered_lex, fn(id) { id }, err_tok_id);
         let cp = compile(array::length(tokens), array::length(nodes), root_id, err_node_id, trivia_ids, lowered_par);
+        let shapes = extract_rule_shapes(spec.trivia, fields, spec.parser_rules);
         {
             name: spec.name,
             modes: modes,
             tokens: tokens,
             nodes: nodes,
+            fields: fields,
             trivia_tokens: spec.trivia,
             root_node: spec.root_node,
             error_node: spec.error_node,
             error_token: spec.error_token,
             lexer: lx,
             parser: cp,
+            rule_shapes: shapes,
         }
+    }
+};
+
+def load_grammar: Fn(PrecompiledGrammarSpec) -> CompiledGrammar = fn(spec) {
+    let err_tok_id = require_name_idx("token", spec.tokens, spec.error_token);
+    let root_id = require_name_idx("node", spec.nodes, spec.root_node);
+    let err_node_id = require_name_idx("node", spec.nodes, spec.error_node);
+    let trivia_flags = array::init(array::length(spec.tokens), fn(i) {
+        match array::get(spec.tokens, i) {
+            Some(nm) => if is_trivia_name(spec.trivia_tokens, nm) { 1 } else { 0 },
+            None => 0,
+        }
+    });
+    let lx = lex::from_table(spec.tlx2_table, spec.reprs, fn(id) { id }, err_tok_id);
+    let cp = from_table(
+        spec.tpx1_table,
+        root_id,
+        err_node_id,
+        array::length(spec.nodes),
+        array::length(spec.tokens),
+        trivia_flags,
+    );
+    {
+        name: spec.name,
+        modes: spec.modes,
+        tokens: spec.tokens,
+        nodes: spec.nodes,
+        fields: spec.fields,
+        trivia_tokens: spec.trivia_tokens,
+        root_node: spec.root_node,
+        error_node: spec.error_node,
+        error_token: spec.error_token,
+        lexer: lx,
+        parser: cp,
+        rule_shapes: [].ty!(Array(RuleShape)),
     }
 };
 
@@ -1814,6 +2508,23 @@ def try_node_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find
 def node_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("node", g.nodes, name) };
 def try_mode_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.modes, name) };
 def mode_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("mode", g.modes, name) };
+def try_field_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) {
+    match find_name_idx(g.fields, name) {
+        Some(i) => Some(i + 1),
+        None => None,
+    }
+};
+def field_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("field", g.fields, name) + 1 };
+def field_name: Fn(CompiledGrammar, Int) -> String = fn(g, fid) {
+    if fid <= 0 {
+        ""
+    } else {
+        match array::get(g.fields, fid - 1) {
+            Some(nm) => nm,
+            None => "",
+        }
+    }
+};
 
 def token_name: Fn(CompiledGrammar, Int) -> String = fn(g, id) {
     match array::get(g.tokens, id) {
@@ -1871,6 +2582,1856 @@ def grammar_tlx2: Fn(CompiledGrammar) -> Bytes = fn(g) { lex::table_bytes(g.lexe
 def grammar_tpx1: Fn(CompiledGrammar) -> Bytes = fn(g) { table_bytes(g.parser) };
 def grammar_tlx2_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tlx2(g)) };
 def grammar_tpx1_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tpx1(g)) };
+
+# ============================================================================
+# Rowan-Style Ergonomic CST Views (`SyntaxNode`, `SyntaxToken`, `SyntaxElement`)
+# ============================================================================
+
+type SyntaxToken = struct { tree: CstTree, index: Int };
+type SyntaxNode = struct { tree: CstTree, node: CstNode };
+type SyntaxElement = enum { Node(SyntaxNode), Token(SyntaxToken) };
+
+def reconstruct_tree_loop: Fn(CstTree, Int, Int, fmt::Fmt) -> fmt::Fmt =
+    fn(tree, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            match array::get(tree.tokens, i) {
+                None => acc,
+                Some(tk) => {
+                    let s = lex::reconstruct_token(
+                        tree.reprs,
+                        tree.dynamic_texts,
+                        tk.kind,
+                        tk.end - tk.start,
+                        tk.dyn_idx,
+                    );
+                    reconstruct_tree_loop(tree, i + 1, n, fmt::write_str(acc, s))
+                },
+            }
+        }
+    };
+
+def reconstruct_tree: Fn(CstTree) -> String = fn(tree) {
+    fmt::render(reconstruct_tree_loop(tree, 0, array::length(tree.tokens), fmt::empty()))
+};
+
+def collect_descendants_loop: Fn(CstTree, CstNode, Bool, Int, Array(SyntaxNode)) -> Array(SyntaxNode) =
+    fn(tree, nd, filter_kind, want_kind, acc) {
+        array::fold(nd.children, acc, fn(a, ch) {
+            match ch {
+                CstChild::Node(sub) => {
+                    let a1 = if !filter_kind || sub.kind == want_kind {
+                        array::push(a, { tree: tree, node: sub })
+                    } else {
+                        a
+                    };
+                    collect_descendants_loop(tree, sub, filter_kind, want_kind, a1)
+                },
+                CstChild::Token(_) => a,
+            }
+        })
+    };
+
+impl CstTree {
+    pub def root_view: Fn(Self) -> SyntaxNode = fn(tree) { { tree: tree, node: tree.root } };
+    pub def has_errors: Fn(Self) -> Bool = fn(tree) { array::length(tree.errors) > 0 };
+    pub def error_count: Fn(Self) -> Int = fn(tree) { array::length(tree.errors) };
+    pub def token_view: Fn(Self, Int) -> Option(SyntaxToken) = fn(tree, idx) {
+        if idx >= 0 && idx < array::length(tree.tokens) {
+            Some({ tree: tree, index: idx })
+        } else {
+            None
+        }
+    };
+    pub def reconstruct: Fn(Self) -> String = fn(tree) { reconstruct_tree(tree) };
+    pub def token_at_offset: Fn(Self, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+        token_at_offset(tree, byte_off)
+    };
+    pub def token_covering_offset: Fn(Self, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+        token_covering_offset(tree, byte_off)
+    };
+    pub def ancestors_at_offset: Fn(Self, Int) -> Array(SyntaxNode) = fn(tree, byte_off) {
+        ancestors_at_offset(tree.root_view(), byte_off)
+    };
+    pub def node_at_offset: Fn(Self, Int) -> SyntaxNode = fn(tree, byte_off) {
+        node_at_offset(tree.root_view(), byte_off)
+    };
+    pub def enclosing_of: Fn(Self, Int, Int) -> Option(SyntaxNode) = fn(tree, byte_off, kind_id) {
+        enclosing_of(tree.root_view(), byte_off, kind_id)
+    };
+    pub def covering_node: Fn(Self, Int, Int) -> SyntaxNode = fn(tree, start_off, end_off) {
+        covering_node(tree.root_view(), start_off, end_off)
+    };
+    pub def clean_children: Fn(Self) -> Array(SyntaxNode) = fn(tree) {
+        clean_children(tree)
+    };
+};
+
+impl SyntaxToken {
+    pub def kind: Fn(Self) -> Int = fn(st) {
+        match token_at(st.tree, st.index) {
+            Some(tk) => tk.kind,
+            None => -1,
+        }
+    };
+    pub def text: Fn(Self) -> String = fn(st) { token_text(st.tree, st.index) };
+    pub def span: Fn(Self) -> (Int, Int) = fn(st) {
+        match token_at(st.tree, st.index) {
+            Some(tk) => (tk.start, tk.end),
+            None => (0, 0),
+        }
+    };
+    pub def is_trivia: Fn(Self) -> Bool = fn(st) {
+        match token_at(st.tree, st.index) {
+            Some(tk) => is_trivia_kind(st.tree, tk.kind),
+            None => False,
+        }
+    };
+};
+
+impl SyntaxNode {
+    pub def kind: Fn(Self) -> Int = fn(sn) { sn.node.kind };
+    pub def text: Fn(Self) -> String = fn(sn) { node_text(sn.tree, sn.node) };
+    pub def non_trivia_text: Fn(Self) -> String = fn(sn) { non_trivia_text(sn.tree, sn.node) };
+    pub def unwrap_kinds: Fn(Self, Array(Int)) -> SyntaxNode = fn(sn, kind_ids) {
+        { tree: sn.tree, node: unwrap_kinds(sn.node, kind_ids) }
+    };
+    pub def has_error: Fn(Self) -> Bool = fn(sn) { node_has_error(sn.tree, sn.node) };
+    pub def child_by_field: Fn(Self, Int) -> Option(SyntaxNode) = fn(sn, fid) {
+        match child_by_field(sn.node, fid) {
+            Some(sub) => Some({ tree: sn.tree, node: sub }),
+            None => None,
+        }
+    };
+    pub def children_by_field: Fn(Self, Int) -> Array(SyntaxNode) = fn(sn, fid) {
+        array::map(children_by_field(sn.node, fid), fn(sub) { { tree: sn.tree, node: sub } })
+    };
+    pub def token_by_field: Fn(Self, Int) -> Option(SyntaxToken) = fn(sn, fid) {
+        match token_by_field(sn.node, fid) {
+            Some(tidx) => Some({ tree: sn.tree, index: tidx }),
+            None => None,
+        }
+    };
+    pub def tokens_by_field: Fn(Self, Int) -> Array(SyntaxToken) = fn(sn, fid) {
+        array::map(tokens_by_field(sn.node, fid), fn(tidx) { { tree: sn.tree, index: tidx } })
+    };
+    pub def token_text_by_field: Fn(Self, Int) -> Option(String) = fn(sn, fid) {
+        token_text_by_field(sn.tree, sn.node, fid)
+    };
+    pub def first_non_trivia_token: Fn(Self) -> Option(SyntaxToken) = fn(sn) {
+        match first_non_trivia_token(sn.tree, sn.node) {
+            Some(tidx) => Some({ tree: sn.tree, index: tidx }),
+            None => None,
+        }
+    };
+    pub def first_non_trivia_token_text: Fn(Self) -> Option(String) = fn(sn) {
+        first_non_trivia_token_text(sn.tree, sn.node)
+    };
+    pub def span: Fn(Self) -> (Int, Int) = fn(sn) { node_trimmed_span(sn.tree, sn.node) };
+    pub def raw_span: Fn(Self) -> (Int, Int) = fn(sn) { (sn.node.start, sn.node.end) };
+    pub def children: Fn(Self) -> Array(SyntaxNode) = fn(sn) {
+        array::map(child_nodes(sn.node), fn(sub) { { tree: sn.tree, node: sub } })
+    };
+    pub def children_of: Fn(Self, Int) -> Array(SyntaxNode) = fn(sn, k) {
+        array::map(child_nodes_of(sn.node, k), fn(sub) { { tree: sn.tree, node: sub } })
+    };
+    pub def child: Fn(Self, Int) -> Option(SyntaxNode) = fn(sn, k) {
+        match first_child_node(sn.node, k) {
+            Some(sub) => Some({ tree: sn.tree, node: sub }),
+            None => None,
+        }
+    };
+    pub def nth_child: Fn(Self, Int) -> Option(SyntaxNode) = fn(sn, idx) {
+        match nth_child_node(sn.node, idx) {
+            Some(sub) => Some({ tree: sn.tree, node: sub }),
+            None => None,
+        }
+    };
+    pub def nth_child_of: Fn(Self, Int, Int) -> Option(SyntaxNode) = fn(sn, k, idx) {
+        match nth_child_node_of(sn.node, k, idx) {
+            Some(sub) => Some({ tree: sn.tree, node: sub }),
+            None => None,
+        }
+    };
+    pub def elements: Fn(Self) -> Array(SyntaxElement) = fn(sn) {
+        array::map(node_elements(sn.tree, sn.node), fn(el) {
+            match el {
+                CstChild::Node(sub) => SyntaxElement::Node({ tree: sn.tree, node: sub }),
+                CstChild::Token(tidx) => SyntaxElement::Token({ tree: sn.tree, index: tidx }),
+            }
+        })
+    };
+    pub def nth_element: Fn(Self, Int) -> Option(SyntaxElement) = fn(sn, idx) {
+        match nth_element(sn.tree, sn.node, idx) {
+            Some(ch) => match ch {
+                CstChild::Node(sub) => Some(SyntaxElement::Node({ tree: sn.tree, node: sub })),
+                CstChild::Token(tidx) => Some(SyntaxElement::Token({ tree: sn.tree, index: tidx })),
+            },
+            None => None,
+        }
+    };
+    pub def tokens: Fn(Self) -> Array(SyntaxToken) = fn(sn) {
+        array::map(child_token_indices(sn.tree, sn.node), fn(tidx) {
+            { tree: sn.tree, index: tidx }
+        })
+    };
+    pub def tokens_of: Fn(Self, Int) -> Array(SyntaxToken) = fn(sn, k) {
+        array::fold(child_token_indices(sn.tree, sn.node), [].ty!(Array(SyntaxToken)), fn(acc, tidx) {
+            match token_at(sn.tree, tidx) {
+                Some(tk) => if tk.kind == k { array::push(acc, { tree: sn.tree, index: tidx }) } else { acc },
+                None => acc,
+            }
+        })
+    };
+    pub def first_token: Fn(Self, Int) -> Option(SyntaxToken) = fn(sn, k) {
+        match first_token_of(sn.tree, sn.node, k) {
+            Some(tidx) => Some({ tree: sn.tree, index: tidx }),
+            None => None,
+        }
+    };
+    pub def first_token_text: Fn(Self, Int) -> Option(String) = fn(sn, k) {
+        first_token_text(sn.tree, sn.node, k)
+    };
+    pub def has_token: Fn(Self, Int) -> Bool = fn(sn, k) {
+        match first_token_of(sn.tree, sn.node, k) {
+            Some(_) => True,
+            None => False,
+        }
+    };
+    pub def descendants: Fn(Self) -> Array(SyntaxNode) = fn(sn) {
+        collect_descendants_loop(sn.tree, sn.node, False, 0, [].ty!(Array(SyntaxNode)))
+    };
+    pub def descendants_of: Fn(Self, Int) -> Array(SyntaxNode) = fn(sn, k) {
+        collect_descendants_loop(sn.tree, sn.node, True, k, [].ty!(Array(SyntaxNode)))
+    };
+    pub def fold_children: for(A) Fn(Self, A, Fn(A, SyntaxNode) -> A) -> A = fn(sn, init, f) {
+        fold_child_nodes(sn.node, init, fn(acc, sub) { f(acc, { tree: sn.tree, node: sub }) })
+    };
+    pub def fold_children_of: for(A) Fn(Self, Int, A, Fn(A, SyntaxNode) -> A) -> A = fn(sn, k, init, f) {
+        fold_child_nodes_of(sn.node, k, init, fn(acc, sub) { f(acc, { tree: sn.tree, node: sub }) })
+    };
+    pub def ancestors_at_offset: Fn(Self, Int) -> Array(SyntaxNode) = fn(sn, byte_off) {
+        ancestors_at_offset(sn, byte_off)
+    };
+    pub def node_at_offset: Fn(Self, Int) -> SyntaxNode = fn(sn, byte_off) {
+        node_at_offset(sn, byte_off)
+    };
+    pub def enclosing_of: Fn(Self, Int, Int) -> Option(SyntaxNode) = fn(sn, byte_off, kind_id) {
+        enclosing_of(sn, byte_off, kind_id)
+    };
+    pub def covering_node: Fn(Self, Int, Int) -> SyntaxNode = fn(sn, start_off, end_off) {
+        covering_node(sn, start_off, end_off)
+    };
+};
+
+impl CompiledGrammar {
+    pub def parse: Fn(Self, String) -> CstTree = fn(g, src) { parse_grammar(g, src) };
+    pub def parse_view: Fn(Self, String) -> SyntaxNode = fn(g, src) { parse_grammar(g, src).root_view() };
+    pub def parse_output: Fn(Self, String) -> ParseOutput = fn(g, src) { parse_grammar_output(g, src) };
+    pub def tok_id: Fn(Self, String) -> Int = fn(g, nm) { tok_id(g, nm) };
+    pub def node_id: Fn(Self, String) -> Int = fn(g, nm) { node_id(g, nm) };
+    pub def mode_id: Fn(Self, String) -> Int = fn(g, nm) { mode_id(g, nm) };
+    pub def field_id: Fn(Self, String) -> Int = fn(g, nm) { field_id(g, nm) };
+    pub def field_name: Fn(Self, Int) -> String = fn(g, fid) { field_name(g, fid) };
+    pub def token_name: Fn(Self, Int) -> String = fn(g, id) { token_name(g, id) };
+    pub def node_name: Fn(Self, Int) -> String = fn(g, id) { node_name(g, id) };
+    pub def tlx2: Fn(Self) -> Bytes = fn(g) { grammar_tlx2(g) };
+    pub def tpx1: Fn(Self) -> Bytes = fn(g) { grammar_tpx1(g) };
+    pub def diagnostics: Fn(Self, CstTree, String) -> Array(ParseDiagnostic) = fn(g, tree, src) {
+        grammar_diagnostics(g, tree, src)
+    };
+    pub def format_diagnostics: Fn(Self, String, CstTree, String) -> String = fn(g, filename, tree, src) {
+        format_diagnostics(filename, g, tree, src)
+    };
+};
+
+# ============================================================================
+# LSP / Editor Foundation (`LineIndex`, Offset Navigation, Friendly Diagnostics)
+# ============================================================================
+
+type LineCol = struct { line: Int, col: Int };
+type LspPos = struct { line: Int, character: Int };
+type LspRange = struct { start: LspPos, end: LspPos };
+type LineIndex = struct { src: String, line_starts: Array(Int), byte_len: Int };
+
+type ParseDiagnostic = struct {
+    message: String,
+    start: Int,
+    end: Int,
+    line_col: LineCol,
+    range: LspRange,
+    expected_id: Int,
+    actual_id: Int,
+    expected_label: String,
+    actual_label: String,
+};
+
+def clamp_int: Fn(Int, Int, Int) -> Int = fn(v, lo, hi) {
+    if v < lo { lo } else if v > hi { hi } else { v }
+};
+
+def scan_line_starts_loop: Fn(String, Int, Int, Array(Int)) -> Array(Int) =
+    fn(src, i, n, acc) {
+        if i >= n {
+            acc
+        } else {
+            let next_acc = if string::byte_at(src, i) == 10 {
+                array::push(acc, i + 1)
+            } else {
+                acc
+            };
+            scan_line_starts_loop(src, i + 1, n, next_acc)
+        }
+    };
+
+def line_index: Fn(String) -> LineIndex = fn(src) {
+    let n = string::byte_len(src);
+    {
+        src: src,
+        line_starts: scan_line_starts_loop(src, 0, n, [0]),
+        byte_len: n,
+    }
+};
+
+def line_of_offset_bsearch: Fn(Array(Int), Int, Int, Int) -> Int =
+    fn(starts, off, lo, hi) {
+        if lo >= hi {
+            lo
+        } else {
+            let mid = (lo + hi + 1) / 2;
+            let s = match array::get(starts, mid) {
+                Some(v) => v,
+                None => off + 1,
+            };
+            if s <= off {
+                line_of_offset_bsearch(starts, off, mid, hi)
+            } else {
+                line_of_offset_bsearch(starts, off, lo, mid - 1)
+            }
+        }
+    };
+
+def line_of_offset: Fn(LineIndex, Int) -> Int = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let n = array::length(li.line_starts);
+    if n <= 1 { 0 } else { line_of_offset_bsearch(li.line_starts, off, 0, n - 1) }
+};
+
+def line_span: Fn(LineIndex, Int) -> (Int, Int) = fn(li, line_0) {
+    let n = array::length(li.line_starts);
+    if n == 0 {
+        (0, 0)
+    } else {
+        let l = clamp_int(line_0, 0, n - 1);
+        let start = match array::get(li.line_starts, l) {
+            Some(v) => v,
+            None => 0,
+        };
+        let raw_end = if l + 1 < n {
+            match array::get(li.line_starts, l + 1) {
+                Some(v) => v,
+                None => li.byte_len,
+            }
+        } else {
+            li.byte_len
+        };
+        let e1 = if raw_end > start && string::byte_at(li.src, raw_end - 1) == 10 {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        let e2 = if e1 > start && string::byte_at(li.src, e1 - 1) == 13 {
+            e1 - 1
+        } else {
+            e1
+        };
+        (start, e2)
+    }
+};
+
+def line_text: Fn(LineIndex, Int) -> String = fn(li, line_0) {
+    let sp = line_span(li, line_0);
+    match string::slice_bytes(li.src, sp.0, sp.1) {
+        Some(s) => s,
+        None => "",
+    }
+};
+
+def utf8_counts_loop: Fn(String, Int, Int, Int, Int) -> (Int, Int) =
+    fn(src, i, limit, chars, utf16) {
+        if i >= limit {
+            (chars, utf16)
+        } else {
+            let b = string::byte_at(src, i);
+            if b < 128 {
+                utf8_counts_loop(src, i + 1, limit, chars + 1, utf16 + 1)
+            } else if b < 192 {
+                # Defensive: skip continuation byte if offset landed mid-character.
+                utf8_counts_loop(src, i + 1, limit, chars, utf16)
+            } else if b < 224 {
+                let ni = if i + 2 <= limit { i + 2 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 1)
+            } else if b < 240 {
+                let ni = if i + 3 <= limit { i + 3 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 1)
+            } else {
+                let ni = if i + 4 <= limit { i + 4 } else { limit };
+                utf8_counts_loop(src, ni, limit, chars + 1, utf16 + 2)
+            }
+        }
+    };
+
+def line_col: Fn(LineIndex, Int) -> LineCol = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let l = line_of_offset(li, off);
+    let lstart = match array::get(li.line_starts, l) {
+        Some(v) => v,
+        None => 0,
+    };
+    let counts = utf8_counts_loop(li.src, lstart, off, 0, 0);
+    { line: l + 1, col: counts.0 + 1 }
+};
+
+def lsp_pos: Fn(LineIndex, Int) -> LspPos = fn(li, byte_off) {
+    let off = clamp_int(byte_off, 0, li.byte_len);
+    let l = line_of_offset(li, off);
+    let lstart = match array::get(li.line_starts, l) {
+        Some(v) => v,
+        None => 0,
+    };
+    let counts = utf8_counts_loop(li.src, lstart, off, 0, 0);
+    { line: l, character: counts.1 }
+};
+
+def lsp_range: Fn(LineIndex, Int, Int) -> LspRange = fn(li, start_off, end_off) {
+    let lo = if start_off <= end_off { start_off } else { end_off };
+    let hi = if start_off <= end_off { end_off } else { start_off };
+    { start: lsp_pos(li, lo), end: lsp_pos(li, hi) }
+};
+
+def offset_of_utf16_loop: Fn(String, Int, Int, Int, Int) -> Int =
+    fn(src, i, limit, u16_acc, target) {
+        if i >= limit || u16_acc >= target {
+            i
+        } else {
+            let b = string::byte_at(src, i);
+            let step = if b < 128 { 1 } else if b < 192 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 };
+            let u16_step = if b >= 240 { 2 } else if b >= 128 && b < 192 { 0 } else { 1 };
+            if u16_acc + u16_step > target {
+                i
+            } else {
+                let ni = if i + step <= limit { i + step } else { limit };
+                offset_of_utf16_loop(src, ni, limit, u16_acc + u16_step, target)
+            }
+        }
+    };
+
+def offset_of_lsp_pos: Fn(LineIndex, LspPos) -> Int = fn(li, pos) {
+    let n = array::length(li.line_starts);
+    if pos.line < 0 || n == 0 {
+        0
+    } else if pos.line >= n {
+        li.byte_len
+    } else {
+        let sp = line_span(li, pos.line);
+        if pos.character <= 0 {
+            sp.0
+        } else {
+            offset_of_utf16_loop(li.src, sp.0, sp.1, 0, pos.character)
+        }
+    }
+};
+
+impl LineIndex {
+    pub def line_count: Fn(Self) -> Int = fn(li) { array::length(li.line_starts) };
+    pub def line_span: Fn(Self, Int) -> (Int, Int) = fn(li, l) { line_span(li, l) };
+    pub def line_text: Fn(Self, Int) -> String = fn(li, l) { line_text(li, l) };
+    pub def line_col: Fn(Self, Int) -> LineCol = fn(li, off) { line_col(li, off) };
+    pub def lsp_pos: Fn(Self, Int) -> LspPos = fn(li, off) { lsp_pos(li, off) };
+    pub def lsp_range: Fn(Self, Int, Int) -> LspRange = fn(li, s, e) { lsp_range(li, s, e) };
+    pub def offset_of: Fn(Self, LspPos) -> Int = fn(li, p) { offset_of_lsp_pos(li, p) };
+};
+
+# --- O(log T) Offset Navigation ---
+
+def lower_bound_tok_end: Fn(Array(CstToken), Int, Int, Int) -> Int =
+    fn(tokens, byte_off, lo, hi) {
+        if lo >= hi {
+            lo
+        } else {
+            let mid = (lo + hi) / 2;
+            let tend = match array::get(tokens, mid) {
+                Some(tk) => tk.end,
+                None => byte_off + 1,
+            };
+            if tend > byte_off {
+                lower_bound_tok_end(tokens, byte_off, lo, mid)
+            } else {
+                lower_bound_tok_end(tokens, byte_off, mid + 1, hi)
+            }
+        }
+    };
+
+def token_idx_at_offset: Fn(CstTree, Int) -> Option(Int) = fn(tree, byte_off) {
+    let n = array::length(tree.tokens);
+    if n == 0 || byte_off < 0 {
+        None
+    } else {
+        let idx = lower_bound_tok_end(tree.tokens, byte_off, 0, n);
+        match array::get(tree.tokens, idx) {
+            Some(tk) => if tk.start <= byte_off && byte_off < tk.end { Some(idx) } else { None },
+            None => None,
+        }
+    }
+};
+
+def token_at_offset: Fn(CstTree, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+    match token_idx_at_offset(tree, byte_off) {
+        Some(idx) => Some({ tree: tree, index: idx }),
+        None => None,
+    }
+};
+
+def scan_left_nonempty_tok: Fn(Array(CstToken), Int) -> Option(Int) = fn(tokens, idx) {
+    if idx < 0 {
+        None
+    } else {
+        match array::get(tokens, idx) {
+            Some(tk) => if tk.end > tk.start { Some(idx) } else { scan_left_nonempty_tok(tokens, idx - 1) },
+            None => None,
+        }
+    }
+};
+
+def tok_is_non_trivia: Fn(CstTree, Option(Int)) -> Bool = fn(tree, opt_idx) {
+    match opt_idx {
+        Some(idx) => match array::get(tree.tokens, idx) {
+            Some(tk) => !is_trivia_kind(tree, tk.kind),
+            None => False,
+        },
+        None => False,
+    }
+};
+
+def token_idx_covering_offset: Fn(CstTree, Int) -> Option(Int) = fn(tree, byte_off) {
+    let n = array::length(tree.tokens);
+    if n == 0 {
+        None
+    } else {
+        let off = if byte_off < 0 { 0 } else { byte_off };
+        let total_end = match array::get(tree.tokens, n - 1) {
+            Some(tk) => tk.end,
+            None => 0,
+        };
+        let ridx = lower_bound_tok_end(tree.tokens, off, 0, n);
+        let strictly_inside = match array::get(tree.tokens, ridx) {
+            Some(tk) => tk.start < off && off < tk.end,
+            None => False,
+        };
+        if strictly_inside {
+            Some(ridx)
+        } else {
+            let right_ok = match array::get(tree.tokens, ridx) {
+                Some(tk) => if tk.start == off && tk.end > off { Some(ridx) } else { None },
+                None => None,
+            };
+            let left_cand = scan_left_nonempty_tok(tree.tokens, ridx - 1);
+            let left_ok = match left_cand {
+                Some(li) => match array::get(tree.tokens, li) {
+                    Some(tk) => if tk.end == off || off >= total_end { Some(li) } else { None },
+                    None => None,
+                },
+                None => None,
+            };
+            if tok_is_non_trivia(tree, right_ok) {
+                right_ok
+            } else if tok_is_non_trivia(tree, left_ok) {
+                left_ok
+            } else {
+                match right_ok {
+                    Some(r) => Some(r),
+                    None => left_ok,
+                }
+            }
+        }
+    }
+};
+
+def token_covering_offset: Fn(CstTree, Int) -> Option(SyntaxToken) = fn(tree, byte_off) {
+    match token_idx_covering_offset(tree, byte_off) {
+        Some(idx) => Some({ tree: tree, index: idx }),
+        None => None,
+    }
+};
+
+def find_covering_child_node: Fn(Array(CstChild), Int, Int, Int, Int) -> Option(CstNode) =
+    fn(children, i, n, s, e) {
+        if i >= n {
+            None
+        } else {
+            match array::get(children, i) {
+                Some(ch) => match ch {
+                    CstChild::Node(sub) => {
+                        let covers = sub.start <= s && e <= sub.end && (s < e || sub.start < sub.end);
+                        if covers {
+                            Some(sub)
+                        } else {
+                            find_covering_child_node(children, i + 1, n, s, e)
+                        }
+                    },
+                    CstChild::Token(_) => find_covering_child_node(children, i + 1, n, s, e),
+                },
+                None => None,
+            }
+        }
+    };
+
+def ancestors_for_span_loop: Fn(CstTree, CstNode, Int, Int, Array(SyntaxNode)) -> Array(SyntaxNode) =
+    fn(tree, nd, s, e, acc) {
+        let next_acc = array::push(acc, { tree: tree, node: nd });
+        match find_covering_child_node(nd.children, 0, array::length(nd.children), s, e) {
+            Some(sub) => ancestors_for_span_loop(tree, sub, s, e, next_acc),
+            None => next_acc,
+        }
+    };
+
+def ancestors_at_span: Fn(SyntaxNode, Int, Int) -> Array(SyntaxNode) = fn(sn, start_off, end_off) {
+    let lo = if start_off <= end_off { start_off } else { end_off };
+    let hi = if start_off <= end_off { end_off } else { start_off };
+    ancestors_for_span_loop(sn.tree, sn.node, lo, hi, [].ty!(Array(SyntaxNode)))
+};
+
+def ancestors_at_offset: Fn(SyntaxNode, Int) -> Array(SyntaxNode) = fn(sn, byte_off) {
+    let sp = match token_idx_covering_offset(sn.tree, byte_off) {
+        Some(idx) => match array::get(sn.tree.tokens, idx) {
+            Some(tk) => (tk.start, tk.end),
+            None => (byte_off, byte_off),
+        },
+        None => (byte_off, byte_off),
+    };
+    ancestors_at_span(sn, sp.0, sp.1)
+};
+
+def node_at_offset: Fn(SyntaxNode, Int) -> SyntaxNode = fn(sn, byte_off) {
+    let chain = ancestors_at_offset(sn, byte_off);
+    let n = array::length(chain);
+    if n == 0 {
+        sn
+    } else {
+        match array::get(chain, n - 1) {
+            Some(inner) => inner,
+            None => sn,
+        }
+    }
+};
+
+def enclosing_of_loop: Fn(Array(SyntaxNode), Int, Int) -> Option(SyntaxNode) =
+    fn(chain, i, kind_id) {
+        if i < 0 {
+            None
+        } else {
+            match array::get(chain, i) {
+                Some(sn) => if sn.node.kind == kind_id {
+                    Some(sn)
+                } else {
+                    enclosing_of_loop(chain, i - 1, kind_id)
+                },
+                None => None,
+            }
+        }
+    };
+
+def enclosing_of: Fn(SyntaxNode, Int, Int) -> Option(SyntaxNode) = fn(sn, byte_off, kind_id) {
+    let chain = ancestors_at_offset(sn, byte_off);
+    enclosing_of_loop(chain, array::length(chain) - 1, kind_id)
+};
+
+def covering_node: Fn(SyntaxNode, Int, Int) -> SyntaxNode = fn(sn, start_off, end_off) {
+    let chain = ancestors_at_span(sn, start_off, end_off);
+    let n = array::length(chain);
+    if n == 0 {
+        sn
+    } else {
+        match array::get(chain, n - 1) {
+            Some(inner) => inner,
+            None => sn,
+        }
+    }
+};
+
+# --- Friendly Diagnostics & Snippet Formatting ---
+
+def write_repeat_str: Fn(fmt::Fmt, String, Int) -> fmt::Fmt = fn(f, unit, count) {
+    if count <= 0 { f } else { write_repeat_str(fmt::write_str(f, unit), unit, count - 1) }
+};
+
+def escape_diag_lit_loop: Fn(fmt::Fmt, String, Int, Int) -> fmt::Fmt = fn(f, s, i, n) {
+    if i >= n {
+        f
+    } else {
+        let b = string::byte_at(s, i);
+        let f1 = if b == 10 {
+            fmt::write_str(f, "\\n")
+        } else if b == 13 {
+            fmt::write_str(f, "\\r")
+        } else if b == 9 {
+            fmt::write_str(f, "\\t")
+        } else {
+            let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 };
+            let end = if i + step <= n { i + step } else { n };
+            let ch = match string::slice_bytes(s, i, end) {
+                Some(u) => u,
+                None => "",
+            };
+            fmt::write_str(f, ch)
+        };
+        let next_i = if b < 128 { i + 1 } else if b < 224 { i + 2 } else if b < 240 { i + 3 } else { i + 4 };
+        escape_diag_lit_loop(f1, s, next_i, n)
+    }
+};
+
+def describe_token_id: Fn(Array(String), Array(lex::TokenRepr), Int) -> String =
+    fn(tokens, reprs, tid) {
+        if tid < 0 {
+            "end of file"
+        } else {
+            match array::get(reprs, tid) {
+                Some(lex::TokenRepr::Fixed(s)) => {
+                    let f1 = fmt::write_str(fmt::empty(), "'");
+                    let f2 = escape_diag_lit_loop(f1, s, 0, string::byte_len(s));
+                    fmt::render(fmt::write_str(f2, "'"))
+                },
+                _ => match array::get(tokens, tid) {
+                    Some(nm) => nm,
+                    None => "token",
+                },
+            }
+        }
+    };
+
+def find_err_tok_span_loop: Fn(CstTree, Int, Int, Int) -> (Int, Int) =
+    fn(tree, idx, n, end_off) {
+        if idx >= n {
+            (end_off, end_off)
+        } else {
+            match array::get(tree.tokens, idx) {
+                Some(tk) => if is_trivia_kind(tree, tk.kind) {
+                    find_err_tok_span_loop(tree, idx + 1, n, end_off)
+                } else {
+                    (tk.start, tk.end)
+                },
+                None => (end_off, end_off),
+            }
+        }
+    };
+
+def error_token_span: Fn(CstTree, Int, Int, Int) -> (Int, Int) =
+    fn(tree, tok_pos, actual, end_off) {
+        if actual < 0 {
+            (end_off, end_off)
+        } else {
+            let start_idx = if tok_pos < 0 { 0 } else { tok_pos };
+            find_err_tok_span_loop(tree, start_idx, array::length(tree.tokens), end_off)
+        }
+    };
+
+def grammar_diagnostics: Fn(CompiledGrammar, CstTree, String) -> Array(ParseDiagnostic) =
+    fn(g, tree, src) {
+        let li = line_index(src);
+        array::map(tree.errors, fn(err) {
+            let tok_pos = err.0;
+            let exp = err.1;
+            let act = err.2;
+            let exp_label = if exp >= 0 {
+                describe_token_id(g.tokens, tree.reprs, exp)
+            } else if exp == -3 {
+                "expression"
+            } else {
+                ""
+            };
+            let act_label = describe_token_id(g.tokens, tree.reprs, act);
+            let msg = if exp >= 0 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), "expected "), exp_label), ", found "), act_label))
+            } else if exp == -3 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "expected expression, found "), act_label))
+            } else if exp == -2 {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "unexpected "), act_label))
+            } else {
+                fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), "syntax error near "), act_label))
+            };
+            let sp = error_token_span(tree, tok_pos, act, li.byte_len);
+            {
+                message: msg,
+                start: sp.0,
+                end: sp.1,
+                line_col: line_col(li, sp.0),
+                range: lsp_range(li, sp.0, sp.1),
+                expected_id: exp,
+                actual_id: act,
+                expected_label: exp_label,
+                actual_label: act_label,
+            }
+        })
+    };
+
+def format_diagnostic: Fn(String, LineIndex, ParseDiagnostic) -> String =
+    fn(filename, li, d) {
+        let ln = d.line_col.line;
+        let sc = d.line_col.col;
+        let l0 = ln - 1;
+        let lspan = line_span(li, l0);
+        let ltext = line_text(li, l0);
+        let lchars = utf8_counts_loop(li.src, lspan.0, lspan.1, 0, 0).0;
+        let end_lc = line_col(li, d.end);
+        let raw_len = if end_lc.line == ln { end_lc.col - sc } else { lchars - sc + 1 };
+        let max_len = if lchars >= sc { lchars - sc + 1 } else { 1 };
+        let caret_len = if raw_len <= 0 { 1 } else if raw_len > max_len { max_len } else { raw_len };
+        let ln_str = fmt::render(fmt::write_int(fmt::empty(), ln));
+        let f0 = fmt::write_str(fmt::empty(), filename);
+        let f1 = fmt::write_str(fmt::write_int(fmt::write_str(f0, ":"), ln), ":");
+        let f2 = fmt::write_str(fmt::write_int(f1, sc), ": error: ");
+        let f3 = fmt::write_str(fmt::write_str(f2, d.message), "\n  ");
+        let f4 = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(f3, ln_str), " | "), ltext), "\n  ");
+        let f5 = fmt::write_str(write_repeat_str(f4, " ", string::byte_len(ln_str)), " | ");
+        let f6 = write_repeat_str(f5, " ", if sc > 1 { sc - 1 } else { 0 });
+        fmt::render(write_repeat_str(f6, "^", caret_len))
+    };
+
+def format_diagnostics: Fn(String, CompiledGrammar, CstTree, String) -> String =
+    fn(filename, g, tree, src) {
+        let li = line_index(src);
+        let ds = grammar_diagnostics(g, tree, src);
+        let parts = array::map(ds, fn(d) { format_diagnostic(filename, li, d) });
+        string::join(parts, "\n")
+    };
+
+# ============================================================================
+# AOT Precompiled Pure-Telora Typed CST Module Generator
+# ============================================================================
+
+def to_snake_loop: Fn(String, Int, Int, Int, fmt::Fmt) -> fmt::Fmt =
+    fn(name, i, n, prev_cls, acc) {
+        if i >= n {
+            acc
+        } else {
+            let b = string::byte_at(name, i);
+            let is_upper = b >= 65 && b <= 90;
+            let is_lower = b >= 97 && b <= 122;
+            let is_digit = b >= 48 && b <= 57;
+            let cur_cls = if is_upper { 2 } else if is_lower { 1 } else if is_digit { 3 } else { 0 };
+            let next_is_lower = if i + 1 < n {
+                let nb = string::byte_at(name, i + 1);
+                nb >= 97 && nb <= 122
+            } else {
+                False
+            };
+            let need_sep = is_upper && i > 0 && prev_cls != 0 && (prev_cls == 1 || prev_cls == 3 || next_is_lower);
+            let a1 = if need_sep { fmt::write_str(acc, "_") } else { acc };
+            let out_b = if is_upper { b + 32 } else { b };
+            to_snake_loop(name, i + 1, n, cur_cls, fmt::write_str(a1, lex::byte_to_ascii_str(out_b)))
+        }
+    };
+
+def to_snake_ident: Fn(String) -> String = fn(name) {
+    fmt::render(to_snake_loop(name, 0, string::byte_len(name), 0, fmt::empty()))
+};
+
+def is_reserved_method_name: Fn(String) -> Bool = fn(s) {
+    s == "can_cast" || s == "cast" || s == "syntax" || s == "text" || s == "span"
+        || s == "type" || s == "let" || s == "def" || s == "fn" || s == "match"
+        || s == "if" || s == "else" || s == "in" || s == "use" || s == "pub"
+        || s == "for" || s == "return" || s == "struct" || s == "enum" || s == "trait"
+        || s == "impl" || s == "as" || s == "where" || s == "mod"
+        || s == "true" || s == "false" || s == "self" || s == "Self"
+};
+
+def sanitize_method_name: Fn(String) -> String = fn(raw) {
+    let s = to_snake_ident(raw);
+    if is_reserved_method_name(s) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), s), "_"))
+    } else {
+        s
+    }
+};
+
+def plural_method_name: Fn(String) -> String = fn(raw) {
+    let s = to_snake_ident(raw);
+    let suff = if string::ends_with(s, "s") { "_list" } else { "s" };
+    let out = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), s), suff));
+    if is_reserved_method_name(out) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), out), "_"))
+    } else {
+        out
+    }
+};
+
+def hex_digit_char: Fn(Int) -> String = fn(n) {
+    if n < 10 { lex::byte_to_ascii_str(48 + n) } else { lex::byte_to_ascii_str(87 + n) }
+};
+
+def write_telora_str_loop: Fn(fmt::Fmt, String, Int, Int) -> fmt::Fmt =
+    fn(f, s, i, n) {
+        if i >= n {
+            f
+        } else {
+            let b = string::byte_at(s, i);
+            let f1 = if b == 0 {
+                fmt::write_str(f, "\\0")
+            } else if b == 10 {
+                fmt::write_str(f, "\\n")
+            } else if b == 13 {
+                fmt::write_str(f, "\\r")
+            } else if b == 9 {
+                fmt::write_str(f, "\\t")
+            } else if b == 34 {
+                fmt::write_str(f, "\\\"")
+            } else if b == 92 {
+                fmt::write_str(f, "\\\\")
+            } else if b >= 32 && b <= 126 {
+                fmt::write_str(f, lex::byte_to_ascii_str(b))
+            } else if b >= 0 && b < 128 {
+                let hi = hex_digit_char(b / 16);
+                let lo = hex_digit_char(b % 16);
+                fmt::write_str(fmt::write_str(fmt::write_str(f, "\\x"), hi), lo)
+            } else {
+                # Pass multi-byte UTF-8 sequence through intact.
+                let step = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 };
+                let end = if i + step <= n { i + step } else { n };
+                let ch = match string::slice_bytes(s, i, end) {
+                    Some(u) => u,
+                    None => "",
+                };
+                fmt::write_str(f, ch)
+            };
+            let next_i = if b >= 240 { i + 4 } else if b >= 224 { i + 3 } else if b >= 192 { i + 2 } else { i + 1 };
+            write_telora_str_loop(f1, s, next_i, n)
+        }
+    };
+
+def write_telora_str_lit: Fn(fmt::Fmt, String) -> fmt::Fmt = fn(f, s) {
+    fmt::write_str(write_telora_str_loop(fmt::write_str(f, "\""), s, 0, string::byte_len(s)), "\"")
+};
+
+def write_telora_repr: Fn(fmt::Fmt, lex::TokenRepr) -> fmt::Fmt = fn(f, rp) {
+    match rp {
+        lex::TokenRepr::Fixed(s) =>
+            fmt::write_str(write_telora_str_lit(fmt::write_str(f, "lex::TokenRepr::Fixed("), s), ")"),
+        lex::TokenRepr::Repeat(u) =>
+            fmt::write_str(write_telora_str_lit(fmt::write_str(f, "lex::TokenRepr::Repeat("), u), ")"),
+        lex::TokenRepr::AffixRepeat((pre, fill, suf)) => {
+            let f1 = fmt::write_str(write_telora_str_lit(fmt::write_str(f, "lex::TokenRepr::AffixRepeat(("), pre), ", ");
+            let f2 = fmt::write_str(write_telora_str_lit(f1, fill), ", ");
+            fmt::write_str(write_telora_str_lit(f2, suf), "))")
+        },
+        lex::TokenRepr::Dynamic => fmt::write_str(f, "lex::TokenRepr::Dynamic"),
+    }
+};
+
+def write_str_array_lit: Fn(fmt::Fmt, Array(String)) -> fmt::Fmt = fn(f, xs) {
+    let f1 = fmt::write_str(f, "[");
+    let f2 = array::fold(array::enumerate(xs), f1, fn(acc, p) {
+        let a = if p.0 > 0 { fmt::write_str(acc, ", ") } else { acc };
+        fmt::encode_json_string(a, p.1)
+    });
+    fmt::write_str(f2, "]")
+};
+
+def find_rule_shape_full: Fn(Array(RuleShape), String) -> RuleShape = fn(shapes, name) {
+    match array::find(shapes, fn(rs) { rs.name == name }) {
+        Some(rs) => rs,
+        None => {
+            name: name,
+            slots: [].ty!(Array(ChildSlot)),
+            field_slots: [].ty!(Array(FieldSlot)),
+            pratt_role: 0,
+        },
+    }
+};
+
+def find_rule_shape: Fn(Array(RuleShape), String) -> Array(ChildSlot) = fn(shapes, name) {
+    find_rule_shape_full(shapes, name).slots
+};
+
+def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
+    let f0 = fmt::write_str(fmt::empty(), "# Generated by Telora std::parser::emit_telora_bindings — do not edit by hand.\n");
+    let f1 = fmt::write_str(fmt::write_str(fmt::write_str(f0, "# Grammar: "), g.name), "\n");
+    let f2 = fmt::write_str(f1, "use std::array as array;\nuse std::lexer as lex;\nuse std::parser as par;\n\n");
+
+    # Precompiled single-line binary tables (zero runtime compilation!)
+    let f3 = fmt::write_str(fmt::write_str(fmt::write_str(f2, "def TLX2_TABLE: Bytes = "), bytes_to_telora_lit(grammar_tlx2(g))), ";\n");
+    let f4 = fmt::write_str(fmt::write_str(fmt::write_str(f3, "def TPX1_TABLE: Bytes = "), bytes_to_telora_lit(grammar_tpx1(g))), ";\n\n");
+
+    # TokenKind
+    let tk0 = fmt::write_str(f4, "type TokenKind = enum {\n");
+    let tk1 = fmt::write_str(
+        array::fold(g.tokens, tk0, fn(acc, nm) {
+            fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), nm), ",\n")
+        }),
+        "};\n\n",
+    );
+    let tk2 = fmt::write_str(tk1, "def token_from_id: Fn(Int) -> Option(TokenKind) = fn(id) {\n    match id {\n");
+    let tk3 = fmt::write_str(
+        array::fold(array::enumerate(g.tokens), tk2, fn(acc, p) {
+            fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_int(fmt::write_str(acc, "        "), p.0), " => Some(TokenKind::"), p.1), "),\n")
+        }),
+        "        _ => None,\n    }\n};\n\n",
+    );
+    let tk4 = fmt::write_str(tk3, "def token_to_id: Fn(TokenKind) -> Int = fn(k) {\n    match k {\n");
+    let tk5 = fmt::write_str(
+        array::fold(array::enumerate(g.tokens), tk4, fn(acc, p) {
+            fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "        TokenKind::"), p.1), " => "), p.0), ",\n")
+        }),
+        "    }\n};\n\n",
+    );
+    let tk6 = fmt::write_str(tk5, "def token_kind_of: Fn(par::SyntaxToken) -> Option(TokenKind) = fn(tok) { token_from_id(tok.kind()) };\n\n");
+
+    # NodeKind
+    let nk0 = fmt::write_str(tk6, "type NodeKind = enum {\n");
+    let nk1 = fmt::write_str(
+        array::fold(g.nodes, nk0, fn(acc, nm) {
+            fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), nm), ",\n")
+        }),
+        "};\n\n",
+    );
+    let nk2 = fmt::write_str(nk1, "def node_from_id: Fn(Int) -> Option(NodeKind) = fn(id) {\n    match id {\n");
+    let nk3 = fmt::write_str(
+        array::fold(array::enumerate(g.nodes), nk2, fn(acc, p) {
+            fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_int(fmt::write_str(acc, "        "), p.0), " => Some(NodeKind::"), p.1), "),\n")
+        }),
+        "        _ => None,\n    }\n};\n\n",
+    );
+    let nk4 = fmt::write_str(nk3, "def node_to_id: Fn(NodeKind) -> Int = fn(k) {\n    match k {\n");
+    let nk5 = fmt::write_str(
+        array::fold(array::enumerate(g.nodes), nk4, fn(acc, p) {
+            fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "        NodeKind::"), p.1), " => "), p.0), ",\n")
+        }),
+        "    }\n};\n\n",
+    );
+    let nk6 = fmt::write_str(nk5, "def node_kind_of: Fn(par::SyntaxNode) -> Option(NodeKind) = fn(sn) { node_from_id(sn.kind()) };\n\n");
+
+    # LexMode
+    let lm0 = fmt::write_str(nk6, "type LexMode = enum {\n");
+    let lm1 = fmt::write_str(
+        array::fold(g.modes, lm0, fn(acc, nm) {
+            fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), nm), ",\n")
+        }),
+        "};\n\n",
+    );
+    let lm2 = fmt::write_str(lm1, "def mode_to_id: Fn(LexMode) -> Int = fn(m) {\n    match m {\n");
+    let lm3 = fmt::write_str(
+        array::fold(array::enumerate(g.modes), lm2, fn(acc, p) {
+            fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(acc, "        LexMode::"), p.1), " => "), p.0), ",\n")
+        }),
+        "    }\n};\n\n",
+    );
+
+    # Precompiled CompiledGrammar handle + entry points
+    let cg0 = fmt::write_str(lm3, "def grammar: par::CompiledGrammar = par::load_grammar({\n");
+    let cg1 = fmt::write_str(fmt::encode_json_string(fmt::write_str(cg0, "    name: "), g.name), ",\n");
+    let cg2 = fmt::write_str(write_str_array_lit(fmt::write_str(cg1, "    modes: "), g.modes), ",\n");
+    let cg3 = fmt::write_str(write_str_array_lit(fmt::write_str(cg2, "    tokens: "), g.tokens), ",\n");
+    let cg4 = fmt::write_str(write_str_array_lit(fmt::write_str(cg3, "    nodes: "), g.nodes), ",\n");
+    let cg4b = fmt::write_str(write_str_array_lit(fmt::write_str(cg4, "    fields: "), g.fields), ",\n");
+    let cg5 = fmt::write_str(write_str_array_lit(fmt::write_str(cg4b, "    trivia_tokens: "), g.trivia_tokens), ",\n");
+    let cg6 = fmt::write_str(fmt::encode_json_string(fmt::write_str(cg5, "    root_node: "), g.root_node), ",\n");
+    let cg7 = fmt::write_str(fmt::encode_json_string(fmt::write_str(cg6, "    error_node: "), g.error_node), ",\n");
+    let cg8 = fmt::write_str(fmt::encode_json_string(fmt::write_str(cg7, "    error_token: "), g.error_token), ",\n");
+    let cg9 = fmt::write_str(cg8, "    reprs: [\n");
+    let cg10 = array::fold(array::enumerate(g.tokens), cg9, fn(acc, p) {
+        let rp = match array::get(g.lexer.reprs, p.0) {
+            Some(r) => r,
+            None => lex::TokenRepr::Dynamic,
+        };
+        fmt::write_str(write_telora_repr(fmt::write_str(acc, "        "), rp), ",\n")
+    });
+    let cg11 = fmt::write_str(cg10, "    ],\n    tlx2_table: TLX2_TABLE,\n    tpx1_table: TPX1_TABLE,\n});\n\n");
+    let cg12 = fmt::write_str(cg11, "def field_name: Fn(Int) -> String = fn(id) { par::field_name(grammar, id) };\n");
+    let cg12b = fmt::write_str(cg12, "def diagnostics: Fn(par::CstTree, String) -> Array(par::ParseDiagnostic) = fn(tree, src) { par::grammar_diagnostics(grammar, tree, src) };\n");
+    let cg12c = fmt::write_str(cg12b, "def format_diagnostics: Fn(String, par::CstTree, String) -> String = fn(filename, tree, src) { par::format_diagnostics(filename, grammar, tree, src) };\n");
+    let cg12d = fmt::write_str(cg12c, "def parse: Fn(String) -> par::CstTree = fn(src) { par::parse_grammar(grammar, src) };\n");
+    let cg13 = fmt::write_str(cg12d, "def parse_view: Fn(String) -> par::SyntaxNode = fn(src) { parse(src).root_view() };\n\n");
+
+    # Typed AstNode wrapper structs + impl blocks with auto-derived accessors
+    let nds_fmt = array::fold(array::enumerate(g.nodes), cg13, fn(acc, np) {
+        let nid = np.0;
+        let nm = np.1;
+        let st_name = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), nm), "Node"));
+        let h0 = fmt::write_str(fmt::write_str(fmt::write_str(acc, "type "), st_name), " = struct { syntax: par::SyntaxNode };\n");
+        let h1 = fmt::write_str(fmt::write_str(fmt::write_str(h0, "impl "), st_name), " {\n");
+        let h2 = fmt::write_str(fmt::write_int(fmt::write_str(h1, "    pub def can_cast: Fn(NodeKind) -> Bool = fn(k) { node_to_id(k) == "), nid), " };\n");
+        let h3 = fmt::write_str(fmt::write_int(fmt::write_str(h2, "    pub def cast: Fn(par::SyntaxNode) -> Option(Self) = fn(sn) { if sn.kind() == "), nid), " { Some({ syntax: sn }) } else { None } };\n");
+        let h4 = fmt::write_str(h3, "    pub def syntax: Fn(Self) -> par::SyntaxNode = fn(self) { self.syntax };\n");
+        let h5 = fmt::write_str(h4, "    pub def text: Fn(Self) -> String = fn(self) { self.syntax.text() };\n");
+        let h5b = fmt::write_str(h5, "    pub def non_trivia_text: Fn(Self) -> String = fn(self) { self.syntax.non_trivia_text() };\n");
+        let h6 = fmt::write_str(h5b, "    pub def span: Fn(Self) -> (Int, Int) = fn(self) { self.syntax.span() };\n");
+        let h6b = fmt::write_str(h6, "    pub def has_error: Fn(Self) -> Bool = fn(self) { self.syntax.has_error() };\n");
+
+        let shape = find_rule_shape_full(g.rule_shapes, nm);
+        let init_used = ["can_cast", "cast", "syntax", "text", "non_trivia_text", "span", "has_error"];
+
+        # 1. Explicit named .field(...) accessors (highest priority)
+        let f_res = array::fold(shape.field_slots, (h6b, init_used), fn(sa, fs) {
+            let cur_f = sa.0;
+            let used = sa.1;
+            if fs.field_id <= 0 {
+                sa
+            } else if fs.is_token {
+                let base = to_snake_ident(fs.label);
+                if fs.repeated {
+                    let mn = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_toks"));
+                    if array::any(used, fn(u) { u == mn }) {
+                        sa
+                    } else {
+                        let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Array(par::SyntaxToken) = fn(self) { self.syntax.tokens_by_field("), fs.field_id), ") };\n");
+                        (nf, array::push(used, mn))
+                    }
+                } else {
+                    let mn_tok = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_tok"));
+                    let mn_txt = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_text"));
+                    let r1 = if array::any(used, fn(u) { u == mn_tok }) {
+                        (cur_f, used)
+                    } else {
+                        let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn_tok), ": Fn(Self) -> Option(par::SyntaxToken) = fn(self) { self.syntax.token_by_field("), fs.field_id), ") };\n");
+                        (nf, array::push(used, mn_tok))
+                    };
+                    if array::any(r1.1, fn(u) { u == mn_txt }) {
+                        r1
+                    } else {
+                        let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(r1.0, "    pub def "), mn_txt), ": Fn(Self) -> Option(String) = fn(self) { self.syntax.token_text_by_field("), fs.field_id), ") };\n");
+                        (nf, array::push(r1.1, mn_txt))
+                    }
+                }
+            } else {
+                let mn = sanitize_method_name(fs.label);
+                if array::any(used, fn(u) { u == mn }) {
+                    sa
+                } else if fs.target_name != "" && array::any(g.nodes, fn(gn) { gn == fs.target_name }) {
+                    let cst = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), fs.target_name), "Node"));
+                    if fs.repeated {
+                        let f_a = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Array("), cst), ") = fn(self) { array::map(self.syntax.children_by_field(");
+                        let nf = fmt::write_str(fmt::write_int(f_a, fs.field_id), "), fn(sub) { { syntax: sub } }) };\n");
+                        (nf, array::push(used, mn))
+                    } else {
+                        let f_a = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Option("), cst), ") = fn(self) { match self.syntax.child_by_field(");
+                        let nf = fmt::write_str(fmt::write_int(f_a, fs.field_id), ") { Some(sub) => Some({ syntax: sub }), None => None } };\n");
+                        (nf, array::push(used, mn))
+                    }
+                } else if fs.repeated {
+                    let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Array(par::SyntaxNode) = fn(self) { self.syntax.children_by_field("), fs.field_id), ") };\n");
+                    (nf, array::push(used, mn))
+                } else {
+                    let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.child_by_field("), fs.field_id), ") };\n");
+                    (nf, array::push(used, mn))
+                }
+            }
+        });
+
+        # 2. Pratt role convenience accessors (infix/prefix/postfix)
+        let p_res = if shape.pratt_role == 2 {
+            let r1 = if array::any(f_res.1, fn(u) { u == "lhs" }) { f_res } else {
+                (fmt::write_str(f_res.0, "    pub def lhs: Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.nth_child(0) };\n"), array::push(f_res.1, "lhs"))
+            };
+            let r2 = if array::any(r1.1, fn(u) { u == "rhs" }) { r1 } else {
+                (fmt::write_str(r1.0, "    pub def rhs: Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.nth_child(1) };\n"), array::push(r1.1, "rhs"))
+            };
+            let r3 = if array::any(r2.1, fn(u) { u == "op_tok" }) { r2 } else {
+                (fmt::write_str(r2.0, "    pub def op_tok: Fn(Self) -> Option(par::SyntaxToken) = fn(self) { self.syntax.first_non_trivia_token() };\n"), array::push(r2.1, "op_tok"))
+            };
+            if array::any(r3.1, fn(u) { u == "op_text" }) { r3 } else {
+                (fmt::write_str(r3.0, "    pub def op_text: Fn(Self) -> Option(String) = fn(self) { self.syntax.first_non_trivia_token_text() };\n"), array::push(r3.1, "op_text"))
+            }
+        } else if shape.pratt_role == 1 {
+            let r1 = if array::any(f_res.1, fn(u) { u == "operand" }) { f_res } else {
+                (fmt::write_str(f_res.0, "    pub def operand: Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.nth_child(0) };\n"), array::push(f_res.1, "operand"))
+            };
+            let r2 = if array::any(r1.1, fn(u) { u == "op_tok" }) { r1 } else {
+                (fmt::write_str(r1.0, "    pub def op_tok: Fn(Self) -> Option(par::SyntaxToken) = fn(self) { self.syntax.first_non_trivia_token() };\n"), array::push(r1.1, "op_tok"))
+            };
+            if array::any(r2.1, fn(u) { u == "op_text" }) { r2 } else {
+                (fmt::write_str(r2.0, "    pub def op_text: Fn(Self) -> Option(String) = fn(self) { self.syntax.first_non_trivia_token_text() };\n"), array::push(r2.1, "op_text"))
+            }
+        } else if shape.pratt_role == 3 {
+            if array::any(f_res.1, fn(u) { u == "base" }) { f_res } else {
+                (fmt::write_str(f_res.0, "    pub def base: Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.nth_child(0) };\n"), array::push(f_res.1, "base"))
+            }
+        } else {
+            f_res
+        };
+
+        # 3. Auto-derived slot accessors
+        let sl_res = array::fold(shape.slots, p_res, fn(sa, sl) {
+            let cur_f = sa.0;
+            let used = sa.1;
+            if sl.is_token {
+                match find_name_idx(g.tokens, sl.name) {
+                    None => sa,
+                    Some(tid) => {
+                        let base = to_snake_ident(sl.name);
+                        if sl.repeated {
+                            let mn = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_toks"));
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Array(par::SyntaxToken) = fn(self) { self.syntax.tokens_of("), tid), ") };\n");
+                                (nf, array::push(used, mn))
+                            }
+                        } else {
+                            let mn_tok = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_tok"));
+                            let mn_txt = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_text"));
+                            let r1 = if array::any(used, fn(u) { u == mn_tok }) {
+                                (cur_f, used)
+                            } else {
+                                let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn_tok), ": Fn(Self) -> Option(par::SyntaxToken) = fn(self) { self.syntax.first_token("), tid), ") };\n");
+                                (nf, array::push(used, mn_tok))
+                            };
+                            if array::any(r1.1, fn(u) { u == mn_txt }) {
+                                r1
+                            } else {
+                                let nf = fmt::write_str(fmt::write_int(fmt::write_str(fmt::write_str(fmt::write_str(r1.0, "    pub def "), mn_txt), ": Fn(Self) -> Option(String) = fn(self) { self.syntax.first_token_text("), tid), ") };\n");
+                                (nf, array::push(r1.1, mn_txt))
+                            }
+                        }
+                    },
+                }
+            } else {
+                match find_name_idx(g.nodes, sl.name) {
+                    None => sa,
+                    Some(cid) => {
+                        let cst = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), sl.name), "Node"));
+                        if sl.repeated {
+                            let mn = plural_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let f_a = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Array("), cst), ") = fn(self) { array::map(self.syntax.children_of(");
+                                let nf = fmt::write_str(fmt::write_int(f_a, cid), "), fn(sub) { { syntax: sub } }) };\n");
+                                (nf, array::push(used, mn))
+                            }
+                        } else {
+                            let mn = sanitize_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let f_a = fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(fmt::write_str(cur_f, "    pub def "), mn), ": Fn(Self) -> Option("), cst), ") = fn(self) { match self.syntax.child(");
+                                let nf = fmt::write_str(fmt::write_int(f_a, cid), ") { Some(sub) => Some({ syntax: sub }), None => None } };\n");
+                                (nf, array::push(used, mn))
+                            }
+                        }
+                    },
+                }
+            }
+        });
+        fmt::write_str(sl_res.0, "};\n\n")
+    });
+
+    # parse_root entry point returning typed root wrapper + owning CstTree
+    let root_st = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), g.root_node), "Node"));
+    let pr0 = fmt::write_str(fmt::write_str(fmt::write_str(nds_fmt, "def parse_root: Fn(String) -> ("), root_st), ", par::CstTree) = fn(src) {\n    let t = parse(src);\n    ({ syntax: t.root_view() }, t)\n};\n\n");
+
+    # pub use self::{ ... };
+    let ex0 = fmt::write_str(pr0, "pub use self::{\n    TLX2_TABLE, TPX1_TABLE,\n    TokenKind, token_from_id, token_to_id, token_kind_of,\n    NodeKind, node_from_id, node_to_id, node_kind_of,\n    LexMode, mode_to_id,\n    grammar, field_name, diagnostics, format_diagnostics, parse, parse_view, parse_root,\n");
+    let ex1 = array::fold(g.nodes, ex0, fn(acc, nm) {
+        fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), nm), "Node,\n")
+    });
+    fmt::render(fmt::write_str(ex1, "};\n"))
+};
+
+# Direct JSON-safe MetaModule emitter embedding precompiled TLX2/TPX1 tables via LitBytes
+# AND the full typed CST frontend (TokenKind, NodeKind, LexMode, *Node wrappers, and accessors).
+def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
+    let no_tp = [].ty!(Array(String));
+    let no_strs = [].ty!(Array(String));
+    let no_exprs = [].ty!(Array(meta::Expr));
+    let no_trefs = [].ty!(Array(meta::TypeRef));
+    let no_attrs = [].ty!(Array(meta::AttrInstance));
+    let no_bounds = [].ty!(Array(meta::ImplBound));
+    let no_fields = [].ty!(Array(meta::FieldDecl));
+    let no_variants = [].ty!(Array(meta::VariantDecl));
+    let zero_loc: meta::Loc = { source: "", start: 0, end: 0 };
+    let sym_empty: Fn(String, String) -> meta::Sym = fn(m, n) { { module: m, name: n } };
+    let local_ty: Fn(String) -> meta::TypeRef = fn(n) { meta::TypeRef::Named((sym_empty("", n), no_trefs)) };
+    let local_var_expr: Fn(String) -> meta::Expr = fn(n) { meta::Expr::Var(n) };
+    let enum_ctor_expr: Fn(String, String) -> meta::Expr = fn(enum_nm, var_nm) {
+        meta::Expr::FieldAccess((meta::Expr::Var(enum_nm), var_nm))
+    };
+    let int_pat: Fn(Int) -> String = fn(idx) { fmt::render(fmt::write_int(fmt::empty(), idx)) };
+    let join_ns: Fn(String, String) -> String = fn(a, b) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::write_str(fmt::empty(), a), "::"), b))
+    };
+    let node_struct_name: Fn(String) -> String = fn(nm) {
+        fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), nm), "Node"))
+    };
+
+    let t_bytes = meta::TypeRef::Bytes;
+    let t_str = meta::TypeRef::String;
+    let t_int = meta::TypeRef::Int;
+    let t_bool = meta::TypeRef::Bool;
+    let t_span = meta::TypeRef::Tuple([t_int, t_int]);
+    let t_grammar = meta::TypeRef::Named((sym_empty("std/parser", "CompiledGrammar"), no_trefs));
+    let t_tree = meta::TypeRef::Named((sym_empty("std/parser", "CstTree"), no_trefs));
+    let t_sn = meta::TypeRef::Named((sym_empty("std/parser", "SyntaxNode"), no_trefs));
+    let t_st = meta::TypeRef::Named((sym_empty("std/parser", "SyntaxToken"), no_trefs));
+    let t_tok_kind = local_ty("TokenKind");
+    let t_node_kind = local_ty("NodeKind");
+    let t_lex_mode = local_ty("LexMode");
+
+    let mk_unit_enum: Fn(String, Array(String)) -> meta::TypeDecl = fn(en_name, names) {
+        {
+            sym: sym_empty("", en_name),
+            kind: meta::TypeKind::Enum,
+            type_params: no_tp,
+            fields: no_fields,
+            variants: array::map(names, fn(nm) {
+                { name: nm, payload: None, attrs: no_attrs, loc: zero_loc }
+            }),
+            attrs: no_attrs,
+            loc: zero_loc,
+        }
+    };
+    let mk_node_struct: Fn(String) -> meta::TypeDecl = fn(nm) {
+        {
+            sym: sym_empty("", node_struct_name(nm)),
+            kind: meta::TypeKind::Struct,
+            type_params: no_tp,
+            fields: [{ name: "syntax", ty: t_sn, attrs: no_attrs, loc: zero_loc }],
+            variants: no_variants,
+            attrs: no_attrs,
+            loc: zero_loc,
+        }
+    };
+    let base_types = [
+        mk_unit_enum("TokenKind", g.tokens),
+        mk_unit_enum("NodeKind", g.nodes),
+        mk_unit_enum("LexMode", g.modes),
+    ];
+    let all_types = array::fold(g.nodes, base_types, fn(acc, nm) {
+        array::push(acc, mk_node_struct(nm))
+    });
+
+    let repr_exprs = array::map(array::enumerate(g.tokens), fn(p) {
+        let rp = match array::get(g.lexer.reprs, p.0) {
+            Some(r) => r,
+            None => lex::TokenRepr::Dynamic,
+        };
+        match rp {
+            lex::TokenRepr::Fixed(s) => meta::Expr::SymRef((sym_empty("std/lexer", "TokenRepr::Fixed"), [meta::Expr::LitString(s)])),
+            lex::TokenRepr::Repeat(u) => meta::Expr::SymRef((sym_empty("std/lexer", "TokenRepr::Repeat"), [meta::Expr::LitString(u)])),
+            lex::TokenRepr::AffixRepeat((pre, fill, suf)) => meta::Expr::SymRef((
+                sym_empty("std/lexer", "TokenRepr::AffixRepeat"),
+                [meta::Expr::TupleLit([meta::Expr::LitString(pre), meta::Expr::LitString(fill), meta::Expr::LitString(suf)])],
+            )),
+            lex::TokenRepr::Dynamic => meta::Expr::SymRef((sym_empty("std/lexer", "TokenRepr::Dynamic"), no_exprs)),
+        }
+    });
+    let str_arr = fn(xs) { meta::Expr::ArrayLit(array::map(xs, fn(s) { meta::Expr::LitString(s) })) };
+    let spec_expr = meta::Expr::RecordLit((
+        sym_empty("std/parser", "PrecompiledGrammarSpec"),
+        [
+            ("name", meta::Expr::LitString(g.name)),
+            ("modes", str_arr(g.modes)),
+            ("tokens", str_arr(g.tokens)),
+            ("nodes", str_arr(g.nodes)),
+            ("fields", str_arr(g.fields)),
+            ("trivia_tokens", str_arr(g.trivia_tokens)),
+            ("root_node", meta::Expr::LitString(g.root_node)),
+            ("error_node", meta::Expr::LitString(g.error_node)),
+            ("error_token", meta::Expr::LitString(g.error_token)),
+            ("reprs", meta::Expr::ArrayLit(repr_exprs)),
+            ("tlx2_table", local_var_expr("TLX2_TABLE")),
+            ("tpx1_table", local_var_expr("TPX1_TABLE")),
+        ],
+    ));
+
+    let tk_from_arms = array::push(
+        array::map(array::enumerate(g.tokens), fn(p) {
+            (int_pat(p.0), no_strs, meta::Expr::Call((local_var_expr("Some"), [enum_ctor_expr("TokenKind", p.1)])))
+        }),
+        ("_", no_strs, local_var_expr("None")),
+    );
+    let tk_to_arms = array::map(array::enumerate(g.tokens), fn(p) {
+        (join_ns("TokenKind", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+    let nk_from_arms = array::push(
+        array::map(array::enumerate(g.nodes), fn(p) {
+            (int_pat(p.0), no_strs, meta::Expr::Call((local_var_expr("Some"), [enum_ctor_expr("NodeKind", p.1)])))
+        }),
+        ("_", no_strs, local_var_expr("None")),
+    );
+    let nk_to_arms = array::map(array::enumerate(g.nodes), fn(p) {
+        (join_ns("NodeKind", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+    let lm_to_arms = array::map(array::enumerate(g.modes), fn(p) {
+        (join_ns("LexMode", p.1), no_strs, meta::Expr::LitInt(p.0))
+    });
+
+    let root_st = node_struct_name(g.root_node);
+    let t_root_st = local_ty(root_st);
+
+    let defs = [
+        { name: "TLX2_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tlx2_hex(g)), loc: None },
+        { name: "TPX1_TABLE", is_pub: True, type_params: no_tp, ty: Some(t_bytes), body: meta::Expr::LitBytes(grammar_tpx1_hex(g)), loc: None },
+        {
+            name: "token_from_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_int], meta::TypeRef::Option(t_tok_kind)))),
+            body: meta::Expr::Lambda((["id"], meta::Expr::Match((local_var_expr("id"), tk_from_arms)))),
+            loc: None,
+        },
+        {
+            name: "token_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_tok_kind], t_int))),
+            body: meta::Expr::Lambda((["k"], meta::Expr::Match((local_var_expr("k"), tk_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "token_kind_of",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_st], meta::TypeRef::Option(t_tok_kind)))),
+            body: meta::Expr::Lambda((["tok"], meta::Expr::Call((local_var_expr("token_from_id"), [meta::Expr::MethodCall((local_var_expr("tok"), "kind", no_exprs))])))),
+            loc: None,
+        },
+        {
+            name: "node_from_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_int], meta::TypeRef::Option(t_node_kind)))),
+            body: meta::Expr::Lambda((["id"], meta::Expr::Match((local_var_expr("id"), nk_from_arms)))),
+            loc: None,
+        },
+        {
+            name: "node_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_node_kind], t_int))),
+            body: meta::Expr::Lambda((["k"], meta::Expr::Match((local_var_expr("k"), nk_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "node_kind_of",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_sn], meta::TypeRef::Option(t_node_kind)))),
+            body: meta::Expr::Lambda((["sn"], meta::Expr::Call((local_var_expr("node_from_id"), [meta::Expr::MethodCall((local_var_expr("sn"), "kind", no_exprs))])))),
+            loc: None,
+        },
+        {
+            name: "mode_to_id",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_lex_mode], t_int))),
+            body: meta::Expr::Lambda((["m"], meta::Expr::Match((local_var_expr("m"), lm_to_arms)))),
+            loc: None,
+        },
+        {
+            name: "grammar",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(t_grammar),
+            body: meta::Expr::SymRef((sym_empty("std/parser", "load_grammar"), [spec_expr])),
+            loc: None,
+        },
+        {
+            name: "field_name",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_int], t_str))),
+            body: meta::Expr::Lambda((["id"], meta::Expr::SymRef((sym_empty("std/parser", "field_name"), [local_var_expr("grammar"), local_var_expr("id")])))),
+            loc: None,
+        },
+        {
+            name: "diagnostics",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_tree, t_str], meta::TypeRef::Array(meta::TypeRef::Named((sym_empty("std/parser", "ParseDiagnostic"), no_trefs)))))),
+            body: meta::Expr::Lambda((["tree", "src"], meta::Expr::SymRef((sym_empty("std/parser", "grammar_diagnostics"), [local_var_expr("grammar"), local_var_expr("tree"), local_var_expr("src")])))),
+            loc: None,
+        },
+        {
+            name: "format_diagnostics",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str, t_tree, t_str], t_str))),
+            body: meta::Expr::Lambda((["filename", "tree", "src"], meta::Expr::SymRef((sym_empty("std/parser", "format_diagnostics"), [local_var_expr("filename"), local_var_expr("grammar"), local_var_expr("tree"), local_var_expr("src")])))),
+            loc: None,
+        },
+        {
+            name: "parse",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], t_tree))),
+            body: meta::Expr::Lambda((["src"], meta::Expr::SymRef((sym_empty("std/parser", "parse_grammar"), [local_var_expr("grammar"), local_var_expr("src")])))),
+            loc: None,
+        },
+        {
+            name: "parse_view",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], t_sn))),
+            body: meta::Expr::Lambda((["src"], meta::Expr::MethodCall((meta::Expr::Call((local_var_expr("parse"), [local_var_expr("src")])), "root_view", no_exprs)))),
+            loc: None,
+        },
+        {
+            name: "parse_root",
+            is_pub: True,
+            type_params: no_tp,
+            ty: Some(meta::TypeRef::Fn(([t_str], meta::TypeRef::Tuple([t_root_st, t_tree])))),
+            body: meta::Expr::Lambda((
+                ["src"],
+                meta::Expr::Block((
+                    [("t", meta::Expr::Call((local_var_expr("parse"), [local_var_expr("src")])))],
+                    meta::Expr::TupleLit([
+                        meta::Expr::RecordLit((
+                            sym_empty("", root_st),
+                            [("syntax", meta::Expr::MethodCall((local_var_expr("t"), "root_view", no_exprs)))],
+                        )),
+                        local_var_expr("t"),
+                    ]),
+                )),
+            )),
+            loc: None,
+        },
+    ];
+
+    let self_syn = meta::Expr::FieldAccess((local_var_expr("self"), "syntax"));
+    let mk_method: Fn(String, meta::TypeRef, meta::Expr) -> meta::InherentMethod = fn(nm, sig, body) {
+        { name: nm, is_pub: True, type_params: no_tp, type_param_bounds: no_bounds, signature: sig, body: body }
+    };
+    let inherent_impls = array::map(array::enumerate(g.nodes), fn(np) {
+        let nid = np.0;
+        let nm = np.1;
+        let st_name = node_struct_name(nm);
+        let t_self = meta::TypeRef::SelfType;
+        let base_methods = [
+            mk_method(
+                "can_cast",
+                meta::TypeRef::Fn(([t_node_kind], t_bool)),
+                meta::Expr::Lambda((
+                    ["k"],
+                    meta::Expr::Binary(("==", meta::Expr::Call((local_var_expr("node_to_id"), [local_var_expr("k")])), meta::Expr::LitInt(nid))),
+                )),
+            ),
+            mk_method(
+                "cast",
+                meta::TypeRef::Fn(([t_sn], meta::TypeRef::Option(t_self))),
+                meta::Expr::Lambda((
+                    ["sn"],
+                    meta::Expr::If((
+                        meta::Expr::Binary(("==", meta::Expr::MethodCall((local_var_expr("sn"), "kind", no_exprs)), meta::Expr::LitInt(nid))),
+                        meta::Expr::Call((
+                            local_var_expr("Some"),
+                            [meta::Expr::RecordLit((sym_empty("", st_name), [("syntax", local_var_expr("sn"))]))],
+                        )),
+                        local_var_expr("None"),
+                    )),
+                )),
+            ),
+            mk_method("syntax", meta::TypeRef::Fn(([t_self], t_sn)), meta::Expr::Lambda((["self"], self_syn))),
+            mk_method(
+                "text",
+                meta::TypeRef::Fn(([t_self], t_str)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "text", no_exprs)))),
+            ),
+            mk_method(
+                "non_trivia_text",
+                meta::TypeRef::Fn(([t_self], t_str)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "non_trivia_text", no_exprs)))),
+            ),
+            mk_method(
+                "span",
+                meta::TypeRef::Fn(([t_self], t_span)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "span", no_exprs)))),
+            ),
+            mk_method(
+                "has_error",
+                meta::TypeRef::Fn(([t_self], t_bool)),
+                meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "has_error", no_exprs)))),
+            ),
+        ];
+        let shape = find_rule_shape_full(g.rule_shapes, nm);
+        let init_used = ["can_cast", "cast", "syntax", "text", "non_trivia_text", "span", "has_error"];
+
+        # 1. Explicit named .field(...) accessors
+        let f_res = array::fold(shape.field_slots, (base_methods, init_used), fn(sa, fs) {
+            let ms = sa.0;
+            let used = sa.1;
+            if fs.field_id <= 0 {
+                sa
+            } else if fs.is_token {
+                let base = to_snake_ident(fs.label);
+                if fs.repeated {
+                    let mn = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_toks"));
+                    if array::any(used, fn(u) { u == mn }) {
+                        sa
+                    } else {
+                        let m = mk_method(
+                            mn,
+                            meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_st))),
+                            meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "tokens_by_field", [meta::Expr::LitInt(fs.field_id)])))),
+                        );
+                        (array::push(ms, m), array::push(used, mn))
+                    }
+                } else {
+                    let mn_tok = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_tok"));
+                    let mn_txt = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_text"));
+                    let r1 = if array::any(used, fn(u) { u == mn_tok }) {
+                        (ms, used)
+                    } else {
+                        let m = mk_method(
+                            mn_tok,
+                            meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_st))),
+                            meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "token_by_field", [meta::Expr::LitInt(fs.field_id)])))),
+                        );
+                        (array::push(ms, m), array::push(used, mn_tok))
+                    };
+                    if array::any(r1.1, fn(u) { u == mn_txt }) {
+                        r1
+                    } else {
+                        let m = mk_method(
+                            mn_txt,
+                            meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_str))),
+                            meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "token_text_by_field", [meta::Expr::LitInt(fs.field_id)])))),
+                        );
+                        (array::push(r1.0, m), array::push(r1.1, mn_txt))
+                    }
+                }
+            } else {
+                let mn = sanitize_method_name(fs.label);
+                if array::any(used, fn(u) { u == mn }) {
+                    sa
+                } else if fs.target_name != "" && array::any(g.nodes, fn(gn) { gn == fs.target_name }) {
+                    let cst = node_struct_name(fs.target_name);
+                    let t_cst = local_ty(cst);
+                    if fs.repeated {
+                        let m = mk_method(
+                            mn,
+                            meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_cst))),
+                            meta::Expr::Lambda((
+                                ["self"],
+                                meta::Expr::SymRef((
+                                    sym_empty("std/array", "map"),
+                                    [
+                                        meta::Expr::MethodCall((self_syn, "children_by_field", [meta::Expr::LitInt(fs.field_id)])),
+                                        meta::Expr::Lambda((
+                                            ["sub"],
+                                            meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))])),
+                                        )),
+                                    ],
+                                )),
+                            )),
+                        );
+                        (array::push(ms, m), array::push(used, mn))
+                    } else {
+                        let m = mk_method(
+                            mn,
+                            meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_cst))),
+                            meta::Expr::Lambda((
+                                ["self"],
+                                meta::Expr::Match((
+                                    meta::Expr::MethodCall((self_syn, "child_by_field", [meta::Expr::LitInt(fs.field_id)])),
+                                    [
+                                        (
+                                            "Some",
+                                            ["sub"],
+                                            meta::Expr::Call((
+                                                local_var_expr("Some"),
+                                                [meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))]))],
+                                            )),
+                                        ),
+                                        ("None", no_strs, local_var_expr("None")),
+                                    ],
+                                )),
+                            )),
+                        );
+                        (array::push(ms, m), array::push(used, mn))
+                    }
+                } else if fs.repeated {
+                    let m = mk_method(
+                        mn,
+                        meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_sn))),
+                        meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "children_by_field", [meta::Expr::LitInt(fs.field_id)])))),
+                    );
+                    (array::push(ms, m), array::push(used, mn))
+                } else {
+                    let m = mk_method(
+                        mn,
+                        meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))),
+                        meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "child_by_field", [meta::Expr::LitInt(fs.field_id)])))),
+                    );
+                    (array::push(ms, m), array::push(used, mn))
+                }
+            }
+        });
+
+        # 2. Pratt role convenience accessors
+        let p_res = if shape.pratt_role == 2 {
+            let r1 = if array::any(f_res.1, fn(u) { u == "lhs" }) { f_res } else {
+                let m = mk_method("lhs", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "nth_child", [meta::Expr::LitInt(0)])))));
+                (array::push(f_res.0, m), array::push(f_res.1, "lhs"))
+            };
+            let r2 = if array::any(r1.1, fn(u) { u == "rhs" }) { r1 } else {
+                let m = mk_method("rhs", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "nth_child", [meta::Expr::LitInt(1)])))));
+                (array::push(r1.0, m), array::push(r1.1, "rhs"))
+            };
+            let r3 = if array::any(r2.1, fn(u) { u == "op_tok" }) { r2 } else {
+                let m = mk_method("op_tok", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_st))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_non_trivia_token", no_exprs)))));
+                (array::push(r2.0, m), array::push(r2.1, "op_tok"))
+            };
+            if array::any(r3.1, fn(u) { u == "op_text" }) { r3 } else {
+                let m = mk_method("op_text", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_str))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_non_trivia_token_text", no_exprs)))));
+                (array::push(r3.0, m), array::push(r3.1, "op_text"))
+            }
+        } else if shape.pratt_role == 1 {
+            let r1 = if array::any(f_res.1, fn(u) { u == "operand" }) { f_res } else {
+                let m = mk_method("operand", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "nth_child", [meta::Expr::LitInt(0)])))));
+                (array::push(f_res.0, m), array::push(f_res.1, "operand"))
+            };
+            let r2 = if array::any(r1.1, fn(u) { u == "op_tok" }) { r1 } else {
+                let m = mk_method("op_tok", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_st))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_non_trivia_token", no_exprs)))));
+                (array::push(r1.0, m), array::push(r1.1, "op_tok"))
+            };
+            if array::any(r2.1, fn(u) { u == "op_text" }) { r2 } else {
+                let m = mk_method("op_text", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_str))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_non_trivia_token_text", no_exprs)))));
+                (array::push(r2.0, m), array::push(r2.1, "op_text"))
+            }
+        } else if shape.pratt_role == 3 {
+            if array::any(f_res.1, fn(u) { u == "base" }) { f_res } else {
+                let m = mk_method("base", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "nth_child", [meta::Expr::LitInt(0)])))));
+                (array::push(f_res.0, m), array::push(f_res.1, "base"))
+            }
+        } else {
+            f_res
+        };
+
+        let sl_res = array::fold(shape.slots, p_res, fn(sa, sl) {
+            let ms = sa.0;
+            let used = sa.1;
+            if sl.is_token {
+                match find_name_idx(g.tokens, sl.name) {
+                    None => sa,
+                    Some(tid) => {
+                        let base = to_snake_ident(sl.name);
+                        if sl.repeated {
+                            let mn = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_toks"));
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_st))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "tokens_of", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        } else {
+                            let mn_tok = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_tok"));
+                            let mn_txt = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), base), "_text"));
+                            let r1 = if array::any(used, fn(u) { u == mn_tok }) {
+                                (ms, used)
+                            } else {
+                                let m = mk_method(
+                                    mn_tok,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_st))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_token", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(ms, m), array::push(used, mn_tok))
+                            };
+                            if array::any(r1.1, fn(u) { u == mn_txt }) {
+                                r1
+                            } else {
+                                let m = mk_method(
+                                    mn_txt,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_str))),
+                                    meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "first_token_text", [meta::Expr::LitInt(tid)])))),
+                                );
+                                (array::push(r1.0, m), array::push(r1.1, mn_txt))
+                            }
+                        }
+                    },
+                }
+            } else {
+                match find_name_idx(g.nodes, sl.name) {
+                    None => sa,
+                    Some(cid) => {
+                        let cst = node_struct_name(sl.name);
+                        let t_cst = local_ty(cst);
+                        if sl.repeated {
+                            let mn = plural_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Array(t_cst))),
+                                    meta::Expr::Lambda((
+                                        ["self"],
+                                        meta::Expr::SymRef((
+                                            sym_empty("std/array", "map"),
+                                            [
+                                                meta::Expr::MethodCall((self_syn, "children_of", [meta::Expr::LitInt(cid)])),
+                                                meta::Expr::Lambda((
+                                                    ["sub"],
+                                                    meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))])),
+                                                )),
+                                            ],
+                                        )),
+                                    )),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        } else {
+                            let mn = sanitize_method_name(sl.name);
+                            if array::any(used, fn(u) { u == mn }) {
+                                sa
+                            } else {
+                                let m = mk_method(
+                                    mn,
+                                    meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_cst))),
+                                    meta::Expr::Lambda((
+                                        ["self"],
+                                        meta::Expr::Match((
+                                            meta::Expr::MethodCall((self_syn, "child", [meta::Expr::LitInt(cid)])),
+                                            [
+                                                (
+                                                    "Some",
+                                                    ["sub"],
+                                                    meta::Expr::Call((
+                                                        local_var_expr("Some"),
+                                                        [meta::Expr::RecordLit((sym_empty("", cst), [("syntax", local_var_expr("sub"))]))],
+                                                    )),
+                                                ),
+                                                ("None", no_strs, local_var_expr("None")),
+                                            ],
+                                        )),
+                                    )),
+                                );
+                                (array::push(ms, m), array::push(used, mn))
+                            }
+                        }
+                    },
+                }
+            }
+        });
+        {
+            target: local_ty(st_name),
+            type_params: no_tp,
+            bounds: no_bounds,
+            methods: sl_res.0,
+            loc: None,
+        }
+    });
+
+    {
+        types: all_types,
+        defs: defs,
+        inherent_impls: inherent_impls,
+        trait_impls: [].ty!(Array(meta::TraitImplDecl)),
+    }
+};
 
 def write_rs_repr: Fn(fmt::Fmt, lex::TokenRepr) -> fmt::Fmt = fn(f, rp) {
     match rp {
@@ -1988,13 +4549,23 @@ pub use self::{
     PrefixRule, InfixRule, PostfixRule, PrattSpec, Pat, RuleDef,
     CompiledParser, ParseOutput,
     CstToken, CstNode, CstChild, CstTree,
+    SyntaxToken, SyntaxNode, SyntaxElement,
+    LineCol, LspPos, LspRange, LineIndex, ParseDiagnostic,
+    line_index, line_of_offset, line_span, line_text, line_col, lsp_pos, lsp_range, offset_of_lsp_pos,
+    token_idx_at_offset, token_at_offset, token_idx_covering_offset, token_covering_offset,
+    ancestors_at_span, ancestors_at_offset, node_at_offset, enclosing_of, covering_node,
+    describe_token_id, error_token_span, grammar_diagnostics, format_diagnostic, format_diagnostics,
     NamedAction, NamedLexRule, NamedPrefixRule, NamedInfixRule, NamedPostfixRule,
-    NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, AutoGrammarSpec, CompiledGrammar,
+    NamedPrattSpec, NamedPat, NamedRuleDef, GrammarSpec, AutoGrammarSpec,
+    ChildSlot, FieldSlot, RuleShape, PrecompiledGrammarSpec, CompiledGrammar,
     tok, expect, ref, node, seq, choice, opt, many, sep_by, delimited,
-    pratt, recover_until, with_mode, required, many_until, try_pat, peek, prefix, infix_left, infix_right, postfix,
-    define_rule, validate_rules, compile, table_bytes, parse_with_lexer,
-    build_tree, parse_tree, is_trivia_kind, token_at, token_text,
-    all_token_indices_raw, all_token_indices, node_text, node_trimmed_span,
+    pratt, recover_until, with_mode, required, many_until, try_pat, peek, field, prefix, infix_left, infix_right, postfix,
+    define_rule, validate_rules, compile, from_table, table_bytes, parse_with_lexer,
+    build_tree, parse_tree, reconstruct_tree, is_trivia_kind, token_at, token_text,
+    all_token_indices_raw, all_token_indices, node_text, non_trivia_text, node_trimmed_span,
+    unwrap_kinds, node_has_error, clean_children,
+    child_field_id, child_by_field, children_by_field, token_by_field, tokens_by_field, token_text_by_field,
+    first_non_trivia_token, first_non_trivia_token_text,
     node_elements, nth_element, child_nodes, child_nodes_of, first_child_node,
     nth_child_node, nth_child_node_of,
     fold_elements, fold_child_nodes, fold_child_nodes_of,
@@ -2004,13 +4575,14 @@ pub use self::{
     lex_rule, lex_rule_in, lex_rule_action, lex_rule_keep, lex_skip, lex_skip_action,
     lex_lits, lex_rules_in, lex_concat,
     n_tok, n_expect, n_ref, n_node, n_seq, n_choice, n_opt, n_many, n_sep_by,
-    n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_try, n_peek, n_prefix, n_infix_left,
-    n_infix_right, n_postfix, n_rule, n_tok_any, compile_grammar, define_grammar,
-    try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id,
+    n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_try, n_peek, n_field, n_prefix, n_infix_left,
+    n_infix_right, n_postfix, n_rule, n_tok_any, compile_grammar, define_grammar, load_grammar,
+    try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id, try_field_id, field_id, field_name,
     token_name, node_name, node_kind_name, tok_kind_name,
     parse_grammar_output, parse_grammar, child_nodes_named, first_child_named,
     first_token_of_named, first_token_text_named, render_grammar_events,
-    grammar_tlx2, grammar_tpx1, grammar_tlx2_hex, grammar_tpx1_hex, emit_rust_bindings,
+    grammar_tlx2, grammar_tpx1, grammar_tlx2_hex, grammar_tpx1_hex,
+    emit_telora_bindings, emit_precompiled_meta_module, emit_rust_bindings,
     reconstruct_from_events, render_events,
-    pack_parser_table, parse_source, parse_cst_native, bytes_to_hex,
+    pack_parser_table, parse_source, parse_cst_native, bytes_to_hex, bytes_to_telora_lit,
 };

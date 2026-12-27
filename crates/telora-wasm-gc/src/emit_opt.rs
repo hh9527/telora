@@ -4,12 +4,26 @@
 use crate::{
     emit::Emitter,
     plan::{Key, child, native_identity, symbol},
-    types::ref_concrete,
+    types::{TY_BOOL, TY_INT, ref_concrete},
 };
 use telora_core::mir::{HirId, HirKind, MemberSelection, Role, SymbolId, TypeConstructor as T, TypeId};
 use wasm_encoder::{AbstractHeapType, BlockType, HeapType, Instruction as I, ValType};
 
 const MAX_FUSION_STAGES: usize = 16;
+
+#[derive(Clone, Copy)]
+enum FusedVal {
+    Boxed(u32),
+    I64(u32),
+    Bool(u32),
+}
+
+struct SavedParamBinding {
+    sym: SymbolId,
+    boxed: Option<u32>,
+    i64_b: Option<u32>,
+    bool_b: Option<u32>,
+}
 
 enum FusedSource {
     Init {
@@ -54,6 +68,13 @@ impl Emitter<'_> {
         if self.mir.staged_calls.contains_key(&call_node) {
             return self.emit_staged_call(call_node).map(Some);
         }
+        if self
+            .self_tco
+            .as_ref()
+            .is_some_and(|c| c.linear_set_calls.contains(&call_node))
+        {
+            return self.emit_linear_array_set(call_node).map(Some);
+        }
         if let Some(v) = self.try_emit_inline_array_hof(call_node)? {
             return Ok(Some(v));
         }
@@ -70,6 +91,53 @@ impl Emitter<'_> {
             return Ok(Some(v));
         }
         self.try_emit_direct_call(call_node)
+    }
+
+    fn emit_linear_array_set(&mut self, call_node: HirId) -> Result<u32, String> {
+        let Some((name, args)) =
+            crate::emit_tco::match_array_call_parts(self.mir, self.plan, self.key, call_node)
+        else {
+            return Err("WasmGC: expected linear array::set call".into());
+        };
+        if name != "set" || args.len() != 3 {
+            return Err("WasmGC: malformed linear array::set call".into());
+        }
+        let arr_expr = args[0];
+        let idx_expr = args[1];
+        let val_expr = args[2];
+        let arr_ty = self.effective_ty(arr_expr)?;
+        let elem_ty = self.mir.types[arr_ty.index()].arguments[0];
+        let output_ty = self.ty(call_node)?;
+        let arr = self.expression(arr_expr)?;
+        let idx64 = self.eval_i64(idx_expr)?;
+        let raw_val = self.expression(val_expr)?;
+        let val = self.adapt(val_expr, self.effective_ty(val_expr)?, elem_ty, raw_val)?;
+        let (view_w, arr_w, start, len) = self.array_len_parts(arr, arr_ty);
+        let out = self.local_val(output_ty);
+        self.extend([
+            I::LocalGet(idx64),
+            I::LocalGet(len),
+            I::I64ExtendI32U,
+            I::I64GeU,
+            I::If(BlockType::Empty),
+        ]);
+        let none_v = self.enum_value(call_node, output_ty, 0, None)?;
+        self.push_local(none_v);
+        self.extend([I::LocalSet(out), I::Else]);
+        self.push_local(arr);
+        self.extend([
+            I::StructGet { struct_type_index: view_w, field_index: 1 },
+            I::LocalGet(start),
+            I::LocalGet(idx64),
+            I::I32WrapI64,
+            I::I32Add,
+        ]);
+        self.push_local(val);
+        self.emit(I::ArraySet(arr_w));
+        let some_v = self.enum_value(call_node, output_ty, 1, Some(arr))?;
+        self.push_local(some_v);
+        self.extend([I::LocalSet(out), I::End]);
+        Ok(out)
     }
 
     fn try_emit_fused_json_stringify(&mut self, call_node: HirId) -> Result<Option<u32>, String> {
@@ -174,9 +242,7 @@ impl Emitter<'_> {
                     "map" | "filter" | "fold" | "enumerate" | "any" | "all" | "find"
                 )
             {
-                let mut args = Vec::new();
-                args.push(receiver);
-                args.extend(self.call_arguments(call_node).ok()?);
+                let args = self.call_arguments(call_node).ok()?;
                 return Some((sdef.name.clone(), args));
             }
         }
@@ -341,33 +407,6 @@ impl Emitter<'_> {
         Some((params, body))
     }
 
-    fn emit_inlined_body(
-        &mut self,
-        params: &[(SymbolId, u32)],
-        body: HirId,
-        expected_ret: TypeId,
-    ) -> Result<u32, String> {
-        let mut saved: Vec<(SymbolId, Option<u32>)> = Vec::with_capacity(params.len());
-        for &(sym, local) in params {
-            saved.push((sym, self.bindings.insert(sym, local)));
-        }
-        let saved_tc = std::mem::take(&mut self.tail_calls);
-        let res = self.expression(body);
-        self.tail_calls = saved_tc;
-        let out = res.and_then(|v| self.adapt(body, self.effective_ty(body)?, expected_ret, v));
-        for (sym, prev) in saved {
-            match prev {
-                Some(old) => {
-                    self.bindings.insert(sym, old);
-                }
-                None => {
-                    self.bindings.remove(&sym);
-                }
-            }
-        }
-        out
-    }
-
     fn block_depth_from(&self, start_pos: usize) -> u32 {
         let mut d = 0i32;
         for insn in &self.code[start_pos..] {
@@ -473,13 +512,154 @@ impl Emitter<'_> {
         ))
     }
 
+    fn materialize_fused_val(
+        &mut self,
+        node: HirId,
+        fv: FusedVal,
+        _ty: TypeId,
+    ) -> Result<u32, String> {
+        match fv {
+            FusedVal::Boxed(l) => Ok(l),
+            FusedVal::I64(l) => self.scalar_int_from(node, l),
+            FusedVal::Bool(l) => self.scalar_bool_from(node, l),
+        }
+    }
+
+    fn unbox_fused_val_i64(&mut self, fv: FusedVal) -> u32 {
+        match fv {
+            FusedVal::I64(l) => l,
+            FusedVal::Boxed(l) => {
+                let out = self.local(ValType::I64);
+                self.push_local(l);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_INT, field_index: 1 },
+                    I::LocalSet(out),
+                ]);
+                out
+            }
+            FusedVal::Bool(_) => unreachable!("WasmGC: expected Int fused value"),
+        }
+    }
+
+    fn unbox_fused_val_bool(&mut self, fv: FusedVal) -> u32 {
+        match fv {
+            FusedVal::Bool(l) => l,
+            FusedVal::Boxed(l) => {
+                let out = self.local(ValType::I32);
+                self.push_local(l);
+                self.extend([
+                    I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
+                    I::LocalSet(out),
+                ]);
+                out
+            }
+            FusedVal::I64(_) => unreachable!("WasmGC: expected Bool fused value"),
+        }
+    }
+
+    fn bind_fused_param(
+        &mut self,
+        p_sym: SymbolId,
+        p_ty: TypeId,
+        cur_val: FusedVal,
+        cur_ty: TypeId,
+        clo_expr: HirId,
+        body: HirId,
+    ) -> Result<SavedParamBinding, String> {
+        let saved = SavedParamBinding {
+            sym: p_sym,
+            boxed: self.bindings.get(&p_sym).copied(),
+            i64_b: self.unboxed_i64_bindings.get(&p_sym).copied(),
+            bool_b: self.unboxed_bool_bindings.get(&p_sym).copied(),
+        };
+        if cur_ty == p_ty && !self.sym_captured_or_subject(body, p_sym) {
+            match self.mir.types[p_ty.index()].constructor {
+                T::Int => {
+                    let l = self.unbox_fused_val_i64(cur_val);
+                    self.unboxed_i64_bindings.insert(p_sym, l);
+                    self.bindings.remove(&p_sym);
+                    self.unboxed_bool_bindings.remove(&p_sym);
+                    return Ok(saved);
+                }
+                T::Bool => {
+                    let l = self.unbox_fused_val_bool(cur_val);
+                    self.unboxed_bool_bindings.insert(p_sym, l);
+                    self.bindings.remove(&p_sym);
+                    self.unboxed_i64_bindings.remove(&p_sym);
+                    return Ok(saved);
+                }
+                _ => {}
+            }
+        }
+        let boxed = self.materialize_fused_val(clo_expr, cur_val, cur_ty)?;
+        let adapted = self.adapt(clo_expr, cur_ty, p_ty, boxed)?;
+        self.bindings.insert(p_sym, adapted);
+        self.unboxed_i64_bindings.remove(&p_sym);
+        self.unboxed_bool_bindings.remove(&p_sym);
+        Ok(saved)
+    }
+
+    fn restore_fused_param(&mut self, saved: SavedParamBinding) {
+        match saved.boxed {
+            Some(old) => {
+                self.bindings.insert(saved.sym, old);
+            }
+            None => {
+                self.bindings.remove(&saved.sym);
+            }
+        }
+        match saved.i64_b {
+            Some(old) => {
+                self.unboxed_i64_bindings.insert(saved.sym, old);
+            }
+            None => {
+                self.unboxed_i64_bindings.remove(&saved.sym);
+            }
+        }
+        match saved.bool_b {
+            Some(old) => {
+                self.unboxed_bool_bindings.insert(saved.sym, old);
+            }
+            None => {
+                self.unboxed_bool_bindings.remove(&saved.sym);
+            }
+        }
+    }
+
+    fn eval_body_fused(
+        &mut self,
+        body: HirId,
+        expected_ty: TypeId,
+        want_unboxed: bool,
+    ) -> Result<FusedVal, String> {
+        let saved_tc = std::mem::take(&mut self.tail_calls);
+        let res = (|| {
+            if want_unboxed
+                && self.mir.value_adjustments[body.index()].is_none()
+                && self.effective_ty(body)? == expected_ty
+            {
+                match self.mir.types[expected_ty.index()].constructor {
+                    T::Int => return self.eval_i64(body).map(FusedVal::I64),
+                    T::Bool => return self.eval_bool_i32(body).map(FusedVal::Bool),
+                    _ => {}
+                }
+            }
+            let v = self.expression(body)?;
+            self.adapt(body, self.effective_ty(body)?, expected_ty, v)
+                .map(FusedVal::Boxed)
+        })();
+        self.tail_calls = saved_tc;
+        res
+    }
+
     fn emit_fused_source_eval(
         &mut self,
         src: &FusedSource,
         sback: Option<(u32, u32, u32)>, // (sback, arr_w, start)
         i_local: u32,
         pair_opt: Option<(SymbolId, HirId, TypeId)>, // (p_sym, body, expected_ret)
-    ) -> Result<(u32, TypeId, Option<u32>), String> {
+        want_unboxed: bool,
+    ) -> Result<(FusedVal, TypeId, Option<u32>), String> {
         match src {
             FusedSource::Init {
                 n_expr: _,
@@ -490,29 +670,17 @@ impl Emitter<'_> {
             } => {
                 let i64_l = self.local(ValType::I64);
                 self.extend([I::LocalGet(i_local), I::I64ExtendI32U, I::LocalSet(i64_l)]);
-                let safe_unbox = self.mir.types[p_ty.index()].constructor == T::Int
-                    && self.mir.value_adjustments[body.index()].is_none()
-                    && !self.sym_captured_or_subject(*body, *p_sym);
-                let val = if safe_unbox {
-                    let prev = self.unboxed_i64_bindings.insert(*p_sym, i64_l);
-                    let saved_tc = std::mem::take(&mut self.tail_calls);
-                    let res = self.expression(*body);
-                    self.tail_calls = saved_tc;
-                    match prev {
-                        Some(old) => {
-                            self.unboxed_i64_bindings.insert(*p_sym, old);
-                        }
-                        None => {
-                            self.unboxed_i64_bindings.remove(p_sym);
-                        }
-                    }
-                    let v = res?;
-                    self.adapt(*body, self.effective_ty(*body)?, *elem_ty, v)?
-                } else {
-                    let idx_s = self.scalar_int_from(*body, i64_l)?;
-                    self.emit_inlined_body(&[(*p_sym, idx_s)], *body, *elem_ty)?
-                };
-                Ok((val, *elem_ty, None))
+                let saved = self.bind_fused_param(
+                    *p_sym,
+                    *p_ty,
+                    FusedVal::I64(i64_l),
+                    *p_ty,
+                    *body,
+                    *body,
+                )?;
+                let val = self.eval_body_fused(*body, *elem_ty, want_unboxed);
+                self.restore_fused_param(saved);
+                Ok((val?, *elem_ty, None))
             }
             FusedSource::Enumerate {
                 xs_expr,
@@ -549,11 +717,11 @@ impl Emitter<'_> {
                     }
                     let v = res?;
                     let mapped = self.adapt(body, self.effective_ty(body)?, expected_ret, v)?;
-                    return Ok((mapped, expected_ret, Some(mapped)));
+                    return Ok((FusedVal::Boxed(mapped), expected_ret, Some(mapped)));
                 }
                 let idx_s = self.scalar_int_from(*xs_expr, i64_l)?;
                 let pair = self.build_struct_from_locals(*xs_expr, *pair_ty, &[idx_s, elem_v])?;
-                Ok((pair, *pair_ty, None))
+                Ok((FusedVal::Boxed(pair), *pair_ty, None))
             }
             FusedSource::Raw { elem_ty, .. } => {
                 let (sb, arr_w, start) = sback.unwrap();
@@ -566,7 +734,7 @@ impl Emitter<'_> {
                     I::ArrayGet(arr_w),
                     I::LocalSet(elem_v),
                 ]);
-                Ok((elem_v, *elem_ty, None))
+                Ok((FusedVal::Boxed(elem_v), *elem_ty, None))
             }
         }
     }
@@ -611,11 +779,11 @@ impl Emitter<'_> {
     fn emit_fused_stages(
         &mut self,
         stages: &[FusedStage],
-        mut cur_val: u32,
+        mut cur_val: FusedVal,
         mut cur_ty: TypeId,
         skip_pos: usize,
         mut skip_first_map: bool,
-    ) -> Result<(u32, TypeId), String> {
+    ) -> Result<(FusedVal, TypeId), String> {
         for stage in stages {
             if skip_first_map {
                 skip_first_map = false;
@@ -632,8 +800,10 @@ impl Emitter<'_> {
                     out_ty,
                     clo_expr,
                 } => {
-                    let arg = self.adapt(*clo_expr, cur_ty, *p_ty, cur_val)?;
-                    cur_val = self.emit_inlined_body(&[(*p_sym, arg)], *body, *out_ty)?;
+                    let saved = self.bind_fused_param(*p_sym, *p_ty, cur_val, cur_ty, *clo_expr, *body)?;
+                    let next = self.eval_body_fused(*body, *out_ty, true);
+                    self.restore_fused_param(saved);
+                    cur_val = next?;
                     cur_ty = *out_ty;
                 }
                 FusedStage::Filter {
@@ -642,9 +812,12 @@ impl Emitter<'_> {
                     body,
                     clo_expr,
                 } => {
-                    let arg = self.adapt(*clo_expr, cur_ty, *p_ty, cur_val)?;
-                    let keep = self.emit_eval_bool_inlined(*p_sym, arg, *body)?;
-                    self.emit(I::LocalGet(keep));
+                    let saved = self.bind_fused_param(*p_sym, *p_ty, cur_val, cur_ty, *clo_expr, *body)?;
+                    let saved_tc = std::mem::take(&mut self.tail_calls);
+                    let keep = self.eval_bool_i32(*body);
+                    self.tail_calls = saved_tc;
+                    self.restore_fused_param(saved);
+                    self.emit(I::LocalGet(keep?));
                     self.emit(I::I32Eqz);
                     let d = self.block_depth_from(skip_pos);
                     self.emit(I::BrIf(d));
@@ -654,24 +827,20 @@ impl Emitter<'_> {
         Ok((cur_val, cur_ty))
     }
 
-    fn emit_eval_bool_inlined(
+    fn emit_eval_bool_fused(
         &mut self,
         p_sym: SymbolId,
-        arg: u32,
+        p_ty: TypeId,
+        cur_val: FusedVal,
+        cur_ty: TypeId,
+        clo_expr: HirId,
         body: HirId,
     ) -> Result<u32, String> {
-        let prev = self.bindings.insert(p_sym, arg);
+        let saved = self.bind_fused_param(p_sym, p_ty, cur_val, cur_ty, clo_expr, body)?;
         let saved_tc = std::mem::take(&mut self.tail_calls);
         let res = self.eval_bool_i32(body);
         self.tail_calls = saved_tc;
-        match prev {
-            Some(old) => {
-                self.bindings.insert(p_sym, old);
-            }
-            None => {
-                self.bindings.remove(&p_sym);
-            }
-        }
+        self.restore_fused_param(saved);
         res
     }
 
@@ -711,7 +880,8 @@ impl Emitter<'_> {
                     I::I32GeU,
                     I::BrIf(1),
                 ]);
-                let (mapped, _, _) = self.emit_fused_source_eval(&src, None, i, None)?;
+                let (mapped_fv, _, _) = self.emit_fused_source_eval(&src, None, i, None, false)?;
+                let mapped = self.materialize_fused_val(call_node, mapped_fv, out_elem_ty)?;
                 self.push_local(dback);
                 self.emit(I::LocalGet(i));
                 self.push_local(mapped);
@@ -766,13 +936,16 @@ impl Emitter<'_> {
                 } else {
                     None
                 };
-                let (sv, st, already_mapped) = self.emit_fused_source_eval(&src, sback, i, pair_opt)?;
+                let (sv, st, already_mapped) =
+                    self.emit_fused_source_eval(&src, sback, i, pair_opt, true)?;
                 let mapped = if let Some(m) = already_mapped {
                     m
                 } else {
                     let (cv, ct) = self.emit_fused_stages(&stages, sv, st, skip_pos, false)?;
-                    let arg = self.adapt(args[1], ct, p_ty, cv)?;
-                    self.emit_inlined_body(&[(p_sym, arg)], body, out_elem_ty)?
+                    let saved = self.bind_fused_param(p_sym, p_ty, cv, ct, args[1], body)?;
+                    let res = self.eval_body_fused(body, out_elem_ty, false);
+                    self.restore_fused_param(saved);
+                    self.materialize_fused_val(call_node, res?, out_elem_ty)?
                 };
                 let idx_l = if has_filter { used } else { i };
                 self.push_local(dback);
@@ -832,13 +1005,14 @@ impl Emitter<'_> {
                     I::Block(BlockType::Empty),
                 ]);
                 let skip_pos = self.code.len();
-                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None)?;
+                let want_unboxed = !stages.is_empty() || matches!(src, FusedSource::Init { .. });
+                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None, want_unboxed)?;
                 let (cv, ct) = self.emit_fused_stages(&stages, sv, st, skip_pos, false)?;
-                let arg = self.adapt(args[1], ct, p_ty, cv)?;
-                let keep = self.emit_eval_bool_inlined(p_sym, arg, body)?;
-                let elem_out = self.adapt(call_node, ct, out_elem_ty, cv)?;
+                let keep = self.emit_eval_bool_fused(p_sym, p_ty, cv, ct, args[1], body)?;
                 self.emit(I::LocalGet(keep));
                 self.emit(I::If(BlockType::Empty));
+                let elem_raw = self.materialize_fused_val(call_node, cv, ct)?;
+                let elem_out = self.adapt(call_node, ct, out_elem_ty, elem_raw)?;
                 self.push_local(dback);
                 self.emit(I::LocalGet(used));
                 self.push_local(elem_out);
@@ -878,7 +1052,8 @@ impl Emitter<'_> {
                 let is_unboxed_int_fold =
                     self.mir.types[output_ty.index()].constructor == T::Int
                         && acc_ty == output_ty
-                        && self.mir.value_adjustments[body.index()].is_none();
+                        && self.mir.value_adjustments[body.index()].is_none()
+                        && !self.sym_captured_or_subject(body, acc_sym);
                 if is_unboxed_int_fold {
                     let init_i64 = self.eval_i64(init_expr)?;
                     let acc_i64 = self.local(ValType::I64);
@@ -896,30 +1071,23 @@ impl Emitter<'_> {
                         I::Block(BlockType::Empty),
                     ]);
                     let skip_pos = self.code.len();
-                    let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None)?;
+                    let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None, true)?;
                     let (cv, ct) = self.emit_fused_stages(&stages, sv, st, skip_pos, false)?;
-                    let elem_arg = self.adapt(clo_expr, ct, elem_ty, cv)?;
-                    let prev_acc = self.unboxed_i64_bindings.insert(acc_sym, acc_i64);
-                    let prev_elem = self.bindings.insert(elem_sym, elem_arg);
+                    let saved_acc = self.bind_fused_param(
+                        acc_sym,
+                        acc_ty,
+                        FusedVal::I64(acc_i64),
+                        output_ty,
+                        clo_expr,
+                        body,
+                    )?;
+                    let saved_elem =
+                        self.bind_fused_param(elem_sym, elem_ty, cv, ct, clo_expr, body)?;
                     let saved_tc = std::mem::take(&mut self.tail_calls);
                     let next_res = self.eval_i64(body);
                     self.tail_calls = saved_tc;
-                    match prev_acc {
-                        Some(old) => {
-                            self.unboxed_i64_bindings.insert(acc_sym, old);
-                        }
-                        None => {
-                            self.unboxed_i64_bindings.remove(&acc_sym);
-                        }
-                    }
-                    match prev_elem {
-                        Some(old) => {
-                            self.bindings.insert(elem_sym, old);
-                        }
-                        None => {
-                            self.bindings.remove(&elem_sym);
-                        }
-                    }
+                    self.restore_fused_param(saved_elem);
+                    self.restore_fused_param(saved_acc);
                     let next_i64 = next_res?;
                     self.extend([
                         I::LocalGet(next_i64),
@@ -952,15 +1120,21 @@ impl Emitter<'_> {
                     I::Block(BlockType::Empty),
                 ]);
                 let skip_pos = self.code.len();
-                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None)?;
+                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None, true)?;
                 let (cv, ct) = self.emit_fused_stages(&stages, sv, st, skip_pos, false)?;
                 let acc_arg = self.adapt(clo_expr, output_ty, acc_ty, acc)?;
-                let elem_arg = self.adapt(clo_expr, ct, elem_ty, cv)?;
-                let next = self.emit_inlined_body(
-                    &[(acc_sym, acc_arg), (elem_sym, elem_arg)],
-                    body,
-                    output_ty,
-                )?;
+                let saved_acc = SavedParamBinding {
+                    sym: acc_sym,
+                    boxed: self.bindings.insert(acc_sym, acc_arg),
+                    i64_b: self.unboxed_i64_bindings.remove(&acc_sym),
+                    bool_b: self.unboxed_bool_bindings.remove(&acc_sym),
+                };
+                let saved_elem =
+                    self.bind_fused_param(elem_sym, elem_ty, cv, ct, clo_expr, body)?;
+                let next_res = self.eval_body_fused(body, output_ty, false);
+                self.restore_fused_param(saved_elem);
+                self.restore_fused_param(saved_acc);
+                let next = self.materialize_fused_val(call_node, next_res?, output_ty)?;
                 self.push_local(next);
                 self.extend([
                     I::LocalSet(acc),
@@ -1007,10 +1181,10 @@ impl Emitter<'_> {
                     I::Block(BlockType::Empty),
                 ]);
                 let skip_pos = self.code.len();
-                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None)?;
+                let want_unboxed = !stages.is_empty() || matches!(src, FusedSource::Init { .. });
+                let (sv, st, _) = self.emit_fused_source_eval(&src, sback, i, None, want_unboxed)?;
                 let (cv, ct) = self.emit_fused_stages(&stages, sv, st, skip_pos, false)?;
-                let arg = self.adapt(args[1], ct, p_ty, cv)?;
-                let pred = self.emit_eval_bool_inlined(p_sym, arg, body)?;
+                let pred = self.emit_eval_bool_fused(p_sym, p_ty, cv, ct, args[1], body)?;
                 match name.as_str() {
                     "any" => {
                         self.extend([I::LocalGet(pred), I::If(BlockType::Empty)]);
@@ -1030,7 +1204,8 @@ impl Emitter<'_> {
                     }
                     "find" => {
                         self.extend([I::LocalGet(pred), I::If(BlockType::Empty)]);
-                        let found = self.enum_value(call_node, output_ty, 1, Some(cv))?;
+                        let cv_boxed = self.materialize_fused_val(call_node, cv, ct)?;
+                        let found = self.enum_value(call_node, output_ty, 1, Some(cv_boxed))?;
                         self.push_local(found);
                         self.emit(I::LocalSet(result));
                         let d = self.block_depth_from(done_pos);

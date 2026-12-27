@@ -28,11 +28,14 @@ pub const POP_REQUIRED: u8 = 13;
 pub const POP_MANY_UNTIL: u8 = 14;
 pub const POP_TRY: u8 = 15;
 pub const POP_PEEK: u8 = 16;
+pub const POP_FIELD: u8 = 17;
 
 pub const EV_START: u8 = 0;
 pub const EV_FINISH: u8 = 1;
 pub const EV_TOKEN: u8 = 2;
 const EV_TOMBSTONE: u8 = 3;
+pub const EV_FIELD_ENTER: u8 = 4;
+pub const EV_FIELD_EXIT: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParserNode {
@@ -651,6 +654,9 @@ enum Frame {
         cp_idx: usize,
     },
     Peek {
+        cp_idx: usize,
+    },
+    CloseField {
         cp_idx: usize,
     },
 }
@@ -1377,6 +1383,23 @@ pub fn parse_source(
                         frames.push(Frame::Peek { cp_idx });
                         frames.push(Frame::Enter { node_id: node.b });
                     }
+                    POP_FIELD => {
+                        let cp_idx = cps.len();
+                        cps.push(Cp {
+                            tok_pos,
+                            ev_len: raw_events.len(),
+                            err_len: errors.len(),
+                            committed: false,
+                            extra: 0,
+                        });
+                        raw_events.push(RawEvent {
+                            kind: EV_FIELD_ENTER,
+                            payload: node.a as u32,
+                            fwd_parent: -1,
+                        });
+                        frames.push(Frame::CloseField { cp_idx });
+                        frames.push(Frame::Enter { node_id: node.b });
+                    }
                     _ => {
                         res_ok = false;
                         res_committed = false;
@@ -1886,6 +1909,22 @@ pub fn parse_source(
                 cps.truncate(cp_idx);
                 res_committed = false;
             }
+            Frame::CloseField { cp_idx } => {
+                let cp = cps[cp_idx];
+                cps.truncate(cp_idx);
+                if res_ok || res_committed {
+                    raw_events.push(RawEvent {
+                        kind: EV_FIELD_EXIT,
+                        payload: 0,
+                        fwd_parent: -1,
+                    });
+                } else {
+                    tok_pos = cp.tok_pos;
+                    raw_events.truncate(cp.ev_len);
+                    errors.truncate(cp.err_len);
+                    peek_tok_pos = usize::MAX;
+                }
+            }
         }
     }
 
@@ -1956,7 +1995,7 @@ pub fn parse_source(
     }
     let mut events = Vec::with_capacity(raw_events.len());
     let mut chain = Vec::new();
-    let mut pending: Vec<u32> = Vec::new();
+    let mut pending: Vec<(u8, u32)> = Vec::new();
     let mut open_depth: usize = 0;
     for (i, ev) in raw_events.iter().enumerate() {
         match ev.kind {
@@ -1976,15 +2015,31 @@ pub fn parse_source(
                         events.push((EV_START, rid));
                         open_depth = 1;
                     } else {
-                        pending.push(rid);
+                        pending.push((EV_START, rid));
                     }
                 }
             }
+            EV_FIELD_ENTER => {
+                pending.push((EV_FIELD_ENTER, ev.payload));
+            }
+            EV_FIELD_EXIT => {
+                if !pending.is_empty() {
+                    for (pk, pv) in pending.drain(..) {
+                        events.push((pk, pv));
+                        if pk == EV_START {
+                            open_depth += 1;
+                        }
+                    }
+                }
+                events.push((EV_FIELD_EXIT, 0));
+            }
             EV_FINISH => {
                 if !pending.is_empty() {
-                    for rid in pending.drain(..) {
-                        events.push((EV_START, rid));
-                        open_depth += 1;
+                    for (pk, pv) in pending.drain(..) {
+                        events.push((pk, pv));
+                        if pk == EV_START {
+                            open_depth += 1;
+                        }
                     }
                 }
                 events.push((EV_FINISH, 0));
@@ -1997,9 +2052,11 @@ pub fn parse_source(
                     .get(tidx)
                     .is_some_and(|&(k, _)| parser.is_trivia(k));
                 if !is_tr && !pending.is_empty() {
-                    for rid in pending.drain(..) {
-                        events.push((EV_START, rid));
-                        open_depth += 1;
+                    for (pk, pv) in pending.drain(..) {
+                        events.push((pk, pv));
+                        if pk == EV_START {
+                            open_depth += 1;
+                        }
                     }
                 }
                 events.push((EV_TOKEN, ev.payload));
@@ -2007,8 +2064,8 @@ pub fn parse_source(
             _ => {}
         }
     }
-    for rid in pending.drain(..) {
-        events.push((EV_START, rid));
+    for (pk, pv) in pending.drain(..) {
+        events.push((pk, pv));
     }
 
     // Silence unused warning on helper (kept for clarity)

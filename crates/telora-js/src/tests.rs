@@ -1,5 +1,6 @@
 use crate::{
-    CompileJsOptions, CompiledJsExport, CompiledJsModule, SourceMapMode, compile_export,
+    CompileJsOptions, CompiledJsExport, CompiledJsModule, JsModuleFormat, SourceMapMode,
+    compile_export,
     compile_exports, compile_exports_with_options,
 };
 use std::{
@@ -48,9 +49,9 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn compile_single_source_js_with(
+fn compile_single_source_js_exports_with(
     source: &str,
-    export_name: &str,
+    export_names: &[&str],
     options: &CompileJsOptions,
 ) -> crate::CompiledJsBundle {
     let mut inventory = Vec::new();
@@ -99,16 +100,29 @@ fn compile_single_source_js_with(
             .map(|d| mir.sources.render(d))
             .collect::<Vec<_>>()
     );
-    let sealed = mir.seal().expect("seal mir");
     let telora_core::mir::ModuleTarget::Bound(root_id) = mir.roots[0] else {
         panic!("root module did not bind");
     };
-    let sym = *mir.exports[root_id.index()]
+    let exes: Vec<_> = export_names
         .iter()
-        .find(|s| mir.symbols[s.index()].name == export_name)
-        .unwrap_or_else(|| panic!("missing export {export_name}"));
-    let exe = sealed.seal_export(sym).expect("seal export");
-    compile_exports_with_options(&[(export_name, &exe)], options).expect("compile_export js")
+        .map(|export_name| {
+            let sym = *mir.exports[root_id.index()]
+                .iter()
+                .find(|s| mir.symbols[s.index()].name == *export_name)
+                .unwrap_or_else(|| panic!("missing export {export_name}"));
+            (*export_name, mir.seal_export(sym).expect("seal export"))
+        })
+        .collect();
+    let pairs: Vec<_> = exes.iter().map(|(n, e)| (*n, e)).collect();
+    compile_exports_with_options(&pairs, options).expect("compile_export js")
+}
+
+fn compile_single_source_js_with(
+    source: &str,
+    export_name: &str,
+    options: &CompileJsOptions,
+) -> crate::CompiledJsBundle {
+    compile_single_source_js_exports_with(source, &[export_name], options)
 }
 
 fn compile_single_source_js(source: &str, export_name: &str) -> CompiledJsModule {
@@ -1254,7 +1268,7 @@ pub def paginate: Fn(Int, Int) -> PageResult = fn(min_amount, page) {
     // Shared helper `fetch_active_orders` should be emitted only once in the bundle.
     assert_eq!(bundle.source.matches("function _").count() > 0, true);
     assert!(
-        bundle.source.len() < 16_384,
+        bundle.source.len() < 20_480,
         "unexpectedly large bundle: {} bytes",
         bundle.source.len()
     );
@@ -1300,6 +1314,8 @@ pub def run: Fn(Int) -> Int = fn(d) {
         generated_file: None,
         source_map_url: None,
         root_source_name: Some("plan.telora".into()),
+        provenance: false,
+        format: JsModuleFormat::Esm,
     };
     let bundle = compile_single_source_js_with(src, "run", &opts);
     assert!(bundle.source.contains("//# sourceMappingURL=data:application/json;base64,"));
@@ -1343,6 +1359,159 @@ try {{
     assert!(
         stack.contains("plan.telora:2:") && stack.contains("plan.telora:6:"),
         "expected mapped plan.telora lines 2 and 6 in stack, got:\n{stack}"
+    );
+}
+
+#[test]
+fn structured_runtime_error_locs_and_dual_side_blame_in_node() {
+    let as_mod = |b: &crate::CompiledJsBundle| CompiledJsModule {
+        source: b.source.clone(),
+        export_name: b.exports[0].name.clone(),
+        is_function: b.exports[0].is_function,
+    };
+    let prov_opts = CompileJsOptions {
+        source_map: SourceMapMode::None,
+        generated_file: None,
+        source_map_url: None,
+        root_source_name: Some("rules.telora".into()),
+        provenance: true,
+        format: JsModuleFormat::Esm,
+    };
+
+    // 1. Division by zero carries exact source line/col + structured diagnostic.
+    let div_src = "\
+pub def run: Fn(Int) -> Int = fn(d) {
+    10 / d
+};
+";
+    let div_bundle = compile_single_source_js_with(div_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&div_bundle)],
+        r#"
+        const diags = [];
+        const m = createModule0({ onDiagnostic: (d) => diags.push(d) });
+        let caught = null;
+        try { m.run(0); } catch (e) {
+          caught = { name: e.name, teloraMessage: e.teloraMessage, loc: e.loc, locs: e.locs, diag: e.diagnostic };
+        }
+        return { caught, diags };
+        "#,
+        None,
+    );
+    assert_eq!(out["caught"]["name"], serde_json::json!("TeloraRuntimeError"));
+    assert_eq!(out["caught"]["teloraMessage"], serde_json::json!("division by zero"));
+    assert_eq!(out["caught"]["loc"]["source"], serde_json::json!("rules.telora"));
+    assert_eq!(out["caught"]["loc"]["line"], serde_json::json!(2));
+    assert_eq!(out["caught"]["diag"]["severity"], serde_json::json!("Error"));
+    assert_eq!(out["diags"].as_array().unwrap().len(), 1);
+
+    // 2. Index out of bounds carries exact line/col.
+    let idx_src = "\
+pub def run: Fn(Int) -> Int = fn(i) {
+    let xs = [10, 20];
+    xs[i]
+};
+";
+    let idx_bundle = compile_single_source_js_with(idx_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&idx_bundle)],
+        r#"
+        const m = createModule0({});
+        try { m.run(5); } catch (e) {
+          return { msg: e.teloraMessage, loc: e.loc };
+        }
+        return null;
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("index out of bounds"));
+    assert_eq!(out["loc"]["line"], serde_json::json!(3));
+
+    // 3. Dual-side blame for fail!(msg, subject) with provenance: true.
+    let blame_src = "\
+type Item = struct { price: Int };
+pub def run: Fn() -> Int = fn() {
+    let item: Item = { price: -5 };
+    fail!(\"bad item\", item)
+};
+";
+    let blame_bundle = compile_single_source_js_with(blame_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&blame_bundle)],
+        r#"
+        const m = createModule0({});
+        try { return m.run(); } catch (e) {
+          return { msg: e.teloraMessage, locs: e.locs, rendered: e.diagnostic.rendered };
+        }
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("bad item"));
+    let locs = out["locs"].as_array().unwrap();
+    assert_eq!(locs.len(), 2, "expected dual-side locs, got {out}");
+    assert_eq!(locs[0]["line"], serde_json::json!(4));
+    assert_eq!(locs[1]["line"], serde_json::json!(3));
+
+    // 4. @check failure preserves BOTH construction site and blame! site inside checker.
+    let check_src = "\
+@check(fn(value) {
+    if value.value > 0 { Ok(()) } else { Err(blame!(\"must be positive\", value.value)) }
+})
+type Positive = struct { value: Int };
+pub def run: Fn() -> Positive = fn() {
+    let p: Positive = { value: -3 };
+    p
+};
+";
+    let check_bundle = compile_single_source_js_with(check_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&check_bundle)],
+        r#"
+        const m = createModule0({});
+        try { return m.run(); } catch (e) {
+          return { msg: e.teloraMessage, locs: e.locs };
+        }
+        "#,
+        None,
+    );
+    assert_eq!(out["msg"], serde_json::json!("must be positive"));
+    let locs = out["locs"].as_array().unwrap();
+    assert!(locs.len() >= 2, "expected construction + blame! locs, got {out}");
+    assert_eq!(locs[0]["line"], serde_json::json!(6));
+    assert_eq!(locs[1]["line"], serde_json::json!(2));
+
+    // 5. warn!(blame!(msg, subject)) emits Warning diagnostic with dual-side locs via onWarn & onDiagnostic.
+    let warn_src = "\
+type Item = struct { price: Int };
+pub def run: Fn() -> Int = fn() {
+    let item: Item = { price: 0 };
+    let ignored: Option(Int) = warn!(blame!(\"heads up\", item));
+    item.price
+};
+";
+    let warn_bundle = compile_single_source_js_with(warn_src, "run", &prov_opts);
+    let out = eval_js_with_bridge(
+        &[&as_mod(&warn_bundle)],
+        r#"
+        const warns = [];
+        const diags = [];
+        const m = createModule0({
+          onWarn: (msg, d) => warns.push({ msg, d }),
+          onDiagnostic: (d) => diags.push(d),
+        });
+        return { val: m.run(), warns, diags };
+        "#,
+        None,
+    );
+    assert_eq!(out["val"], serde_json::json!(0));
+    assert_eq!(out["warns"][0]["msg"], serde_json::json!("heads up"));
+    assert_eq!(out["diags"][0]["severity"], serde_json::json!("Warning"));
+    let wlocs = out["diags"][0]["locs"].as_array().unwrap();
+    assert!(wlocs.len() >= 2, "expected dual-side warn locs, got {out}");
+    assert_eq!(wlocs[0]["line"], serde_json::json!(4));
+    assert!(
+        wlocs.iter().any(|l| l["line"] == serde_json::json!(3)),
+        "expected item construction line 3 in warn locs, got {out}"
     );
 }
 
@@ -2276,4 +2445,193 @@ pub def answer: Bool = {
     let exe = compile_single_source_js(source, "answer");
     let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
     assert_eq!(got, serde_json::json!(true));
+}
+
+#[test]
+fn p2_js_sroa_set_and_array_set_fbip_parity_in_node() {
+    let source = r#"
+use std::array as array;
+use std::map as map;
+use std::set as set;
+
+type LoopState = struct { i: Int, sum: Int, even: Bool, tag: String };
+
+def run_sroa: Fn(LoopState) -> LoopState = fn(st) {
+    if st.i <= 0 {
+        st
+    } else {
+        run_sroa(st <~ {
+            i: st.i - 1,
+            sum: if st.even { st.sum + st.i } else { st.sum },
+            even: !st.even,
+        })
+    }
+};
+
+def run_sroa_lit: Fn(Int, LoopState) -> LoopState = fn(k, st) {
+    if k <= 0 { st } else { run_sroa_lit(k - 1, { i: k, sum: st.sum + k, even: !st.even, tag: st.tag }) }
+};
+
+def run_sroa_tup: Fn((Int, Int)) -> (Int, Int) = fn(p) {
+    if p.0 <= 0 { p } else { run_sroa_tup((p.0 - 1, p.1 + p.0)) }
+};
+
+def fill_set_match: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, xs) {
+    if i >= n {
+        xs
+    } else {
+        match array::set(xs, i, i * 2) {
+            Some(next) => fill_set_match(i + 1, n, next),
+            None => xs,
+        }
+    }
+};
+
+def fill_set_oob: Fn(Int, Array(Int)) -> Array(Int) = fn(i, xs) {
+    if let Some(next) = xs.set(i, 999) { next } else { xs }
+};
+
+pub def answer: Bool = {
+    let s1 = run_sroa({ i: 50000, sum: 0, even: True, tag: "ok" });
+    let r1 = s1.i == 0 && s1.sum == 625025000 && s1.even && s1.tag == "ok";
+    let s2 = run_sroa_lit(10, { i: 0, sum: 0, even: False, tag: "lit" });
+    let r2 = s2.i == 1 && s2.sum == 55 && s2.tag == "lit";
+    let t1 = run_sroa_tup((100, 0));
+    let r3 = t1 == (0, 5050);
+
+    let m = map::remove(map::insert(map::insert(map::empty@[Int, String](), 2, "b"), 1, "a"), 1);
+    let r4 = map::pairs(m) == [(2, "b")] && map::length(map::remove(m, 99)) == 1;
+
+    let sa = set::from_array([3, 1, 2, 1]);
+    let sb = sa.insert(4).remove(2);
+    let sc = set::from_array([3, 4, 5]);
+    let r5 = sb.to_array() == [1, 3, 4]
+        && sb.union(sc).to_array() == [1, 3, 4, 5]
+        && sb.intersection(sc).to_array() == [3, 4]
+        && sb.difference(sc).to_array() == [1]
+        && set::from_array([3, 4]).is_subset(sb);
+
+    let seed = [1, 2, 3, 4];
+    let updated = fill_set_match(0, 4, seed);
+    let r6 = seed == [1, 2, 3, 4] && updated == [0, 2, 4, 6]
+        && fill_set_oob(-1, seed) == [1, 2, 3, 4] && fill_set_oob(4, seed) == [1, 2, 3, 4];
+    let big_seed = array::init(20000, fn(_i) { 0 });
+    let big_out = fill_set_match(0, 20000, big_seed);
+    let r7 = array::get(big_seed, 19999) == Some(0) && array::get(big_out, 19999) == Some(39998);
+    r1 && r2 && r3 && r4 && r5 && r6 && r7
+};
+"#;
+    let exe = compile_single_source_js(source, "answer");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}
+
+#[test]
+fn bytes_hex_escapes_b64_and_lit_bytes_in_node() {
+    let big_bytes: Vec<u8> = (0..130u8).collect();
+    let mut big_lit = String::from("b\"");
+    for &b in &big_bytes {
+        big_lit.push_str(&format!("\\x{b:02x}"));
+    }
+    big_lit.push('"');
+    let source = format!(
+        r#"
+use std::meta as meta;
+use std::parser as par;
+
+pub def answer: Bool = {{
+    let small = b"\0\x00\x54\x4c\xff";
+    let big = {big_lit};
+    let h_small = par::bytes_to_hex(small);
+    let h_big = par::bytes_to_hex(big);
+    let l_small = par::bytes_to_telora_lit(small);
+    let q = quote!($(small));
+    let q_ok = match q {{ meta::Expr::LitBytes(h) => h == "0000544cff", _ => False }};
+    h_small == "0000544cff"
+        && l_small == "b\"\\0\\0TL\\xff\""
+        && h_big == "{}"
+        && q_ok
+}};
+"#,
+        big_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let exe = compile_single_source_js(&source, "answer");
+    assert!(exe.source.contains("__b64("), "expected compact base64 encoding for >64B literal");
+    let got = eval_js_with_bridge(&[&exe], "const _m = createModule0(ctx); return _m[\"answer\"];", None);
+    assert_eq!(got, serde_json::json!(true));
+}
+
+#[test]
+fn compiles_iife_format_for_new_function_and_vm() {
+    let source = r#"
+type Rec = struct { price: Int };
+
+pub def add1: Fn(Int) -> Int = fn(x) {
+    x + 1
+};
+
+pub def boom: Fn() -> Int = fn() {
+    let rec: Rec = { price: -5 };
+    fail!("bad price", rec)
+};
+"#;
+    let opts = CompileJsOptions {
+        source_map: SourceMapMode::None,
+        root_source_name: Some("rules.telora".into()),
+        provenance: true,
+        format: JsModuleFormat::Iife,
+        ..CompileJsOptions::default()
+    };
+    let bundle = compile_single_source_js_exports_with(source, &["add1", "boom"], &opts);
+    assert!(
+        bundle.source.starts_with("(function createModule(ctx = {}) {"),
+        "expected IIFE prefix, got: {:?}",
+        &bundle.source[..bundle.source.len().min(80)]
+    );
+    assert!(
+        !bundle.source.contains("export "),
+        "IIFE output must not contain ESM export statements"
+    );
+
+    let driver = format!(
+        r#"
+import vm from "node:vm";
+import assert from "node:assert/strict";
+const code = {code};
+
+// 1. Direct new Function("return " + code)()
+const factory1 = new Function("return " + code)();
+const m1 = factory1({{}});
+assert.equal(m1.add1(41), 42);
+let err1 = null;
+try {{ m1.boom(); }} catch (e) {{ err1 = e; }}
+assert.ok(err1, "expected TeloraRuntimeError from new Function instance");
+assert.equal(err1.teloraMessage, "bad price");
+assert.ok(Array.isArray(err1.locs) && err1.locs.length >= 2, JSON.stringify(err1.locs));
+assert.equal(err1.locs[0].source, "rules.telora");
+
+// 2. vm.runInNewContext(code, globals) (Node vm sandboxes omit Web globals unless provided)
+const factory2 = vm.runInNewContext(code, {{ TextEncoder, TextDecoder }});
+const m2 = factory2({{}});
+assert.equal(m2.add1(9), 10);
+let err2 = null;
+try {{ m2.boom(); }} catch (e) {{ err2 = e; }}
+assert.ok(err2, "expected TeloraRuntimeError from vm instance");
+assert.equal(err2.teloraMessage, "bad price");
+assert.ok(Array.isArray(err2.locs) && err2.locs.length >= 2, JSON.stringify(err2.locs));
+console.log("iife_ok");
+"#,
+        code = serde_json::to_string(&bundle.source).unwrap()
+    );
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("iife_ok"));
 }

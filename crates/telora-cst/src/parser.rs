@@ -178,6 +178,7 @@ pub(crate) enum Frame {
         first: bool,
     },
     ParamAfterName,
+    ParamAfterSpliceName,
     IfAfterCond,
     IfAfterThen,
     IfLetAfterEq,
@@ -309,6 +310,7 @@ impl<'a> Parser<'a> {
             | Frame::ClosureAfterArrow
             | Frame::ParamsList { .. }
             | Frame::ParamAfterName
+            | Frame::ParamAfterSpliceName
             | Frame::IfAfterCond
             | Frame::IfAfterThen
             | Frame::IfLetAfterEq
@@ -547,7 +549,32 @@ impl<'a> Parser<'a> {
             | Token::RawStringStart
             | Token::MultiStringStart
             | Token::MultiRawStringStart => self.after_string_is_colon(1),
+            Token::Dollar if t2 == Token::LParen => {
+                self.nth(3) == Token::Ellipsis || self.after_dollar_paren_is_colon(1)
+            }
             _ => false,
+        }
+    }
+
+    fn after_dollar_paren_is_colon(&self, start_offset: usize) -> bool {
+        if self.nth(start_offset) != Token::Dollar || self.nth(start_offset + 1) != Token::LParen {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut k = start_offset + 1;
+        loop {
+            match self.nth(k) {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return self.nth(k + 1) == Token::Colon;
+                    }
+                }
+                Token::EOF => return false,
+                _ => {}
+            }
+            k += 1;
         }
     }
 
