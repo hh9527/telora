@@ -356,3 +356,10 @@ cargo test --release --workspace -- --ignored
 cd tree-sitter-telora
 npx tree-sitter test
 ```
+
+## WasmGC 模型的运行时 Host
+
+安装 Rust 目标 `rustup target add wasm32-unknown-unknown` 后，执行 `just build-host-wasm`。
+产物 `target/telora-host.wasm` 仅提供模型运行时，关闭默认的编译器特性，使用仓库的 `Cargo.lock`。
+调用方可用 `just build-host-wasm /absolute/path/to/target` 指定独立的 Cargo 构建和输出目录。
+模型编译器与 Host 应从同一提交构建。

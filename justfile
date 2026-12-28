@@ -29,3 +29,13 @@ install-into-helix:
     [ -f "$RUNTIME/grammars/telora.so" ] || printf '提示：缺少 %s/grammars/telora.so，可运行 hx --grammar build\n' "$RUNTIME"
     grep -q 'name = "telora"' "$HELIX_DIR/languages.toml" 2>/dev/null || printf '提示：%s/languages.toml 缺少 telora 的语言配置\n' "$HELIX_DIR"
     printf '完成：查询已同步到 %s，重启 hx 后生效\n' "$TO"
+
+# 构建供 WasmGC 模型使用的纯运行时 Host，独立于编译器的构建特性。
+build-host-wasm target_dir="target":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target={{quote(target_dir)}}
+    cargo build --locked --release --package telora-host-wasm --no-default-features \
+      --target wasm32-unknown-unknown --target-dir "$target"
+    # 独立命名，避免后续带 compiler 特性的 Cargo 构建覆盖运行时。
+    cp "$target/wasm32-unknown-unknown/release/telora_host.wasm" "$target/telora-host.wasm"
