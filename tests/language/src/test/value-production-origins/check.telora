@@ -19,10 +19,10 @@ def verify: Fn(Value) -> Bool = fn(record) {
         Some(Value::Array(labels)) => labels,
         _ => [],
     };
-    # Every subject here was produced in this module, never a native declaration.
+    // Every subject here was produced in this module, never a native declaration.
     array::all(labels, fn(label) { support::string_field_contains(label, "source", "value-production-origins/testee") })
         && match support::record_field(record, "message") {
-            # Every argument keeps its own position, including repeated origins.
+            // Every argument keeps its own position, including repeated origins.
             Some(Value::String("forwarded")) => array::length(labels) == 9
                 && line(labels, 2) == line(labels, 1)
                 && line(labels, 8) == line(labels, 1) + 2,

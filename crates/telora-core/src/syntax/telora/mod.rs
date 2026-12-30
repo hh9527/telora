@@ -84,6 +84,24 @@ fn finish_parse_cancellable(
             diagnostics.push(diagnostic);
         }
     }
+    for index in 0..syntax.node_count() {
+        if index % 1024 == 0 && cancelled() {
+            return None;
+        }
+        let node = cst::NodeRef(index);
+        if matches!(syntax.get(node), cst::Node::Token(Token::LegacyComment, _)) {
+            diagnostics.push(crate::source::Diagnostic {
+                severity: crate::source::Severity::Warning,
+                message:
+                    "deprecated '#' line comment; use '//' instead (run 'telora fix' to migrate)"
+                        .into(),
+                locs: vec![
+                    crate::source::Location::from_usize(source_id, syntax.span(node))
+                        .expect("lexer span fits registered source"),
+                ],
+            });
+        }
+    }
     diagnostics.sort_by_key(|diagnostic| diagnostic.locs.first().map_or(u32::MAX, |loc| loc.start));
     if cancelled() {
         return None;

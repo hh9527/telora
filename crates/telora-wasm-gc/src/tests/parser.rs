@@ -104,9 +104,9 @@ fn with_mode_contextual_lifetime_vs_char_parity() {
 use std::lexer as lex;
 use std::parser as par;
 
-# Tokens:
-#   0: KwLet  1: Ident  2: Colon  3: Eq  4: Semi  5: Plus
-#   6: CharLit  7: Lifetime  8: Int  9: Spaces  10: Error
+// Tokens:
+//   0: KwLet  1: Ident  2: Colon  3: Eq  4: Semi  5: Plus
+//   6: CharLit  7: Lifetime  8: Int  9: Spaces  10: Error
 type K = enum {{ KwLet, Ident, Colon, Eq, Semi, Plus, CharLit, Lifetime, Int, Spaces, Error }};
 def k_from_id: Fn(Int) -> K = fn(i) {{
     match i {{
@@ -131,22 +131,22 @@ def l_rules: Array(lex::RuleSpec) = [
     lex::rule(4, lex::lit(";")),
     lex::rule(5, lex::lit("+")),
     lex::rule(9, lex::plus(lex::lit(" "))),
-    # Mode 0: 'a' -> CharLit(6)
+    // Mode 0: 'a' -> CharLit(6)
     lex::rule(6, lex::seq([lex::byte(39), lex::class_of(bs_char_inner), lex::byte(39)])),
-    # Mode 1: 'ident -> Lifetime(7)
+    // Mode 1: 'ident -> Lifetime(7)
     lex::rule_in(1, 7, lex::seq([lex::byte(39), lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
-    # Also share trivia/ident in Mode 1
+    // Also share trivia/ident in Mode 1
     lex::rule_in(1, 9, lex::plus(lex::lit(" "))),
     lex::rule_in(1, 1, lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
-    # Mode 0 ident & int
+    // Mode 0 ident & int
     lex::rule(1, lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
     lex::rule(8, lex::plus(lex::class_of(bs_digit))),
 ];
 
 def lx: lex::Lexer(K) = lex::compile(11, l_rules, k_from_id, 10);
 
-# Rules:
-#   0: LetStmt  1: TypeAnn  2: Expr  3: BinaryExpr  4: ErrorNode
+// Rules:
+//   0: LetStmt  1: TypeAnn  2: Expr  3: BinaryExpr  4: ErrorNode
 def p_rules: Array(par::RuleDef) = [
     par::define_rule(0, par::seq([
         par::tok(0),
@@ -251,7 +251,7 @@ def l_rules: Array(lex::RuleSpec) = [
 
 def lx: lex::Lexer(K) = lex::compile(8, l_rules, k_from_id, 7);
 
-# Rules: 0: Stmt, 1: Expr, 2: BinExpr, 3: ErrNode
+// Rules: 0: Stmt, 1: Expr, 2: BinExpr, 3: ErrNode
 def p_rules: Array(par::RuleDef) = [
     par::define_rule(0, par::seq([
         par::tok(0),
@@ -289,7 +289,7 @@ pub def answer: (String, (Int, Int), Option(String), Int, Int, Array(String), Bo
         None => [].ty!(Array(String)),
     }};
     let non_trivia_cnt = array::length(par::all_token_indices(tree, tree.root));
-    # Zero-alloc traversal helpers parity
+    // Zero-alloc traversal helpers parity
     let el_cnt = par::fold_elements(tree, tree.root, 0, fn(a, _ch) {{ a + 1 }});
     let ch_cnt = par::fold_child_nodes(tree.root, 0, fn(a, _nd) {{ a + 1 }});
     let expr_cnt = par::fold_child_nodes_of(tree.root, 1, 0, fn(a, _nd) {{ a + 1 }});
@@ -1264,7 +1264,7 @@ def g: par::CompiledGrammar = par::compile_grammar({{
     root_node: "Root",
     error_node: "ErrorNode",
     lex_rules: [
-        # Normal
+        // Normal
         par::lex_rule_action("Normal", "MultiStrStart", lex::lit("\"\"\""), par::act_push("MultiAfterOpen")),
         par::lex_rule_action("Normal", "RawStart", lex::seq([lex::lit("r"), lex::star(lex::byte(35)), lex::lit("\"")]), par::act_push_with_len("Raw", 2)),
         par::lex_rule_action("Normal", "StrStart", lex::byte(34), par::act_push("Str")),
@@ -1280,7 +1280,7 @@ def g: par::CompiledGrammar = par::compile_grammar({{
         par::lex_rule_in("Normal", "Ident", lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_alnum))])),
         par::lex_rule_in("Normal", "Int", lex::plus(lex::class_of(bs_digit))),
 
-        # Double-quoted string
+        // Double-quoted string
         par::lex_rule_action("Str", "StrEnd", lex::byte(34), par::act_pop),
         par::lex_rule_in("Str", "EscUnicode", esc_unicode),
         par::lex_rule_in("Str", "EscAscii", esc_ascii),
@@ -1288,7 +1288,7 @@ def g: par::CompiledGrammar = par::compile_grammar({{
         par::lex_rule_in("Str", "EscUnknown", lex::byte(92)),
         par::lex_rule_in("Str", "StrText", lex::plus(lex::class_of(bs_str_plain))),
 
-        # Concat string with nested \{{ ... }} interpolation
+        // Concat string with nested \{{ ... }} interpolation
         par::lex_rule_action("Concat", "ConcatEnd", lex::byte(96), par::act_pop),
         par::lex_rule_action("Concat", "InterpStart", lex::lit("\\{{"), par::act_push("Normal")),
         par::lex_rule_in("Concat", "EscUnicode", esc_unicode),
@@ -1297,11 +1297,11 @@ def g: par::CompiledGrammar = par::compile_grammar({{
         par::lex_rule_in("Concat", "EscUnknown", lex::byte(92)),
         par::lex_rule_in("Concat", "StrText", lex::plus(lex::class_of(bs_concat_plain))),
 
-        # Raw string r#*"..."#*
+        // Raw string r#*"..."#*
         par::lex_rule_action("Raw", "RawEnd", lex::seq([lex::byte(34), lex::star(lex::byte(35))]), par::act_pop_if_len_ge(1, "StrText")),
         par::lex_rule_keep("Raw", "StrText", lex::plus(lex::class_of(bs_raw_plain)), par::act_stay),
 
-        # Multiline block string """\n  | ...\n  """
+        // Multiline block string """\n  | ...\n  """
         par::lex_rule_in("MultiAfterOpen", "Space", lex::plus(lex::class_of(bs_hws))),
         par::lex_rule_action("MultiAfterOpen", "Lf", lex::byte(10), par::act_switch("MultiLineStart")),
         par::lex_rule_in("MultiAfterOpen", "Error", lex::plus(lex::class_of(bs_after_open_err))),
@@ -1535,7 +1535,7 @@ def g: par::CompiledGrammar = par::compile_grammar({{
         par::lex_rule_in("Normal", "Float", lex::seq([lex::plus(lex::class_of(bs_digit)), lex::lit("."), lex::plus(lex::class_of(bs_digit))])),
         par::lex_rule_in("Normal", "Int", lex::plus(lex::class_of(bs_digit))),
 
-        # AfterDot suppresses Float so `x.0.1` lexes `0` and `1` as Int!
+        // AfterDot suppresses Float so `x.0.1` lexes `0` and `1` as Int!
         par::lex_rule_in("AfterDot", "Space", lex::plus(lex::byte(32))),
         par::lex_rule_in("AfterDot", "KwUse", lex::lit("use")),
         par::lex_rule_in("AfterDot", "Dot", lex::lit(".")),
@@ -2231,24 +2231,24 @@ def g: par::CompiledGrammar = par::define_grammar({
 });
 
 pub def answer: (Int, String, Int, Int, Int, Int, Int, Int, String, String, String, String, String, Int, String) = {
-    # 1) LineIndex with CRLF, CJK (3B, UTF-16=1), and Emoji (4B, UTF-16=2)
+    // 1) LineIndex with CRLF, CJK (3B, UTF-16=1), and Emoji (4B, UTF-16=2)
     let sample = "let a = 甲😀;\r\nlet b = 1;";
     let li = par::line_index(sample);
-    let after_emoji = 15; # "let a = "(8) + "甲"(3) + "😀"(4)
+    let after_emoji = 15; // "let a = "(8) + "甲"(3) + "😀"(4)
     let lc = li.line_col(after_emoji);
     let lp = li.lsp_pos(after_emoji);
     let inv_exact = li.offset_of(lp);
-    let inv_mid = li.offset_of({ line: 0, character: 10 }); # inside surrogate pair -> clamp to byte 11
-    let inv_l2 = li.offset_of({ line: 1, character: 4 }); # "let " on line 2 -> byte 14 + 4 = 18
+    let inv_mid = li.offset_of({ line: 0, character: 10 }); // inside surrogate pair -> clamp to byte 11
+    let inv_l2 = li.offset_of({ line: 1, character: 4 }); // "let " on line 2 -> byte 14 + 4 = 18
 
-    # 2) Offset navigation
+    // 2) Offset navigation
     let ok_src = "let foo = 1 + 2;\n";
     let tree = g.parse(ok_src);
     let tok_inside = match tree.token_at_offset(5) { Some(tk) => tk.text(), None => "" };
     let tok_left_edge = match tree.token_covering_offset(4) { Some(tk) => tk.text(), None => "" };
     let tok_right_edge = match tree.token_covering_offset(7) { Some(tk) => tk.text(), None => "" };
     let tok_eof = match tree.token_covering_offset(17) { Some(tk) => tk.text(), None => "" };
-    let anc = tree.ancestors_at_offset(10); # "1" inside BinaryExpr inside Expr inside LetStmt inside Program
+    let anc = tree.ancestors_at_offset(10); // "1" inside BinaryExpr inside Expr inside LetStmt inside Program
     let inner_name = g.node_name(tree.node_at_offset(10).kind());
     let enc_stmt = match tree.enclosing_of(10, g.node_id("LetStmt")) {
         Some(sn) => g.node_name(sn.kind()),
@@ -2256,7 +2256,7 @@ pub def answer: (Int, String, Int, Int, Int, Int, Int, Int, String, String, Stri
     };
     let cov_name = g.node_name(tree.covering_node(10, 15).kind());
 
-    # 3) Friendly diagnostics & snippet rendering
+    // 3) Friendly diagnostics & snippet rendering
     let bad_src = "let x = 1\nlet y = ;";
     let bad_tree = g.parse(bad_src);
     let diags = g.diagnostics(bad_tree, bad_src);
@@ -2444,18 +2444,18 @@ pub def answer: (Bool, Bool, String, String, String, String, String, String, Str
     let s0_init = match s0.init() { Some(n) => n.text(), None => "" };
     let s0_cond = match s0.cond() { Some(n) => n.text(), None => "" };
     let s0_alias = match s0.alias_text() { Some(s) => s, None => "" };
-    # Optional init is ABSENT in s1; cond() MUST still be "42", init() MUST be None!
+    // Optional init is ABSENT in s1; cond() MUST still be "42", init() MUST be None!
     let s1_init = match s1.init() { Some(n) => n.text(), None => "<none>" };
     let s1_cond = match s1.cond() { Some(n) => n.text(), None => "" };
     let s1_alias = match s1.alias_text() { Some(s) => s, None => "<none>" };
 
-    # Leading trivia before alias token stays unlabeled (field_id == 0)
+    // Leading trivia before alias token stays unlabeled (field_id == 0)
     let alias_unlabeled_ok = match s0.alias_tok() {
         Some(tk) => tk.text() == "x" && !tk.is_trivia(),
         None => False,
     };
 
-    # Pratt Binary / Unary / Nav + unwrap_kinds + non_trivia_text
+    // Pratt Binary / Unary / Nav + unwrap_kinds + non_trivia_text
     let must_sn = fn(o: Option(par::SyntaxNode)) { match o { Some(x) => x, None => fail!("missing SyntaxNode") } };
     let must_expr = fn(o: Option(ExprNode)) { match o { Some(x) => x, None => fail!("missing ExprNode") } };
     let bin = match BinaryExprNode::cast(must_sn(must_expr(s0.cond()).syntax().nth_child(0))) {
@@ -2478,7 +2478,7 @@ pub def answer: (Bool, Bool, String, String, String, String, String, String, Str
     let nav_base = must_sn(nav.base()).non_trivia_text();
     let nav_role = match nav.role_text() { Some(s) => s, None => "" };
 
-    # Error isolation + diagnostics + field_name
+    // Error isolation + diagnostics + field_name
     let bad_src = "for 1; 2;\nfor ; ;\nfor 3; 4;\n";
     let bad_pair = parse_root(bad_src);
     let bad_root = bad_pair.0;

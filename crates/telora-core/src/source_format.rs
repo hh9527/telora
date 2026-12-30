@@ -18,7 +18,11 @@ pub fn format(source: &str, width: usize) -> Result<String, String> {
     let mut database = crate::SourceDatabase::default();
     let id = database.add("<fmt>", source);
     let original = crate::syntax::telora::parse(id, source);
-    if let Some(error) = original.diagnostics.first() {
+    if let Some(error) = original
+        .diagnostics
+        .iter()
+        .find(|d| d.severity == crate::source::Severity::Error)
+    {
         return Err(database.render(error));
     }
     let doc = Formatter {
@@ -33,7 +37,7 @@ pub fn format(source: &str, width: usize) -> Result<String, String> {
     let formatted_id = database.add("<fmt-check>", &result);
     let formatted = crate::syntax::telora::parse(formatted_id, &result);
     // Fail closed: spacing must preserve both syntax shape and exact token/literal bytes.
-    if !formatted.diagnostics.is_empty()
+    if formatted.has_errors()
         || fingerprint(&original.syntax, source) != fingerprint(&formatted.syntax, &result)
     {
         return Err("formatter changed the syntax structure; source was not written".into());
@@ -46,7 +50,24 @@ fn trivia(cst: &CstData, node: NodeRef) -> bool {
 }
 
 fn is_comment(cst: &CstData, node: NodeRef) -> bool {
-    matches!(cst.get(node), Node::Token(Token::Comment, _))
+    matches!(
+        cst.get(node),
+        Node::Token(
+            Token::Comment | Token::BlockComment | Token::LegacyComment,
+            _
+        )
+    )
+}
+
+fn is_line_comment(cst: &CstData, node: NodeRef) -> bool {
+    matches!(
+        cst.get(node),
+        Node::Token(Token::Comment | Token::LegacyComment, _)
+    )
+}
+
+fn is_block_comment(cst: &CstData, node: NodeRef) -> bool {
+    matches!(cst.get(node), Node::Token(Token::BlockComment, _))
 }
 
 fn atomic(cst: &CstData, node: NodeRef) -> bool {
@@ -236,14 +257,33 @@ impl Formatter<'_> {
     fn separator(&self, left: NodeRef, right: NodeRef, parent: Rule, hard: bool) -> Doc {
         let a = self.text(left);
         let b = self.text(right);
-        if is_comment(self.cst, left) {
+        if is_line_comment(self.cst, left) {
             return Doc::hard();
+        }
+        if is_block_comment(self.cst, left) {
+            let left_end = self.cst.span(left).end;
+            let right_start = self.cst.span(right).start;
+            let gap = &self.source[left_end..right_start];
+            if gap.contains(['\n', '\r']) {
+                return self.statement_break(left, right);
+            }
+            if gap.is_empty() || matches!(b, "," | ";" | ")" | "]" | "}") {
+                return Doc::text("");
+            }
+            return Doc::text(" ");
         }
         if is_comment(self.cst, right) {
             let left_end = self.cst.span(left).end;
             let right_start = self.cst.span(right).start;
-            return if !self.source[left_end..right_start].contains(['\n', '\r']) {
-                Doc::text(" ")
+            let gap = &self.source[left_end..right_start];
+            return if !gap.contains(['\n', '\r']) {
+                if is_block_comment(self.cst, right)
+                    && matches!(a, "(" | "[" | "{" | "." | "::")
+                {
+                    Doc::text("")
+                } else {
+                    Doc::text(" ")
+                }
             } else {
                 self.statement_break(left, right)
             };
@@ -433,11 +473,42 @@ mod tests {
     }
     #[test]
     fn comments_literals_and_blank_lines() {
-        let input = "# header\ndef x= r##\"a  b\n # content\"##; # trailing\n\n# second\ndef s=`value: \\{1+2}`;\n";
+        let input = "// header\ndef x= r##\"a  b\n # content\"##; // trailing\n\n// second\ndef s=`value: \\{1+2}`;\n";
         let output = formatted(input);
         assert!(output.contains("r##\"a  b\n # content\"##"));
         assert!(output.contains("`value: \\{1+2}`"));
-        assert!(output.contains("; # trailing\n"));
+        assert!(output.contains("; // trailing\n"));
+    }
+    #[test]
+    fn block_comments_inline_nested_and_multiline() {
+        assert_eq!(
+            formatted("def a = foo(1, /* ms */ 30);"),
+            "def a = foo(1, /* ms */ 30);\n"
+        );
+        assert_eq!(
+            formatted("def b = foo(1 /* ms */, 2);"),
+            "def b = foo(1 /* ms */, 2);\n"
+        );
+        assert_eq!(
+            formatted("def c = d./*< cols >*/is_online;"),
+            "def c = d./*< cols >*/is_online;\n"
+        );
+        assert_eq!(
+            formatted("/* outer /* inner */ outer */\ndef x = 1;\n"),
+            "/* outer /* inner */ outer */\ndef x = 1;\n"
+        );
+        assert_eq!(
+            formatted("/*\n * block\n */\ndef x = 1;\n"),
+            "/*\n * block\n */\ndef x = 1;\n"
+        );
+        assert_eq!(
+            formatted("#!/usr/bin/env telora\ndef x = 1;\n"),
+            "#!/usr/bin/env telora\ndef x = 1;\n"
+        );
+        assert_eq!(
+            formatted("# legacy\ndef x = 1;\n"),
+            "# legacy\ndef x = 1;\n"
+        );
     }
     #[test]
     fn imports_and_decorators() {

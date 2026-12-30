@@ -1,6 +1,6 @@
 use std::meta as meta;
 
-# Immutable output plan. Every write preserves all previous versions.
+// Immutable output plan. Every write preserves all previous versions.
 native type Fmt @1;
 native make_empty: Fn() -> Fmt;
 def empty_value: Fmt = make_empty();
@@ -13,7 +13,7 @@ native encode_json_float: Fn(Fmt, Float) -> Fmt;
 native write_fmt: Fn(Fmt, Fmt) -> Fmt;
 native render: Fn(Fmt) -> String;
 
-# Standalone fragments remain convenient immutable constructors.
+// Standalone fragments remain convenient immutable constructors.
 native from_string: Fn(String) -> Fmt;
 native from_int: Fn(Int) -> Fmt;
 native from_float: Fn(Float) -> Fmt;

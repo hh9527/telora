@@ -1,5 +1,5 @@
-# These functions are instantiated but deliberately not run: this tests static
-# graph closure, independently of runtime recursion/fuel.
+// These functions are instantiated but deliberately not run: this tests static
+// graph closure, independently of runtime recursion/fuel.
 def same: for(T) Fn(T) -> Int = fn(value) { same(value) };
 def mutual_a: for(T) Fn(T) -> Int = fn(value) { mutual_b(value) };
 def mutual_b: for(T) Fn(T) -> Int = fn(value) { mutual_a(value) };

@@ -1,6 +1,6 @@
 use std::sink as sink;
 
-# Immutable plans retain their concrete representation in the closed type.
+// Immutable plans retain their concrete representation in the closed type.
 type Seq(A, P) = struct { plan: P };
 type Map(A, B, P) = struct { source: Seq(A, P), callback: Fn(A) -> B };
 type Filter(A, P) = struct { source: Seq(A, P), callback: Fn(A) -> Bool };

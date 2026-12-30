@@ -126,7 +126,7 @@ pub type Table(Row) = struct(Array(Row));
 @meta::indexed
 pub type Query = struct(Value);
 
-# SECRET_ONTO_STAGE0_AND_RUNTIME_HELPERS
+// SECRET_ONTO_STAGE0_AND_RUNTIME_HELPERS
 def schema_index: Dict(Array(Value)) = match onto_data {
     Value::Object(root) => match dict::get(root, "schemas") {
         Some(Value::Object(schemas)) => dict::map_values(schemas, fn(cols) {
@@ -683,7 +683,7 @@ fn transient_compile_prunes_unreachable_types_and_runs_under_fast_engine() {
         r#"
 use std::meta as meta;
 
-# Unused std::meta types exist in mir.types; transient output must prune them cleanly.
+// Unused std::meta types exist in mir.types; transient output must prune them cleanly.
 pub def answer: Int = 40 + 2;
 "#
         .into(),
@@ -727,7 +727,7 @@ fn static_linked_ontology_auto_impl_builds_self_contained_model_sdk() {
 use std::array as array;
 use std::meta as meta;
 
-# SECRET_ONTO_IMPL
+// SECRET_ONTO_IMPL
 def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) = fn(attrs, name) {
     array::find(attrs, fn(a) { a.attr.name == name })
 };

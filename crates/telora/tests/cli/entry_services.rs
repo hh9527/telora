@@ -83,7 +83,7 @@ fn publication_compiles_modules_and_runs_without_original_files() {
     fs::write(
         cwd.join("src/main.telora"),
         r#"
-        # SOURCE_ONLY_PROGRAM_230
+        // SOURCE_ONLY_PROGRAM_230
         use std::transform_service as service;
         use std::value::{Value};
         data js = import(json) "@src/module.json";

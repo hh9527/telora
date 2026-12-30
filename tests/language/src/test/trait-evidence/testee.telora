@@ -7,7 +7,7 @@ use self::facade::{
 };
 
 trait Render { decl render: Fn(Self) -> String; };
-# Keep interpolation inside impls: an ordinary def can mask missing evidence.
+// Keep interpolation inside impls: an ordinary def can mask missing evidence.
 impl Render for Int { def render = fn(value) { `int=\{value}` }; };
 type Plain = struct {text: String};
 impl Render for Plain { def render = fn(value) { value.text }; };

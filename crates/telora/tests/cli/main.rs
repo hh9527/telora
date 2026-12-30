@@ -47,7 +47,7 @@ fn telora(cwd: &Path) -> Command {
 
 fn refresh_fixture_workspace(root: &Path) {
     let lib = root.join("src/lib.telora");
-    const GENERATED_ROOT: &str = "# generated test root\n";
+    const GENERATED_ROOT: &str = "// generated test root\n";
     let generated = !lib.exists()
         || fs::read_to_string(&lib).is_ok_and(|source| source.starts_with(GENERATED_ROOT));
     if generated {

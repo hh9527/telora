@@ -1,9 +1,9 @@
-# Private collection backends, accessible only within this module.
+// Private collection backends, accessible only within this module.
 type Edit(K, V) = enum { Thunk((K, Fn() -> V)), Update((K, V)) };
 def merge_update: for(K,V) Fn(K, V) -> Edit(K,V) = fn(key, value) { Edit::Update((key, value)) };
 def merge_thunk: for(K,V) Fn(K, Fn() -> V) -> Edit(K,V) = fn(key, calc) { Edit::Thunk((key, calc)) };
 type Plan(A, R, P) = struct { initial: R };
-# Concrete implementation states are private, precisely traced ordinary values.
+// Concrete implementation states are private, precisely traced ordinary values.
 type ArrayMut(A) = struct { entries: Array(A), sealed: Bool };
 type MutBuilder(A, R, P) = struct { states: Array(P) };
 def dict_plan: for(V) Fn(Dict(V)) -> Plan(Edit(String,V), Dict(V), (Array(String),Array(V),Bytes,Bool)) = fn(initial) {
@@ -22,7 +22,7 @@ native finish: for(A, R, P) Fn(MutBuilder(A, R, P)) -> R;
 use std::array as arrays;
 use std::string as strings;
 
-# Private typed memo slots own all references; Run identity is opaque to callers.
+// Private typed memo slots own all references; Run identity is opaque to callers.
 type Run = struct { token: Array(Int) };
 type Entry(R) = struct { run: Run, value: R };
 type Slot(R) = enum { Empty, Pending, Ready(Entry(R)) };
@@ -63,7 +63,7 @@ def distinct_items: for(A) Fn(Array(A), Fn(A) -> String) -> Array(A) = fn(items,
 def distinct_by: for(A) Fn(Fn(A) -> String) -> Fn(Node(A)) -> Node(A) = fn(key) {
     fn(source) { node(fn(run) { distinct_items((source.evaluate)(run), key) }) }
 };
-# 与 distinct_by 保持相同顺序；重复 key 是当前节点的初始化错误。
+// 与 distinct_by 保持相同顺序；重复 key 是当前节点的初始化错误。
 def unique_by: for(A) Fn(Fn(A) -> String) -> Fn(Node(A)) -> Node(A) = fn(key) {
     fn(source) { node(fn(run) {
         let items = (source.evaluate)(run);
@@ -97,7 +97,7 @@ def dict_items: for(A, V) Fn(Array(A), Fn(A) -> String, Fn(A) -> V) -> Dict(V) =
 def collect_dict: for(A, V) Fn(Fn(A) -> String, Fn(A) -> V) -> Fn(Node(A)) -> Output(Dict(V)) = fn(key, value) {
     fn(source) { {evaluate: fn(run) { dict_items((source.evaluate)(run), key, value) }}.ty!(Output(Dict(V))) }
 };
-# StringMut owns an ArrayMut of chunks and joins exactly once at completion.
+// StringMut owns an ArrayMut of chunks and joins exactly once at completion.
 type StringMut = struct { chunks: MutBuilder(String, Array(String), ArrayMut(String)) };
 def string_mut: Fn() -> StringMut = fn() {
     {chunks: create_mut_builder(array_plan([].ty!(Array(String))))}.ty!(StringMut)

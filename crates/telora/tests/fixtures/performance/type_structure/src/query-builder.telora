@@ -1,17 +1,17 @@
-# QueryBuilder
-#
-# Domain-neutral standard Plan operators, PlanProfile capability validation,
-# and deterministic SQLite concreteization: Plan -> Query::
-#
-# This package knows nothing about ontologies, enterprise entities, metrics,
-# dimensions, or query questions. It exposes a closed, enumerable operator
-# vocabulary, a pure capability profile, and a pure SQLite lowering.
+// QueryBuilder
+//
+// Domain-neutral standard Plan operators, PlanProfile capability validation,
+// and deterministic SQLite concreteization: Plan -> Query::
+//
+// This package knows nothing about ontologies, enterprise entities, metrics,
+// dimensions, or query questions. It exposes a closed, enumerable operator
+// vocabulary, a pure capability profile, and a pure SQLite lowering.
 
 use std::array as array;
 use std::regex as regex;
 use std::string as string;
 
-# ---------------------------------------------------------------- Values
+// ---------------------------------------------------------------- Values
 
 type Val = enum {
   String(String),
@@ -22,7 +22,7 @@ type Val = enum {
 
 type SqlIdentifier = struct { name: String };
 
-# ---------------------------------------------------------------- Plan model
+// ---------------------------------------------------------------- Plan model
 
 type JoinKind = enum { Inner, Left };
 
@@ -91,7 +91,7 @@ type Plan = struct {
   limit: Option(Int),
 };
 
-# ---------------------------------------------------------------- Operator vocabulary
+// ---------------------------------------------------------------- Operator vocabulary
 
 type Operator = enum {
   Scan,
@@ -114,14 +114,14 @@ type PlanProfile = struct {
   aggregate_functions: Array(AggregateFunction),
 };
 
-# ---------------------------------------------------------------- Query
+// ---------------------------------------------------------------- Query
 
 type Query = struct {
   sql: String,
   bindings: Array(Val),
 };
 
-# ---------------------------------------------------------------- Identifiers
+// ---------------------------------------------------------------- Identifiers
 
 def sql_identifier_re: regex::Regex = regex::compile(r"^[A-Za-z_][A-Za-z0-9_]*$");
 
@@ -144,7 +144,7 @@ def valid_identifier: Fn(SqlIdentifier) -> Bool = fn(ident) {
   regex::is_match(sql_identifier_re, ident.name) && !is_reserved(ident.name)
 };
 
-# ---------------------------------------------------------------- Construction helpers
+// ---------------------------------------------------------------- Construction helpers
 
 def make_table_ref: Fn(String, String, Array(String)) -> TableRef = fn(table_name, alias, column_names) {
   {
@@ -170,7 +170,7 @@ def make_join: Fn(JoinKind, TableRef, ColumnRef, ColumnRef) -> Join = fn(kind, r
   { kind: kind, right: right, condition: { left: left, right: right_column } }
 };
 
-# ---------------------------------------------------------------- Profile vocabulary
+// ---------------------------------------------------------------- Profile vocabulary
 
 def all_operators: Array(Operator) = [
   Operator::Scan, Operator::Column, Operator::Binding, Operator::Scalar, Operator::Aggregate, Operator::Project, Operator::Filter, Operator::EquiJoin, Operator::Group, Operator::Order, Operator::Limit,
@@ -189,7 +189,7 @@ def full_profile: PlanProfile = {
   aggregate_functions: all_aggregate_functions,
 };
 
-# ---------------------------------------------------------------- Example plans
+// ---------------------------------------------------------------- Example plans
 
 def example_lower_expr: Expr = Expr::Scalar({ function: ScalarFunction::Lower, args: [Expr::Column(make_column_ref("c", "name"))] });
 
@@ -251,9 +251,9 @@ def example_simple_plan: Plan = {
   limit: None,
 };
 
-# OrderMonth-style example: a multi-hop join chain plus a substr grouping
-# expression (substr(orders.created_at, 1, 7)). Later joins reference aliases
-# introduced by earlier joins, and grouping accepts scalar expressions.
+// OrderMonth-style example: a multi-hop join chain plus a substr grouping
+// expression (substr(orders.created_at, 1, 7)). Later joins reference aliases
+// introduced by earlier joins, and grouping accepts scalar expressions.
 
 def example_orders_count_expr: Expr = Expr::Aggregate({ function: AggregateFunction::Count, argument: Some(Expr::Column(make_column_ref("o", "id"))) });
 
@@ -293,7 +293,7 @@ def example_multi_hop_plan: Plan = {
   limit: None,
 };
 
-# ---------------------------------------------------------------- Expression traversal
+// ---------------------------------------------------------------- Expression traversal
 
 def expr_flatten: Fn(Expr) -> Array(Expr) = fn(expr) {
   let self: Array(Expr) = [expr];
@@ -392,7 +392,7 @@ def all_exprs: Fn(Plan) -> Array(Expr) = fn(plan) {
   array::concat([projected, filtered, joined, grouped])
 };
 
-# ---------------------------------------------------------------- Operator usage
+// ---------------------------------------------------------------- Operator usage
 
 def plan_uses: Fn(Plan, Operator) -> Bool = fn(plan, op) {
   match op {
@@ -458,7 +458,7 @@ def used_join_kinds: Fn(Plan) -> Array(JoinKind) = fn(plan) {
   array::map(plan.joins, fn(join) { join.kind })
 };
 
-# ---------------------------------------------------------------- Subset checks
+// ---------------------------------------------------------------- Subset checks
 
 def operator_subset: Fn(Array(Operator), Array(Operator)) -> Bool = fn(left, right) {
   array::all(left, fn(item) { array::any(right, fn(candidate) { candidate == item }) })
@@ -483,7 +483,7 @@ def profile_allows: Fn(PlanProfile, Plan) -> Bool = fn(profile, plan) {
     && aggregate_function_subset(used_aggregate_functions(plan), profile.aggregate_functions)
 };
 
-# ---------------------------------------------------------------- Structure validation
+// ---------------------------------------------------------------- Structure validation
 
 def require_true: Fn(Bool, String) -> Bool = fn(condition, message) {
   if condition { condition } else { fail!(message) }
@@ -621,7 +621,7 @@ def validate_structure: Fn(Plan) -> Plan = fn(plan) {
   if ok { plan } else { fail!("plan-structure: invalid plan") }
 };
 
-# ---------------------------------------------------------------- Profile validation
+// ---------------------------------------------------------------- Profile validation
 
 def validate_plan: Fn(PlanProfile, Plan) -> Plan = fn(profile, plan) {
   let checked = validate_structure(plan);
@@ -632,7 +632,7 @@ def validate_plan: Fn(PlanProfile, Plan) -> Plan = fn(profile, plan) {
   }
 };
 
-# ---------------------------------------------------------------- SQLite lowering
+// ---------------------------------------------------------------- SQLite lowering
 
 def scalar_sql_name: Fn(ScalarFunction) -> String = fn(fn_name) {
   match fn_name {
@@ -881,7 +881,7 @@ def compile: Fn(PlanProfile, Plan) -> Query = fn(profile, plan) {
   transform_sqlite(validate_plan(profile, plan))
 };
 
-# ---------------------------------------------------------------- Display helpers
+// ---------------------------------------------------------------- Display helpers
 
 def operator_display: Fn(Operator) -> String = fn(op) {
   match op {
@@ -917,7 +917,7 @@ def query_display: Fn(Query) -> String = fn(query) {
   string::join_lines(lines)
 };
 
-# ---------------------------------------------------------------- Public surface
+// ---------------------------------------------------------------- Public surface
 
 pub use self::{
   Val, SqlIdentifier, JoinKind, CompareOp, ScalarFunction, AggregateFunction,

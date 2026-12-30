@@ -519,29 +519,29 @@ pub def answer: Bool = {
     let r1 = base == [0, 10, 20, 30, 40, 50];
     let sl = array::slice(base, 1, 4);
     let r2 = sl == [10, 20, 30];
-    # Pushing onto a slice MUST NOT clobber base[4] (tail_used = -1)!
+    // Pushing onto a slice MUST NOT clobber base[4] (tail_used = -1)!
     let sl2 = array::push(sl, 999);
     let r3 = sl2 == [10, 20, 30, 999] && base == [0, 10, 20, 30, 40, 50];
-    # Slice clamping edge cases
+    // Slice clamping edge cases
     let r4 = array::slice(base, -5, 2) == [0, 10]
         && array::slice(base, 4, 99) == [40, 50]
         && array::slice(base, 4, 2) == [];
-    # array::set bounds check & immutability
+    // array::set bounds check & immutability
     let s1 = array::set(base, 2, 222);
     let r5 = s1 == Some([0, 10, 222, 30, 40, 50])
         && base == [0, 10, 20, 30, 40, 50]
         && array::set(base, -1, 0) == None
         && array::set(base, 6, 0) == None;
-    # Higher-order array::init (non-inline)
+    // Higher-order array::init (non-inline)
     let mk: Fn(Int) -> Int = fn(i) { i + 100 };
     let r6 = array::init(3, mk) == [100, 101, 102] && array::init(0, mk) == [] && array::init(-2, mk) == [];
-    # Map O(N log N) from_pairs: sorting + duplicate key keeps first key, last value
+    // Map O(N log N) from_pairs: sorting + duplicate key keeps first key, last value
     let m = map::from_pairs([(3, "c"), (1, "a1"), (2, "b"), (1, "a2"), (3, "c2")]);
     let r7 = map::pairs(m) == [(1, "a2"), (2, "b"), (3, "c2")];
     let r8 = map::pairs(map::map_values(m, fn(v) { `v:\{v}` })) == [(1, "v:a2"), (2, "v:b"), (3, "v:c2")];
     let r9 = map::pairs(map::filter(m, fn(v) { v != "b" })) == [(1, "a2"), (3, "c2")];
     let r10 = map::fold(m, 0, fn(acc, k, _v) { acc + k }) == 6;
-    # Larger N merge sort stability & dedup (500 pairs descending with duplicates)
+    // Larger N merge sort stability & dedup (500 pairs descending with duplicates)
     let big_pairs = array::init(500, fn(i) { (500 - i, i) });
     let big_map = map::from_pairs(big_pairs);
     let r11 = map::length(big_map) == 500
@@ -579,13 +579,13 @@ def sum_tuple_sroa: Fn((Int, Int)) -> (Int, Int) = fn(p) {
 type Pair = struct { a: Int, b: Int };
 
 def fbip_chain_and_swap: Fn(Pair) -> (Pair, Pair, Pair) = fn(shared) {
-    # Non-unique update must NOT mutate `shared`.
+    // Non-unique update must NOT mutate `shared`.
     let copy1 = shared <~ { a: 99 };
-    # Unique sequential `let` chain + swap (`a: b, b: a`).
+    // Unique sequential `let` chain + swap (`a: b, b: a`).
     let u0: Pair = { a: 1, b: 2 };
     let u1 = u0 <~ { a: 10 };
     let u2 = u1 <~ { a: u1.b, b: u1.a };
-    # Inline fresh nested update chain.
+    // Inline fresh nested update chain.
     let u3 = (({ a: 3, b: 4 }.ty!(Pair)) <~ { a: 30 }) <~ { b: 40 };
     (shared, copy1, { a: u2.a + u3.a, b: u2.b + u3.b })
 };
@@ -593,7 +593,7 @@ def fbip_chain_and_swap: Fn(Pair) -> (Pair, Pair, Pair) = fn(shared) {
 pub def answer: Bool = {
     let init: LoopState = { i: 40000, sum: 0, even: True, tag: "ok" };
     let fin = run_sroa(init);
-    # 20000 even numbers: 40000 + 39998 + ... + 2 = 20000 * 20001 = 400020000
+    // 20000 even numbers: 40000 + 39998 + ... + 2 = 20000 * 20001 = 400020000
     let r1 = fin.i == 0 && fin.sum == 400020000 && fin.even && fin.tag == "ok" && init.i == 40000;
     let tfin = sum_tuple_sroa((40000, 0));
     let r2 = tfin.0 == 0 && tfin.1 == 800020000;
@@ -629,24 +629,24 @@ def build_fmt: Fn(Int, fmt::Fmt) -> fmt::Fmt = fn(n, f) {
 };
 
 pub def answer: Bool = {
-    # Fused method & free-fn chains: init -> filter -> map -> fold (unboxed i64!)
+    // Fused method & free-fn chains: init -> filter -> map -> fold (unboxed i64!)
     let sum = array::init(1000, fn(i) { i })
         .filter(fn(x) { x % 2 == 0 })
         .map(fn(x) { x * 3 })
         .fold(0, fn(acc, x) { acc + x });
-    # sum_{k=0..499} (2k * 3) = 6 * (499 * 500 / 2) = 748500
+    // sum_{k=0..499} (2k * 3) = 6 * (499 * 500 / 2) = 748500
     let r1 = sum == 748500;
-    # Enumerate -> filter -> map
+    // Enumerate -> filter -> map
     let ep = [10, 20, 30, 40].enumerate()
         .filter(fn(p) { p.0 % 2 == 1 })
         .map(fn(p) { p.0 * 100 + p.1 });
     let r2 = ep == [120, 340];
-    # Short-circuiting any / all / find over fused chains
+    // Short-circuiting any / all / find over fused chains
     let r3 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).any(fn(x) { x == 100 });
     let r4 = !array::init(100, fn(i) { i }).filter(fn(x) { x > 10 }).all(fn(x) { x < 50 });
     let r5 = array::init(100, fn(i) { i }).map(fn(x) { x + 5 }).find(fn(x) { x == 42 }) == Some(42);
     let r6 = array::init(50, fn(i) { i }).find(fn(x) { x == 999 }) == None;
-    # Pure-WasmGC TY_FMT persistent rope: 5,000 writes, write_fmt, encode_json_string, concat, eq, float
+    // Pure-WasmGC TY_FMT persistent rope: 5,000 writes, write_fmt, encode_json_string, concat, eq, float
     let f1 = build_fmt(5000, fmt::empty());
     let rendered = fmt::render(f1);
     let r7 = string::starts_with(rendered, "5000,4999,") && string::ends_with(rendered, ",2,1,");
@@ -713,7 +713,7 @@ def fill_set_oob: Fn(Int, Array(Int)) -> Array(Int) = fn(i, xs) {
 };
 
 pub def answer: Bool = {
-    # Unboxed fused array chains: init -> filter -> map -> fold, init -> filter, any/all/find
+    // Unboxed fused array chains: init -> filter -> map -> fold, init -> filter, any/all/find
     let sum = array::init(5000, fn(i) { i })
         .filter(fn(x) { x % 2 == 0 })
         .map(fn(x) { x * 3 + 1 })
@@ -726,7 +726,7 @@ pub def answer: Bool = {
     let r5 = array::init(10, fn(i) { i }).filter(fn(x) { x < 5 }).all(fn(x) { x < 5 });
     let r6 = array::init(1000, fn(i) { i }).map(fn(x) { x * 2 }).filter(fn(x) { x % 4 == 0 }).fold(0, fn(a, b) { a + b }) == 499000;
 
-    # Map binary-search insert/remove edge cases: empty, head, middle, tail, overwrite, missing remove
+    // Map binary-search insert/remove edge cases: empty, head, middle, tail, overwrite, missing remove
     let m0 = map::empty@[Int, String]();
     let m1 = map::insert(m0, 20, "b");
     let m2 = map::insert(m1, 10, "a");
@@ -744,7 +744,7 @@ pub def answer: Bool = {
         && map::pairs(m8) == [(20, "B"), (25, "bc")]
         && map::is_empty(m10);
 
-    # std::set full API + inherent methods
+    // std::set full API + inherent methods
     let s0 = set::empty@[Int]();
     let s1 = set::from_array([3, 1, 2, 1, 3]);
     let s2 = s1.insert(4).remove(2);
@@ -760,7 +760,7 @@ pub def answer: Bool = {
         && s2.filter(fn(x) { x >= 3 }).to_array() == [3, 4]
         && s2.fold(0, fn(acc, x) { acc + x }) == 8;
 
-    # Linear array::set FBIP: caller immutability, None safety, and N=20000 inside 2 MB heap
+    // Linear array::set FBIP: caller immutability, None safety, and N=20000 inside 2 MB heap
     let seed = [1, 2, 3, 4];
     let updated = fill_set_match(0, 4, seed);
     let r10 = seed == [1, 2, 3, 4] && updated == [0, 2, 4, 6];
@@ -788,5 +788,25 @@ pub def answer: Bool = {
         outcome.trap,
         outcome.fuel_consumed,
         outcome.diagnostics
+    );
+}
+
+#[test]
+fn wildcard_closure_parameters_execute() {
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+def one: Fn(Int) -> Int = fn(_) { 42 };
+def two: Fn(Int, String) -> Int = fn(_, _) { 42 };
+def keep_second: Fn(Int, Int) -> Int = fn(_: Int, x: Int) -> Int { x };
+pub def answer: Bool =
+    one(7) == 42
+    && two(1, "ignored") == 42
+    && keep_second(99, 13) == 13
+    && array::map([1, 2, 3], fn(_) { "x" }) == ["x", "x", "x"];
+"#
+        ),
+        GcValue::Bool(true)
     );
 }

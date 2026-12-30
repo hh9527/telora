@@ -50,20 +50,20 @@ observer、是否输出事件或是否截断表示。
 
 ## 2. 源文件和词法表面
 
-Telora 源文件通常以 `.telora` 结尾。`#` 引入行注释；文件开头可以包含 shebang。
+Telora 源文件通常以 `.telora` 结尾。`//` 引入行注释，`/* ... */` 引入可嵌套的块注释（也可用于行内注释）；文件开头可以包含 shebang（`#!...`）。过渡期间旧的 `#` 行注释仍会被接受但发出 warning，可通过 `telora fix` 一次性迁移为 `//`。
 空白和注释不影响求值，但 lossless parser 会保留它们以供工具使用。
 
 基础字面量包括：
 
 ```telora
-42                         # Int
-0.75                       # Float
-1e308                      # 使用十进制指数记法的 Float
-"text"                     # String
-b"bytes"                   # Bytes
-r"raw text"                # raw String
-r#"a "quoted" value"#      # 带 delimiter 的 raw String
-BuildState::Ready           # BuildState 的无 payload variant
+42                         // Int
+0.75                       // Float
+1e308                      // 使用十进制指数记法的 Float
+"text"                     // String
+b"bytes"                   // Bytes
+r"raw text"                // raw String
+r#"a "quoted" value"#      // 带 delimiter 的 raw String
+BuildState::Ready           // BuildState 的无 payload variant
 ```
 
 具名 enum 保留自己的 nominal TypeId。variant 的名称和 payload 由 enum 声明定义。
@@ -405,10 +405,10 @@ let result = {
 时，正常到达末尾返回 `()`；该规则同样适用于函数体和分支中的 block：
 
 ```telora
-do {}                       # Unit
-do { let a = 42; }           # Unit
-do { 42; }                  # Unit
-do { 1; 42 }                # Int，结果为 42
+do {}                       // Unit
+do { let a = 42; }           // Unit
+do { 42; }                  // Unit
+do { 1; 42 }                // Int，结果为 42
 ```
 
 丢弃结果不免除类型检查、失败传播或执行配额。`return`、`fail!`、`panic!` 等
@@ -686,7 +686,7 @@ impl(A) Box(A) {
     pub def wrap: Fn(A) -> Self = fn(v) { { value: v }.ty!(Self) };
 };
 
-# 当前通过 Stage 0 `@meta::auto_impl` 生成 Display 实现，或使用 `@fmt::Display::by` 模板：
+// 当前通过 Stage 0 `@meta::auto_impl` 生成 Display 实现，或使用 `@fmt::Display::by` 模板：
 @fmt::Display::by("{host}:{port}")
 type Endpoint = struct { host: String, port: Int };
 
@@ -1133,9 +1133,9 @@ type ScalarValue = enum {
 运行时文本解析使用同一边界：
 
 ```telora
-json::parse(text)  # Result(Value, codec::BlameError)
-yaml::parse(text)  # Result(Value, codec::BlameError)
-toml::parse(text)  # Result(Value, codec::BlameError)
+json::parse(text)  // Result(Value, codec::BlameError)
+yaml::parse(text)  // Result(Value, codec::BlameError)
+toml::parse(text)  // Result(Value, codec::BlameError)
 ```
 
 Typed model 与 Value 之间只通过 codec 重建数据图：
@@ -1193,13 +1193,13 @@ Result(A, E) 调用者必须显式处理的边界结果
 诊断相关的 contextual intrinsic 为：
 
 ```telora
-blame!(message, subjects...)   # BlameError，构造数据，不报告
-raise!(error)                 # Never，报告失败
-warn!(error)                  # Option(T)，报告 warning，永远返回 None
-unwrap!(result)               # T
-ok_or_warn!(result)           # Option(T)
-fail!(message, subjects...)   # Never
-panic!(message)               # Never，实现错误
+blame!(message, subjects...)   // BlameError，构造数据，不报告
+raise!(error)                 // Never，报告失败
+warn!(error)                  // Option(T)，报告 warning，永远返回 None
+unwrap!(result)               // T
+ok_or_warn!(result)           // Option(T)
+fail!(message, subjects...)   // Never
+panic!(message)               // Never，实现错误
 ```
 
 普通函数调用不附带诊断策略。对于 `Result(T, E)`，`unwrap!` 在 Ok 时返回原
@@ -1731,8 +1731,8 @@ Enum variant 的 payload 是静态类型表达式。`struct { ... }` 只允许�
 payload 位置；应先声明具名 Struct：
 
 ```telora
-# 非法：struct 初始化器不能嵌入 enum payload
-# type Expr = enum {Column(struct {alias: String, column: String})};
+// 非法：struct 初始化器不能嵌入 enum payload
+// type Expr = enum {Column(struct {alias: String, column: String})};
 
 type ColumnRef = struct {alias: String, column: String};
 type Expr = enum {Column(ColumnRef)};

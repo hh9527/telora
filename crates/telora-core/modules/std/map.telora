@@ -1,4 +1,4 @@
-# Compact immutable ordered maps. Keys and values are separate sorted columns.
+// Compact immutable ordered maps. Keys and values are separate sorted columns.
 use std::array as array;
 native compare: for(K) Fn(K,K)->Int;
 native order_kind: for(K) Fn(TypeOf(K))->Int;

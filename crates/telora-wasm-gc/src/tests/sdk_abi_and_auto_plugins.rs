@@ -120,7 +120,7 @@ use std::value::{ Value };
 
 data cfg = import(json) "./cfg.json";
 
-# SECRET_PRIVATE_SDK_BODY_MARKER
+// SECRET_PRIVATE_SDK_BODY_MARKER
 def private_bonus: Fn() -> Int = fn() {
     match cfg {
         Value::Object(m) => match dict::get(m, "bonus") {
@@ -342,7 +342,7 @@ fn sdk_auto_inherent_and_auto_impl_plugins_expand_via_prebuilt_wasm_and_call_abi
 use std::meta as meta;
 use std::array as array;
 
-# SECRET_PLUGIN_SOURCE_SHOULD_NOT_LEAK_IN_META
+// SECRET_PLUGIN_SOURCE_SHOULD_NOT_LEAK_IN_META
 def find_table: Fn(Array(meta::AttrInstance)) -> Result(String, meta::Diagnostic) = fn(attrs) {
     array::fold(attrs, Err({ message: "missing @Entity::table(\"...\")", loc: None }), fn(acc, attr) {
         if attr.attr.name == "table" {

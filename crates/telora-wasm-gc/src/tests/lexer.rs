@@ -143,14 +143,14 @@ def bs_str_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_
 def bs_comment_body: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_single(10), lex::bs_single(13)));
 
 def dari_rules: Array(lex::RuleSpec) = [
-    # Keywords (declared before Ident so equal-length ties resolve to keywords)
+    // Keywords (declared before Ident so equal-length ties resolve to keywords)
     lex::rule(0, lex::lit("from")),
     lex::rule(1, lex::lit("connect")),
     lex::rule(2, lex::lit("as")),
     lex::rule(3, lex::lit("in")),
     lex::rule(4, lex::lit("True")),
     lex::rule(5, lex::lit("False")),
-    # Multi-char operators
+    // Multi-char operators
     lex::rule(6, lex::lit("|>")),
     lex::rule(7, lex::lit("->")),
     lex::rule(8, lex::lit("::")),
@@ -162,7 +162,7 @@ def dari_rules: Array(lex::RuleSpec) = [
     lex::rule(27, lex::lit("&&")),
     lex::rule(28, lex::lit("||")),
     lex::rule(34, lex::lit("\r\n")),
-    # Single-char operators & punctuation
+    // Single-char operators & punctuation
     lex::rule(10, lex::lit("$")),
     lex::rule(11, lex::lit("!")),
     lex::rule(12, lex::lit("(")),
@@ -181,11 +181,11 @@ def dari_rules: Array(lex::RuleSpec) = [
     lex::rule(31, lex::lit("*")),
     lex::rule(32, lex::lit("/")),
     lex::rule(33, lex::lit("%")),
-    # Repeat trivia
+    // Repeat trivia
     lex::rule(35, lex::plus(lex::lit(" "))),
     lex::rule(36, lex::plus(lex::lit("\t"))),
     lex::rule(37, lex::plus(lex::lit("\n"))),
-    # Dynamic tokens
+    // Dynamic tokens
     lex::rule(38, lex::seq([lex::class_of(bs_ident_start), lex::star(lex::class_of(bs_ident_cont))])),
     lex::rule(39, lex::plus(lex::class_of(bs_digits))),
     lex::rule(40, lex::seq([lex::plus(lex::class_of(bs_digits)), lex::lit("."), lex::plus(lex::class_of(bs_digits))])),
@@ -418,7 +418,7 @@ def bs_comment_plain: lex::ByteSet = lex::diff(
 def bs_raw_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_single(34));
 
 def rules: Array(lex::RuleSpec) = [
-    # Mode 0: Normal
+    // Mode 0: Normal
     lex::rule_action(0, 12, lex::seq([lex::lit("r"), lex::star(lex::byte(35)), lex::lit("\"")]), lex::Action::PushWithLen((3, 2))),
     lex::rule_keep(0, 11, lex::lit("/*"), lex::Action::Push(2)),
     lex::rule_action(0, 8, lex::byte(34), lex::Action::Push(1)),
@@ -431,21 +431,21 @@ def rules: Array(lex::RuleSpec) = [
     lex::rule(1, lex::seq([lex::class_of(bs_alpha), lex::star(lex::class_of(bs_ident))])),
     lex::rule(2, lex::plus(lex::class_of(bs_digit))),
 
-    # Mode 1: Double-quoted string with `${{ ... }}` interpolation
+    // Mode 1: Double-quoted string with `${{ ... }}` interpolation
     lex::rule_action(1, 9, lex::byte(34), lex::Action::Pop),
     lex::rule_action(1, 6, lex::lit("${{"), lex::Action::Push(0)),
     lex::rule_in(1, 16, lex::seq([lex::byte(92), lex::any()])),
     lex::rule_in(1, 10, lex::plus(lex::class_of(bs_str_plain))),
     lex::rule_in(1, 10, lex::byte(36)),
 
-    # Mode 2: Nested block comment (KeepSpan accumulates into ONE BlockComment token)
+    // Mode 2: Nested block comment (KeepSpan accumulates into ONE BlockComment token)
     lex::rule_keep(2, 11, lex::lit("/*"), lex::Action::IncParam),
     lex::rule_keep(2, 11, lex::lit("*/"), lex::Action::DecOrPop(11)),
     lex::rule_keep(2, 11, lex::plus(lex::class_of(bs_comment_plain)), lex::Action::Stay),
     lex::rule_keep(2, 11, lex::byte(47), lex::Action::Stay),
     lex::rule_keep(2, 11, lex::byte(42), lex::Action::Stay),
 
-    # Mode 3: Raw string `r#*"..."#*` (PopIfLenGe rewinds extra trailing `#`!)
+    // Mode 3: Raw string `r#*"..."#*` (PopIfLenGe rewinds extra trailing `#`!)
     lex::rule_action(3, 14, lex::seq([lex::byte(34), lex::star(lex::byte(35))]), lex::Action::PopIfLenGe((1, 13))),
     lex::rule_keep(3, 13, lex::plus(lex::class_of(bs_raw_plain)), lex::Action::Stay),
 ];
@@ -651,7 +651,7 @@ def bs_line_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs
 def bs_blk_plain: lex::ByteSet = lex::diff(lex::bs_any(), lex::bs_union(lex::bs_union(lex::bs_single(47), lex::bs_single(42)), lex::bs_single(10)));
 
 def rules: Array(lex::RuleSpec) = [
-    # Mode 0: Normal
+    // Mode 0: Normal
     lex::rule_keep(0, 8, lex::lit("/*"), lex::Action::Push(2)),
     lex::rule_action(0, 5, lex::byte(34), lex::Action::Push(1)),
     lex::rule_action(0, 4, lex::lit("!"), lex::Action::PopReplay),
@@ -660,12 +660,12 @@ def rules: Array(lex::RuleSpec) = [
     lex::rule(1, lex::plus(lex::lit("\n"))),
     lex::rule(3, lex::plus(lex::class_of(bs_alpha))),
 
-    # Mode 1: Single-line string; newline replays in Mode 0
+    // Mode 1: Single-line string; newline replays in Mode 0
     lex::rule_action(1, 6, lex::byte(34), lex::Action::Pop),
     lex::rule_action(1, 9, lex::byte(10), lex::Action::PopReplay),
     lex::rule_in(1, 7, lex::plus(lex::class_of(bs_line_plain))),
 
-    # Mode 2: Keep-span block comment; newline flushes span as Error and replays '\n' in Mode 0
+    // Mode 2: Keep-span block comment; newline flushes span as Error and replays '\n' in Mode 0
     lex::rule_keep(2, 8, lex::lit("*/"), lex::Action::Pop),
     lex::rule_action(2, 9, lex::byte(10), lex::Action::PopReplay),
     lex::rule_keep(2, 8, lex::plus(lex::class_of(bs_blk_plain)), lex::Action::Stay),

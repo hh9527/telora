@@ -1,4 +1,4 @@
-# Immutable ordered sets backed by Map(T, Unit).
+// Immutable ordered sets backed by Map(T, Unit).
 use std::array as array;
 use std::map as map;
 

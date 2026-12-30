@@ -1,7 +1,7 @@
-# Declarative CST Parser Combinator compiler & unified `"TLX2" + "TPX1"` runner.
-# Compiles pure-Telora `Pat` rules into a standardized `"TPX1"` binary parser table
-# (zero callbacks, zero host bridge, explicit-stack VM with `forward_parent` Pratt
-# and parser-driven `WithMode` contextual lexing).
+// Declarative CST Parser Combinator compiler & unified `"TLX2" + "TPX1"` runner.
+// Compiles pure-Telora `Pat` rules into a standardized `"TPX1"` binary parser table
+// (zero callbacks, zero host bridge, explicit-stack VM with `forward_parent` Pratt
+// and parser-driven `WithMode` contextual lexing).
 
 use std::array as array;
 use std::fmt as fmt;
@@ -9,20 +9,20 @@ use std::lexer as lex;
 use std::meta as meta;
 use std::string as string;
 
-# Native module ID 44
-# pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, nodes_flat[5*N], pool)
+// Native module ID 44
+// pack_parser_table(root_rule, error_rule, trivia_flags, rule_roots, nodes_flat[5*N], pool)
 native pack_parser_table: Fn(Int, Int, Array(Int), Array(Int), Array(Int), Array(Int)) -> Bytes;
-# parse_source(lexer_table, parser_table, src, init_mode, error_kind)
-#   -> (events[(kind, payload)], tokens[(kind_id, len)], dynamic_texts, errors[(tok_pos, expected, actual)])
+// parse_source(lexer_table, parser_table, src, init_mode, error_kind)
+//   -> (events[(kind, payload)], tokens[(kind_id, len)], dynamic_texts, errors[(tok_pos, expected, actual)])
 native parse_source: Fn(Bytes, Bytes, String, Int, Int) -> (Array((Int, Int)), Array((Int, Int)), Array(String), Array((Int, Int, Int)));
-# bytes_to_hex(bytes) -> lowercase hex String (zero host imports, JSON-safe AOT export)
+// bytes_to_hex(bytes) -> lowercase hex String (zero host imports, JSON-safe AOT export)
 native bytes_to_hex: Fn(Bytes) -> String;
-# bytes_to_telora_lit(bytes) -> single-line Telora b"..." literal (zero host imports)
+// bytes_to_telora_lit(bytes) -> single-line Telora b"..." literal (zero host imports)
 native bytes_to_telora_lit: Fn(Bytes) -> String;
 
-# ============================================================================
-# Declarative Combinator AST (integer rule/tok/mode IDs for zero-generic tables)
-# ============================================================================
+// ============================================================================
+// Declarative Combinator AST (integer rule/tok/mode IDs for zero-generic tables)
+// ============================================================================
 
 type PrefixRule = struct { bp: Int, op_tok: Int, node_rule: Int };
 type InfixRule = struct { bp: Int, right_assoc: Bool, op_tok: Int, node_rule: Int };
@@ -76,7 +76,7 @@ type ParseOutput = struct {
     errors: Array((Int, Int, Int)),
 };
 
-# Ergonomic constructors
+// Ergonomic constructors
 def tok: Fn(Int) -> Pat = fn(t) { Pat::Tok(t) };
 def expect: Fn(Int) -> Pat = fn(t) { Pat::Expect(t) };
 def ref: Fn(Int) -> Pat = fn(r) { Pat::Ref(r) };
@@ -115,9 +115,9 @@ def define_rule: Fn(Int, Pat) -> RuleDef = fn(rule_id, pat) {
     { rule_id: rule_id, pat: pat }
 };
 
-# ============================================================================
-# Static Grammar Validation
-# ============================================================================
+// ============================================================================
+// Static Grammar Validation
+// ============================================================================
 
 def has_rule_def: Fn(Array(RuleDef), Int) -> Bool = fn(rules, rid) {
     array::any(rules, fn(rd) { rd.rule_id == rid })
@@ -199,12 +199,12 @@ def validate_rules: Fn(Int, Array(RuleDef)) -> Array(String) = fn(root_rule, rul
     })
 };
 
-# ============================================================================
-# Flattener -> "TPX1" Binary Parser Table
-# ============================================================================
+// ============================================================================
+// Flattener -> "TPX1" Binary Parser Table
+// ============================================================================
 
 type BuildBuf = struct {
-    nodes: Array(Int), # 5 ints per node: [op, flags, a, b, c]
+    nodes: Array(Int), // 5 ints per node: [op, flags, a, b, c]
     pool: Array(Int),
 };
 
@@ -268,7 +268,7 @@ def lower_pat: Fn(BuildBuf, Pat) -> (BuildBuf, Int) = fn(bb, pat) {
         },
         Pat::Pratt(spec) => {
             let atom_res = lower_pat(bb, spec.atom);
-            # Lower all postfix patterns first
+            // Lower all postfix patterns first
             let post_res = array::fold(spec.postfix, (atom_res.0, [].ty!(Array(Int))), fn(acc, pf) {
                 let sub = lower_pat(acc.0, pf.pat);
                 let e1 = array::push(acc.1, pf.bp);
@@ -462,7 +462,7 @@ def compute_first_node: Fn(Array(Int), Array(Int), Array(Int), Array(FirstInfo),
         } else if op == 15 || op == 16 || op == 17 {
             first_at(firsts, b)
         } else {
-            # op == 12 (WithMode) or unknown: outer lexer mode may differ, never skip
+            // op == 12 (WithMode) or unknown: outer lexer mode may differ, never skip
             { toks: [].ty!(Array(Int)), nullable: False, opaque: True }
         }
     };
@@ -766,7 +766,7 @@ def compile: Fn(Int, Int, Int, Int, Array(Int), Array(RuleDef)) -> CompiledParse
 
 def table_bytes: Fn(CompiledParser) -> Bytes = fn(cp) { cp.table };
 
-# Wrap precompiled TPX1 table bytes directly with zero compilation overhead.
+// Wrap precompiled TPX1 table bytes directly with zero compilation overhead.
 def from_table: Fn(Bytes, Int, Int, Int, Int, Array(Int)) -> CompiledParser =
     fn(table, root_rule, error_rule, rule_count, tok_count, trivia_flags) {
         {
@@ -792,9 +792,9 @@ def parse_with_lexer: for(K) Fn(lex::Lexer(K), CompiledParser, String) -> ParseO
         }
     };
 
-# ============================================================================
-# Source-Free Reconstruction & Pretty Printing from Flat Events
-# ============================================================================
+// ============================================================================
+// Source-Free Reconstruction & Pretty Printing from Flat Events
+// ============================================================================
 
 def reconstruct_from_events: for(K) Fn(lex::Lexer(K), Array((Int, Int)), Array((Int, Int)), Array(String)) -> String =
     fn(lx, events, tokens, dynamic_texts) {
@@ -854,9 +854,9 @@ def render_events: Fn(Array((Int, Int)), Array((Int, Int)), Array(String), Array
         fmt::render(res.0)
     };
 
-# ============================================================================
-# Pure-Data Lossless CstTree View & Query Helpers
-# ============================================================================
+// ============================================================================
+// Pure-Data Lossless CstTree View & Query Helpers
+// ============================================================================
 
 type CstToken = struct {
     kind: Int,
@@ -889,7 +889,7 @@ type CstTree = struct {
     error_token: Int,
 };
 
-# Native module ID 44: build CstNode tree & CstToken array directly with zero intermediate tuple boxing
+// Native module ID 44: build CstNode tree & CstToken array directly with zero intermediate tuple boxing
 native parse_cst_native: Fn(Bytes, Bytes, String, Int, Int) -> (CstNode, Array(CstToken), Array(String), Array((Int, Int, Int)));
 
 type BuildStack = enum {
@@ -1660,9 +1660,9 @@ def first_token_text: Fn(CstTree, CstNode, Int) -> Option(String) = fn(tree, nd,
     }
 };
 
-# ============================================================================
-# Named Grammar Builder (Zero Magic Numbers) & AOT Rust Bindings Generator
-# ============================================================================
+// ============================================================================
+// Named Grammar Builder (Zero Magic Numbers) & AOT Rust Bindings Generator
+// ============================================================================
 
 type NamedAction = enum {
     Stay,
@@ -1793,7 +1793,7 @@ type CompiledGrammar = struct {
     rule_shapes: Array(RuleShape),
 };
 
-# Named action constructors
+// Named action constructors
 def act_stay: NamedAction = NamedAction::Stay;
 def act_switch: Fn(String) -> NamedAction = fn(m) { NamedAction::Switch(m) };
 def act_push: Fn(String) -> NamedAction = fn(m) { NamedAction::Push(m) };
@@ -1804,7 +1804,7 @@ def act_push_with_len: Fn(String, Int) -> NamedAction = fn(m, delta) { NamedActi
 def act_pop_if_len_ge: Fn(Int, String) -> NamedAction = fn(delta, alt_tok) { NamedAction::PopIfLenGe((delta, alt_tok)) };
 def act_pop_replay: NamedAction = NamedAction::PopReplay;
 
-# Named lexer rule constructors
+// Named lexer rule constructors
 def lex_rule: Fn(String, lex::Re) -> NamedLexRule = fn(token, pattern) {
     { mode: "", token: token, pattern: pattern, skip: False, keep_span: False, action: NamedAction::Stay }
 };
@@ -1835,7 +1835,7 @@ def lex_concat: Fn(Array(Array(NamedLexRule))) -> Array(NamedLexRule) = fn(group
     })
 };
 
-# Named parser combinator constructors
+// Named parser combinator constructors
 def n_tok: Fn(String) -> NamedPat = fn(t) { NamedPat::Tok(t) };
 def n_expect: Fn(String) -> NamedPat = fn(t) { NamedPat::Expect(t) };
 def n_ref: Fn(String) -> NamedPat = fn(r) { NamedPat::Ref(r) };
@@ -2501,7 +2501,7 @@ def define_grammar: Fn(AutoGrammarSpec) -> CompiledGrammar = fn(spec) {
     })
 };
 
-# Named ID lookups & CST query helpers on CompiledGrammar
+// Named ID lookups & CST query helpers on CompiledGrammar
 def try_tok_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.tokens, name) };
 def tok_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("token", g.tokens, name) };
 def try_node_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.nodes, name) };
@@ -2583,9 +2583,9 @@ def grammar_tpx1: Fn(CompiledGrammar) -> Bytes = fn(g) { table_bytes(g.parser) }
 def grammar_tlx2_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tlx2(g)) };
 def grammar_tpx1_hex: Fn(CompiledGrammar) -> String = fn(g) { bytes_to_hex(grammar_tpx1(g)) };
 
-# ============================================================================
-# Rowan-Style Ergonomic CST Views (`SyntaxNode`, `SyntaxToken`, `SyntaxElement`)
-# ============================================================================
+// ============================================================================
+// Rowan-Style Ergonomic CST Views (`SyntaxNode`, `SyntaxToken`, `SyntaxElement`)
+// ============================================================================
 
 type SyntaxToken = struct { tree: CstTree, index: Int };
 type SyntaxNode = struct { tree: CstTree, node: CstNode };
@@ -2846,9 +2846,9 @@ impl CompiledGrammar {
     };
 };
 
-# ============================================================================
-# LSP / Editor Foundation (`LineIndex`, Offset Navigation, Friendly Diagnostics)
-# ============================================================================
+// ============================================================================
+// LSP / Editor Foundation (`LineIndex`, Offset Navigation, Friendly Diagnostics)
+// ============================================================================
 
 type LineCol = struct { line: Int, col: Int };
 type LspPos = struct { line: Int, character: Int };
@@ -2967,7 +2967,7 @@ def utf8_counts_loop: Fn(String, Int, Int, Int, Int) -> (Int, Int) =
             if b < 128 {
                 utf8_counts_loop(src, i + 1, limit, chars + 1, utf16 + 1)
             } else if b < 192 {
-                # Defensive: skip continuation byte if offset landed mid-character.
+                // Defensive: skip continuation byte if offset landed mid-character.
                 utf8_counts_loop(src, i + 1, limit, chars, utf16)
             } else if b < 224 {
                 let ni = if i + 2 <= limit { i + 2 } else { limit };
@@ -3053,7 +3053,7 @@ impl LineIndex {
     pub def offset_of: Fn(Self, LspPos) -> Int = fn(li, p) { offset_of_lsp_pos(li, p) };
 };
 
-# --- O(log T) Offset Navigation ---
+// --- O(log T) Offset Navigation ---
 
 def lower_bound_tok_end: Fn(Array(CstToken), Int, Int, Int) -> Int =
     fn(tokens, byte_off, lo, hi) {
@@ -3260,7 +3260,7 @@ def covering_node: Fn(SyntaxNode, Int, Int) -> SyntaxNode = fn(sn, start_off, en
     }
 };
 
-# --- Friendly Diagnostics & Snippet Formatting ---
+// --- Friendly Diagnostics & Snippet Formatting ---
 
 def write_repeat_str: Fn(fmt::Fmt, String, Int) -> fmt::Fmt = fn(f, unit, count) {
     if count <= 0 { f } else { write_repeat_str(fmt::write_str(f, unit), unit, count - 1) }
@@ -3406,9 +3406,9 @@ def format_diagnostics: Fn(String, CompiledGrammar, CstTree, String) -> String =
         string::join(parts, "\n")
     };
 
-# ============================================================================
-# AOT Precompiled Pure-Telora Typed CST Module Generator
-# ============================================================================
+// ============================================================================
+// AOT Precompiled Pure-Telora Typed CST Module Generator
+// ============================================================================
 
 def to_snake_loop: Fn(String, Int, Int, Int, fmt::Fmt) -> fmt::Fmt =
     fn(name, i, n, prev_cls, acc) {
@@ -3495,7 +3495,7 @@ def write_telora_str_loop: Fn(fmt::Fmt, String, Int, Int) -> fmt::Fmt =
                 let lo = hex_digit_char(b % 16);
                 fmt::write_str(fmt::write_str(fmt::write_str(f, "\\x"), hi), lo)
             } else {
-                # Pass multi-byte UTF-8 sequence through intact.
+                // Pass multi-byte UTF-8 sequence through intact.
                 let step = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 };
                 let end = if i + step <= n { i + step } else { n };
                 let ch = match string::slice_bytes(s, i, end) {
@@ -3554,15 +3554,15 @@ def find_rule_shape: Fn(Array(RuleShape), String) -> Array(ChildSlot) = fn(shape
 };
 
 def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
-    let f0 = fmt::write_str(fmt::empty(), "# Generated by Telora std::parser::emit_telora_bindings — do not edit by hand.\n");
-    let f1 = fmt::write_str(fmt::write_str(fmt::write_str(f0, "# Grammar: "), g.name), "\n");
+    let f0 = fmt::write_str(fmt::empty(), "// Generated by Telora std::parser::emit_telora_bindings — do not edit by hand.\n");
+    let f1 = fmt::write_str(fmt::write_str(fmt::write_str(f0, "// Grammar: "), g.name), "\n");
     let f2 = fmt::write_str(f1, "use std::array as array;\nuse std::lexer as lex;\nuse std::parser as par;\n\n");
 
-    # Precompiled single-line binary tables (zero runtime compilation!)
+    // Precompiled single-line binary tables (zero runtime compilation!)
     let f3 = fmt::write_str(fmt::write_str(fmt::write_str(f2, "def TLX2_TABLE: Bytes = "), bytes_to_telora_lit(grammar_tlx2(g))), ";\n");
     let f4 = fmt::write_str(fmt::write_str(fmt::write_str(f3, "def TPX1_TABLE: Bytes = "), bytes_to_telora_lit(grammar_tpx1(g))), ";\n\n");
 
-    # TokenKind
+    // TokenKind
     let tk0 = fmt::write_str(f4, "type TokenKind = enum {\n");
     let tk1 = fmt::write_str(
         array::fold(g.tokens, tk0, fn(acc, nm) {
@@ -3586,7 +3586,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
     );
     let tk6 = fmt::write_str(tk5, "def token_kind_of: Fn(par::SyntaxToken) -> Option(TokenKind) = fn(tok) { token_from_id(tok.kind()) };\n\n");
 
-    # NodeKind
+    // NodeKind
     let nk0 = fmt::write_str(tk6, "type NodeKind = enum {\n");
     let nk1 = fmt::write_str(
         array::fold(g.nodes, nk0, fn(acc, nm) {
@@ -3610,7 +3610,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
     );
     let nk6 = fmt::write_str(nk5, "def node_kind_of: Fn(par::SyntaxNode) -> Option(NodeKind) = fn(sn) { node_from_id(sn.kind()) };\n\n");
 
-    # LexMode
+    // LexMode
     let lm0 = fmt::write_str(nk6, "type LexMode = enum {\n");
     let lm1 = fmt::write_str(
         array::fold(g.modes, lm0, fn(acc, nm) {
@@ -3626,7 +3626,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
         "    }\n};\n\n",
     );
 
-    # Precompiled CompiledGrammar handle + entry points
+    // Precompiled CompiledGrammar handle + entry points
     let cg0 = fmt::write_str(lm3, "def grammar: par::CompiledGrammar = par::load_grammar({\n");
     let cg1 = fmt::write_str(fmt::encode_json_string(fmt::write_str(cg0, "    name: "), g.name), ",\n");
     let cg2 = fmt::write_str(write_str_array_lit(fmt::write_str(cg1, "    modes: "), g.modes), ",\n");
@@ -3652,7 +3652,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
     let cg12d = fmt::write_str(cg12c, "def parse: Fn(String) -> par::CstTree = fn(src) { par::parse_grammar(grammar, src) };\n");
     let cg13 = fmt::write_str(cg12d, "def parse_view: Fn(String) -> par::SyntaxNode = fn(src) { parse(src).root_view() };\n\n");
 
-    # Typed AstNode wrapper structs + impl blocks with auto-derived accessors
+    // Typed AstNode wrapper structs + impl blocks with auto-derived accessors
     let nds_fmt = array::fold(array::enumerate(g.nodes), cg13, fn(acc, np) {
         let nid = np.0;
         let nm = np.1;
@@ -3670,7 +3670,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
         let shape = find_rule_shape_full(g.rule_shapes, nm);
         let init_used = ["can_cast", "cast", "syntax", "text", "non_trivia_text", "span", "has_error"];
 
-        # 1. Explicit named .field(...) accessors (highest priority)
+        // 1. Explicit named .field(...) accessors (highest priority)
         let f_res = array::fold(shape.field_slots, (h6b, init_used), fn(sa, fs) {
             let cur_f = sa.0;
             let used = sa.1;
@@ -3727,7 +3727,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
             }
         });
 
-        # 2. Pratt role convenience accessors (infix/prefix/postfix)
+        // 2. Pratt role convenience accessors (infix/prefix/postfix)
         let p_res = if shape.pratt_role == 2 {
             let r1 = if array::any(f_res.1, fn(u) { u == "lhs" }) { f_res } else {
                 (fmt::write_str(f_res.0, "    pub def lhs: Fn(Self) -> Option(par::SyntaxNode) = fn(self) { self.syntax.nth_child(0) };\n"), array::push(f_res.1, "lhs"))
@@ -3759,7 +3759,7 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
             f_res
         };
 
-        # 3. Auto-derived slot accessors
+        // 3. Auto-derived slot accessors
         let sl_res = array::fold(shape.slots, p_res, fn(sa, sl) {
             let cur_f = sa.0;
             let used = sa.1;
@@ -3825,11 +3825,11 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
         fmt::write_str(sl_res.0, "};\n\n")
     });
 
-    # parse_root entry point returning typed root wrapper + owning CstTree
+    // parse_root entry point returning typed root wrapper + owning CstTree
     let root_st = fmt::render(fmt::write_str(fmt::write_str(fmt::empty(), g.root_node), "Node"));
     let pr0 = fmt::write_str(fmt::write_str(fmt::write_str(nds_fmt, "def parse_root: Fn(String) -> ("), root_st), ", par::CstTree) = fn(src) {\n    let t = parse(src);\n    ({ syntax: t.root_view() }, t)\n};\n\n");
 
-    # pub use self::{ ... };
+    // pub use self::{ ... };
     let ex0 = fmt::write_str(pr0, "pub use self::{\n    TLX2_TABLE, TPX1_TABLE,\n    TokenKind, token_from_id, token_to_id, token_kind_of,\n    NodeKind, node_from_id, node_to_id, node_kind_of,\n    LexMode, mode_to_id,\n    grammar, field_name, diagnostics, format_diagnostics, parse, parse_view, parse_root,\n");
     let ex1 = array::fold(g.nodes, ex0, fn(acc, nm) {
         fmt::write_str(fmt::write_str(fmt::write_str(acc, "    "), nm), "Node,\n")
@@ -3837,8 +3837,8 @@ def emit_telora_bindings: Fn(CompiledGrammar) -> String = fn(g) {
     fmt::render(fmt::write_str(ex1, "};\n"))
 };
 
-# Direct JSON-safe MetaModule emitter embedding precompiled TLX2/TPX1 tables via LitBytes
-# AND the full typed CST frontend (TokenKind, NodeKind, LexMode, *Node wrappers, and accessors).
+// Direct JSON-safe MetaModule emitter embedding precompiled TLX2/TPX1 tables via LitBytes
+// AND the full typed CST frontend (TokenKind, NodeKind, LexMode, *Node wrappers, and accessors).
 def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
     let no_tp = [].ty!(Array(String));
     let no_strs = [].ty!(Array(String));
@@ -4155,7 +4155,7 @@ def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
         let shape = find_rule_shape_full(g.rule_shapes, nm);
         let init_used = ["can_cast", "cast", "syntax", "text", "non_trivia_text", "span", "has_error"];
 
-        # 1. Explicit named .field(...) accessors
+        // 1. Explicit named .field(...) accessors
         let f_res = array::fold(shape.field_slots, (base_methods, init_used), fn(sa, fs) {
             let ms = sa.0;
             let used = sa.1;
@@ -4267,7 +4267,7 @@ def emit_precompiled_meta_module: Fn(CompiledGrammar) -> meta::Module = fn(g) {
             }
         });
 
-        # 2. Pratt role convenience accessors
+        // 2. Pratt role convenience accessors
         let p_res = if shape.pratt_role == 2 {
             let r1 = if array::any(f_res.1, fn(u) { u == "lhs" }) { f_res } else {
                 let m = mk_method("lhs", meta::TypeRef::Fn(([t_self], meta::TypeRef::Option(t_sn))), meta::Expr::Lambda((["self"], meta::Expr::MethodCall((self_syn, "nth_child", [meta::Expr::LitInt(0)])))));
@@ -4453,7 +4453,7 @@ def emit_rust_bindings: Fn(CompiledGrammar, String, String, String) -> String =
         let f0 = fmt::write_str(fmt::empty(), "// Generated by Telora std::parser::emit_rust_bindings — do not edit by hand.\n");
         let f1 = fmt::write_str(fmt::write_str(fmt::write_str(f0, "// Grammar: "), g.name), "\n\n");
 
-        # TokenKind
+        // TokenKind
         let ft0 = fmt::write_str(f1, "#[repr(u16)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum TokenKind {\n");
         let ft = fmt::write_str(
             array::fold(array::enumerate(g.tokens), ft0, fn(acc, p) {
@@ -4462,7 +4462,7 @@ def emit_rust_bindings: Fn(CompiledGrammar, String, String, String) -> String =
             "}\n\n",
         );
 
-        # NodeKind
+        // NodeKind
         let fn0 = fmt::write_str(ft, "#[repr(u16)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum NodeKind {\n");
         let fn_end = fmt::write_str(
             array::fold(array::enumerate(g.nodes), fn0, fn(acc, p) {
@@ -4471,7 +4471,7 @@ def emit_rust_bindings: Fn(CompiledGrammar, String, String, String) -> String =
             "}\n\n",
         );
 
-        # LexMode
+        // LexMode
         let fm0 = fmt::write_str(fn_end, "#[repr(u8)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\npub enum LexMode {\n");
         let fm_end = fmt::write_str(
             array::fold(array::enumerate(g.modes), fm0, fn(acc, p) {
@@ -4480,7 +4480,7 @@ def emit_rust_bindings: Fn(CompiledGrammar, String, String, String) -> String =
             "}\n\n",
         );
 
-        # Schema struct & impl
+        // Schema struct & impl
         let fs0 = fmt::write_str(fmt::write_str(fm_end, "#[derive(Clone, Copy, Debug, Default)]\npub struct "), schema_name);
         let fs1 = fmt::write_str(fmt::write_str(fmt::write_str(fs0, ";\n\nimpl telora_core::cst::SyntaxSchema for "), schema_name), " {\n");
         let fs2 = fmt::write_str(fs1, "    type Token = TokenKind;\n    type Node = NodeKind;\n    type Mode = LexMode;\n\n");

@@ -55,7 +55,7 @@ fn unclosed_multiline_string_does_not_invent_following_declarations() {
 
 #[test]
 fn long_generated_tokens_can_cancel_without_publishing_synthetic_eof() {
-    for (prefix, suffix) in [("\"", "\""), ("#", "\n1"), ("", "")] {
+    for (prefix, suffix) in [("\"", "\""), ("//", "\n1"), ("/*", "*/"), ("", "")] {
         let text = format!("{prefix}{}{suffix}", "x".repeat(2 * 1024 * 1024));
         let document = crate::document::DocumentText::new(&text);
         let mut sources = crate::source::SourceDatabase::default();

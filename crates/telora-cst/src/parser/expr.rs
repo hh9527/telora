@@ -628,7 +628,9 @@ impl Parser<'_> {
                     self.stack.push(Frame::SpliceAfterDollar);
                 } else {
                     self.builder.start(Rule::Parameter);
-                    self.expect_ident();
+                    if !self.eat(Token::Placeholder) {
+                        self.expect_ident();
+                    }
                     self.stack.push(Frame::ParamsList { first: false });
                     if self.eat(Token::Colon) {
                         self.stack.push(Frame::ParamAfterName);

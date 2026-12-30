@@ -1,4 +1,4 @@
-# Control: the same declaration precedes both uses in one module.
+// Control: the same declaration precedes both uses in one module.
 type AnyObjectFieldRef = struct { owner: Type, scalar: Type, name: String };
 type ProbeOwner = enum { ProbeOwner };
 
