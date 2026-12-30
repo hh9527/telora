@@ -17,7 +17,7 @@ use std::dict as dict;
 use std::meta as meta;
 use std::value::{ Value };
 
-# SECRET_STAGE0_MARKER_SHOULD_NOT_LEAK_AS_SOURCE
+// SECRET_STAGE0_MARKER_SHOULD_NOT_LEAK_AS_SOURCE
 def type_to_val: Fn(meta::TypeData) -> Result(Value, String) = fn(ty) {
     match ty {
         meta::TypeData::Int => Ok(Value::Object({ tag: Value::String("Int") })),
@@ -361,7 +361,7 @@ use std::meta as meta;
 use std::value::{ Value };
 use crate::domain::{ DateTimeUtc, Query, Table };
 
-# SECRET_RUNTIME_MARKER_SHOULD_NOT_LEAK
+// SECRET_RUNTIME_MARKER_SHOULD_NOT_LEAK
 def secret_tag: String = "SECRET_RUNTIME_STRING_CONST_12345";
 
 def from_rt: Fn(Value, Array(Value)) -> Value = fn(plan, _args) {

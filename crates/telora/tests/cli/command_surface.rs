@@ -7,6 +7,7 @@ fn help_lists_the_public_command_surface() {
     let output = String::from_utf8_lossy(&help.stdout);
     assert!(help.status.success());
     assert!(output.contains("lsp"));
+    assert!(output.contains("fix"));
     assert!(!output.contains("ees"));
     assert!(output.contains("query"));
     assert!(!output.contains("  serve"));
@@ -163,4 +164,59 @@ fn test_roots_are_selectable_but_not_importable() {
     .unwrap();
     let check = telora(&cwd).args(["check", "@src/lib"]).output().unwrap();
     assert!(!check.status.success());
+}
+
+#[test]
+fn fix_migrates_legacy_hash_comments_and_check_warns() {
+    let cwd = fixture();
+    let original = concat!(
+        "#!/usr/bin/env telora\n",
+        "# leading legacy comment\n",
+        "// modern comment\n",
+        "pub def raw_s: String = r#\"# raw\"#;\n",
+        "pub def str_s: String = \"# str\"; # trailing legacy\n",
+    );
+    fs::write(cwd.join("src/lib.telora"), original).unwrap();
+    refresh_fixture_workspace(&cwd);
+
+    let check_before = telora(&cwd).args(["check", "@src/lib"]).output().unwrap();
+    assert!(
+        check_before.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check_before.stdout),
+        String::from_utf8_lossy(&check_before.stderr)
+    );
+    let stdout_before = String::from_utf8_lossy(&check_before.stdout);
+    assert!(stdout_before.contains("\"severity\":\"warning\""), "{stdout_before}");
+    assert!(stdout_before.contains("telora fix"), "{stdout_before}");
+
+    let fix_check_before = telora(&cwd).args(["fix", "--check", "src"]).output().unwrap();
+    assert_eq!(fix_check_before.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fix_check_before.stderr).contains("Would fix"));
+
+    let fix_run = telora(&cwd).args(["fix", "src"]).output().unwrap();
+    assert!(
+        fix_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fix_run.stderr)
+    );
+    let migrated = fs::read_to_string(cwd.join("src/lib.telora")).unwrap();
+    assert_eq!(
+        migrated,
+        concat!(
+            "#!/usr/bin/env telora\n",
+            "// leading legacy comment\n",
+            "// modern comment\n",
+            "pub def raw_s: String = r#\"# raw\"#;\n",
+            "pub def str_s: String = \"# str\"; // trailing legacy\n",
+        )
+    );
+
+    let fix_check_after = telora(&cwd).args(["fix", "--check", "src"]).output().unwrap();
+    assert!(fix_check_after.status.success());
+
+    let check_after = telora(&cwd).args(["check", "@src/lib"]).output().unwrap();
+    assert!(check_after.status.success());
+    let stdout_after = String::from_utf8_lossy(&check_after.stdout);
+    assert!(!stdout_after.contains("\"severity\":\"warning\""), "{stdout_after}");
 }

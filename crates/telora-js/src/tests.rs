@@ -420,7 +420,7 @@ fn build_three_crate_model_foo_wasm() -> Vec<u8> {
 use std::array as array;
 use std::meta as meta;
 
-# SECRET_ONTO_IMPL
+// SECRET_ONTO_IMPL
 def find_attr: Fn(Array(meta::AttrInstance), String) -> Option(meta::AttrInstance) = fn(attrs, name) {
     array::find(attrs, fn(a) { a.attr.name == name })
 };
@@ -2378,25 +2378,25 @@ def build_seq: Fn(Int, Int, Array(Int)) -> Array(Int) = fn(i, n, acc) {
 };
 
 pub def answer: Bool = {
-    # Caller's seed array must NOT be mutated by linear TCO cloning once on entry.
+    // Caller's seed array must NOT be mutated by linear TCO cloning once on entry.
     let seed = [100];
     let built = build_seq(0, 5000, seed);
     let r1 = seed == [100] && array::length(built) == 5001
         && array::get(built, 0) == Some(100)
         && array::get(built, 5000) == Some(9998);
-    # Inline linear `array::fold` with `push` accumulator (conditional branch).
+    // Inline linear `array::fold` with `push` accumulator (conditional branch).
     let evens = array::fold(array::init(2000, fn(i) { i }), [], fn(acc, x) {
         if x % 2 == 0 { array::push(acc, x) } else { acc }
     });
     let r2 = array::length(evens) == 1000 && array::get(evens, 999) == Some(1998);
-    # Slice & set immutability
+    // Slice & set immutability
     let base = [0, 10, 20, 30, 40];
     let sl = array::slice(base, 1, 4);
     let r3 = array::push(sl, 99) == [10, 20, 30, 99] && base == [0, 10, 20, 30, 40];
     let r4 = array::set(base, 2, 222) == Some([0, 10, 222, 30, 40])
         && array::set(base, 5, 0) == None
         && base == [0, 10, 20, 30, 40];
-    # Map O(N log N) from_pairs, binary search, sorted merge, and O(N) HOFs
+    // Map O(N log N) from_pairs, binary search, sorted merge, and O(N) HOFs
     let m = map::from_pairs([(3, "c"), (1, "a1"), (2, "b"), (1, "a2")]);
     let r5 = map::pairs(m) == [(1, "a2"), (2, "b"), (3, "c")];
     let r6 = map::pairs(map::merge(m, map::from_pairs([(2, "B"), (4, "d")])))

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use telora_core::DataLimits;
 mod build_cli;
 mod eval_cli;
+mod fix_cli;
 mod fmt_cli;
 mod js_cli;
 mod service_host_cli;
@@ -153,6 +154,8 @@ struct Cli {
 enum Command {
     /// Format Telora source files without resolving imports or executing code.
     Fmt(fmt_cli::FmtArgs),
+    /// Apply automated syntax migrations (such as legacy '#' comments to '//') to Telora source files.
+    Fix(fix_cli::FixArgs),
     /// Compile MainService to a portable Wasm file (experimental publication format).
     Build(build_cli::BuildArgs),
     /// Evaluate one exported Value without an Entry or effect system.
@@ -387,6 +390,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
     let context = command_context(cli.context)?;
     match cli.command {
         Command::Fmt(arguments) => fmt_cli::run(context, arguments),
+        Command::Fix(arguments) => fix_cli::run(context, arguments),
         Command::Build(arguments) => build_cli::execute(context, arguments),
         Command::Eval(arguments) => eval_cli::run(context, arguments),
         Command::Run(arguments) => {

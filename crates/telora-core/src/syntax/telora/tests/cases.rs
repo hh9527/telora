@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn cst_is_lossless_and_recovery_collects_diagnostics() {
     let source =
-        "#!/usr/bin/env -S telora run\nlet x = 1 # keep me\n let y = ;\n match x { => 1, _ => }";
+        "#!/usr/bin/env -S telora run\nlet x = 1 // keep me\n let y = ;\n match x { => 1, _ => }";
     let mut sources = crate::source::SourceDatabase::default();
     let id = sources.add("broken.telora", source);
     let parsed = parse(id, source);
@@ -143,4 +143,21 @@ fn unknown_escape_remains_inside_a_queryable_string() {
     let mut reconstructed = String::new();
     reconstruct(&parsed.syntax, source, NodeRef::ROOT, &mut reconstructed);
     assert_eq!(reconstructed, source);
+}
+
+#[test]
+fn legacy_hash_comments_emit_warning_and_shebang_does_not() {
+    let mut sources = crate::source::SourceDatabase::default();
+    let legacy = "# legacy comment\ndef x = 1;\n";
+    let id = sources.add("legacy.telora", legacy);
+    let parsed = parse(id, legacy);
+    assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.diagnostics.len(), 1);
+    assert_eq!(parsed.diagnostics[0].severity, crate::source::Severity::Warning);
+    assert!(parsed.diagnostics[0].message.contains("telora fix"));
+
+    let shebang = "#!/usr/bin/env telora\ndef x = 1;\n";
+    let sb_id = sources.add("shebang.telora", shebang);
+    let sb_parsed = parse(sb_id, shebang);
+    assert!(sb_parsed.diagnostics.is_empty(), "{:?}", sb_parsed.diagnostics);
 }

@@ -537,8 +537,11 @@ fn run_worklist_cached(
                         mir.sources.get(source).text().document().expect("code source"),
                     );
                     let lowered = hir_lower::lower_module(mir, id, source, &parsed.syntax);
-                    let syntax_valid =
-                        parsed.diagnostics.is_empty() && lowered.diagnostics.is_empty();
+                    let syntax_valid = !parsed.has_errors()
+                        && !lowered
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.severity == crate::source::Severity::Error);
                     mir.diagnostics.extend(parsed.diagnostics);
                     mir.diagnostics.extend(lowered.diagnostics);
                     let body = lowered.body;
@@ -896,7 +899,11 @@ fn resolve_inner(
             if cancelled() {
                 return None;
             }
-            let syntax_valid = parsed.diagnostics.is_empty() && lowered.diagnostics.is_empty();
+            let syntax_valid = !parsed.has_errors()
+                && !lowered
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == crate::source::Severity::Error);
             mir.diagnostics.extend(parsed.diagnostics);
             mir.diagnostics.extend(lowered.diagnostics);
             let body = lowered.body;

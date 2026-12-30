@@ -43,7 +43,7 @@ fn lowers_directly_from_cst_with_spans_and_precedence() {
 fn statement_bodies_keep_bindings_and_tail_syntax_visible() {
     use crate::syntax::telora::ast::{AstNode, Body};
     for (source, has_tail) in [
-        ("do { 1; # first\n let a = 2; a; }", false),
+        ("do { 1; // first\n let a = 2; a; }", false),
         ("do { 1; let a = 2; a }", true),
     ] {
         let (mir, root, cst) = parse(source);

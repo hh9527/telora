@@ -52,7 +52,7 @@ type NetworkDeviceKPI = struct {
     utilization: Float,
 };
 
-# Intentionally invalid template; must NEVER trigger unless an export uses UnusedModel.
+// Intentionally invalid template; must NEVER trigger unless an export uses UnusedModel.
 @Show::format_template("{nonexistent}")
 type UnusedModel = struct {
     value: Int,

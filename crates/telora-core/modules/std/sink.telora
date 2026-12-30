@@ -1,4 +1,4 @@
-# A Sink describes a result; execution state belongs to each compute call.
+// A Sink describes a result; execution state belongs to each compute call.
 type Sink(A, R, P) = struct { plan: P };
 type Collect = struct {};
 type Count = struct {};

@@ -31,7 +31,7 @@ hello/
 ```
 
 ```telora
-# src/lib.telora；# 引入行注释
+// src/lib.telora；// 引入行注释，/* ... */ 引入可嵌套的块注释
 use std::transform_service as service;
 use std::value::{Value};
 type MainService = struct {};
@@ -61,17 +61,17 @@ telora query exports @src/lib
 ## 值与绑定
 
 ```telora
-42                         # Int
-3.5                        # Float
-1e6                        # 带十进制指数的 Float
-"text"                     # String
-b"bytes"                   # Bytes
-BuildState::Ready           # BuildState 的无 payload variant
-True                       # Bool 的 True variant
-Some(1)                    # Option(Int) 的 Some variant
-(1, "one")                # Tuple 值
-[1, 2, 3]                  # Array
-{name: "Ada", active: True} # record/Dict 值
+42                         // Int
+3.5                        // Float
+1e6                        // 带十进制指数的 Float
+"text"                     // String
+b"bytes"                   // Bytes
+BuildState::Ready           // BuildState 的无 payload variant
+True                       // Bool 的 True variant
+Some(1)                    // Option(Int) 的 Some variant
+(1, "one")                // Tuple 值
+[1, 2, 3]                  // Array
+{name: "Ada", active: True} // record/Dict 值
 ```
 
 Bool 值是 `True` 和 `False`；Telora 不进行 truthiness 转换。Float 是有限的
@@ -303,11 +303,11 @@ def collect: Fn(Array(Int)) -> FoldState = fn(input) {
 同一家族的不同分支可以互相补全泛型参数，分支顺序不影响结果：
 
 ```telora
-let selected = if True { Some(1) } else { None }; # Option(Int)
+let selected = if True { Some(1) } else { None }; // Option(Int)
 let result = match Some("hi") {
     Some(x) => Ok(x),
     None => Err(2),
-}; # Result(String, Int)
+}; // Result(String, Int)
 ```
 
 这种证据合并适用于 `if`、`if let`、`match`、显式返回值和集合元素，也适用于
@@ -336,7 +336,7 @@ impl(A) Box(A) {
 };
 
 let b = Box(Int)::wrap(20);
-let s = b.map_to@[String](fn(n) { `v=\{n}` }).get(); # "v=20"
+let s = b.map_to@[String](fn(n) { `v=\{n}` }).get(); // "v=20"
 ```
 
 - `impl Trait for Target` 不允许 `pub`；固有 `impl` 成员必须显式写出 `: TypeScheme`，且每个
@@ -535,19 +535,19 @@ use std::array as array;
 常用操作包括：
 
 ```telora
-array::length(values)                 # Int
-values[index]                        # A；以 OutOfRange blame 失败
-array::get(values, index)             # Option(A)
-array::enumerate(values)              # Array(Tuple([Int, A]))
-array::find(values, predicate)        # Option(A)
-array::any(values, predicate)         # Bool
-array::all(values, predicate)         # Bool
-array::map(values, mapper)            # Array(B)
-array::flat_map(values, mapper)       # Array(B)
-array::filter(values, predicate)      # Array(A)
-array::fold(values, initial, folder)  # State
-array::concat([left, right])          # Array(A)
-array::push(values, item)             # 新的 Array(A)
+array::length(values)                 // Int
+values[index]                        // A；以 OutOfRange blame 失败
+array::get(values, index)             // Option(A)
+array::enumerate(values)              // Array(Tuple([Int, A]))
+array::find(values, predicate)        // Option(A)
+array::any(values, predicate)         // Bool
+array::all(values, predicate)         // Bool
+array::map(values, mapper)            // Array(B)
+array::flat_map(values, mapper)       // Array(B)
+array::filter(values, predicate)      // Array(A)
+array::fold(values, initial, folder)  // State
+array::concat([left, right])          // Array(A)
+array::push(values, item)             // 新的 Array(A)
 ```
 
 Array 保留顺序。`find` 返回第一个匹配项，`filter` 保留输入顺序，fold 从左到右
@@ -564,9 +564,9 @@ Array 保留顺序。`find` 返回第一个匹配项，`filter` 保留输入顺�
 把每一项与其从零开始的 Int 索引配对：
 
 ```telora
-array::get(["a", "b"], 1)       # Some("b")
-["a", "b"][1]                 # "b"
-array::enumerate(["a", "b"])   # [(0, "a"), (1, "b")]
+array::get(["a", "b"], 1)       // Some("b")
+["a", "b"][1]                 // "b"
+array::enumerate(["a", "b"])   // [(0, "a"), (1, "b")]
 ```
 
 缺失属于预期控制流时使用 `array::get`；缺失违反不变量时使用直接索引。算法需要
@@ -587,8 +587,8 @@ let source = seq::from_array([1, 2, 3, 4]);
 let selected = seq::filter_map(source, fn(x) {
     if x > 2 { Some(x * 10) } else { None }
 });
-let values = seq::collect(selected);  # [30, 40]
-let count = seq::count(selected);     # 2；独立重新执行，不读取隐式缓存
+let values = seq::collect(selected);  // [30, 40]
+let count = seq::count(selected);     // 2；独立重新执行，不读取隐式缓存
 ```
 
 终结操作有 `collect/fold/count/any/all/find`；参数顺序与对应 Array 操作相同。
@@ -603,7 +603,7 @@ Seq 的具体类型为 `seq::Seq(A, P)`，`P` 保留处理结构，通常由推�
 let answers = seq::compute(selected, sink::both(
     sink::collect(),
     sink::fold(0, fn(total, item: Int) { total + item }),
-));  # ([30, 40], 70)
+));  // ([30, 40], 70)
 ```
 
 `sink::collect/fold/count/any/all/find` 构造消费者。`sink::map/filter/filter_map`
@@ -643,7 +643,7 @@ Tuple 字面量支持 `...` 展开：
 ```telora
 let pair = (1, "hi");
 let values = (...pair, True, 3);
-# values: Tuple([Int, String, Bool, Int])
+// values: Tuple([Int, String, Bool, Int])
 ```
 
 每个 spread 操作数须具有静态已知的 Tuple 类型；展开保留各位置的独立类型。
@@ -934,13 +934,13 @@ Enum variant payload 是静态类型表达式。`struct { ... }` 只允许作为
 `type` 初始化器，因此匿名 Struct 不能嵌入 payload；应先声明具名 Struct：
 
 ```telora
-# 不支持：struct 初始化器不能嵌入 enum payload
-# type Expr = enum {Column(struct {alias: String, column: String})};
+// 不支持：struct 初始化器不能嵌入 enum payload
+// type Expr = enum {Column(struct {alias: String, column: String})};
 
 type ColumnRef = struct {alias: String, column: String};
 type Expr = enum {Column(ColumnRef)};
 
-# 记录字面量按 ColumnRef 构造，不产生匿名类型
+// 记录字面量按 ColumnRef 构造，不产生匿名类型
 let expr: Expr = Expr::Column({alias: "o", column: "id"});
 ```
 
@@ -1040,7 +1040,7 @@ def is_sql_identifier: Fn(String) -> Bool = fn(text) {
 
 ```telora
 let message = `missing capability \{name}`;
-let progress = `ratio=\{3.0}, offset=\{-0.0}`; # "ratio=3, offset=-0"
+let progress = `ratio=\{3.0}, offset=\{-0.0}`; // "ratio=3, offset=-0"
 ```
 
 普通字符串支持 `\0`、`\n`、`\r`、`\t`、`\"`、`\\`、两位 ASCII `\xNN`、
@@ -1151,7 +1151,7 @@ result.ok_or_warn!() : Option(R)
 use std::diagnostics as diagnostics;
 
 let result = diagnostics::with_diagnostics(validate)(input);
-# Ok((value, reports)) 包含成功值和 Warning；Err(reports) 包含普通失败及此前的 Warning。
+// Ok((value, reports)) 包含成功值和 Warning；Err(reports) 包含普通失败及此前的 Warning。
 ```
 
 捕获到的报告从外层诊断作用域移出，不会被服务入口重复报告；调用方应显式保留或
@@ -1232,7 +1232,7 @@ helper。测试组织与断言见 [测试最佳实践](TESTING.md)，完整命�
 模块既可以使用显式源码根路径，也可以使用相对路径：
 
 ```telora
-# src/lib.telora
+// src/lib.telora
 pub mod compiler;
 use crate::compiler::{ compile };
 ```
@@ -1324,8 +1324,8 @@ use std::map as map;
 let a: Map(Int,String) = map::from_pairs([(3,"three"),(1,"one")]);
 let b = map::insert(a,3,"THREE");
 let value = b[3];
-let ordered = map::pairs(b); # [(1,"one"),(3,"THREE")]
-let same = Dict(Int).type == Map(String,Int).type; # True
+let ordered = map::pairs(b); // [(1,"one"),(3,"THREE")]
+let same = Dict(Int).type == Map(String,Int).type; // True
 ```
 
 `empty`、`from_pairs`、`get`、`contains_key`、`insert`、`remove`、`merge`、`length`、`is_empty`、`keys`、`values`、`pairs`、`fold`、`map_values`、`filter` 由 `std::map` 提供。from_pairs 重复 key 保留首 key 代表、最后 value；merge 采用右侧 value。`std::dict::from_pairs` 保留重复 key 报错约定。

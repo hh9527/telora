@@ -55,7 +55,7 @@ type World = struct {
     dataset_index: Dict(DatasetSpec),
 };
 
-# --- Compile-time closed Stage 0 AutoImpl traits ---
+// --- Compile-time closed Stage 0 AutoImpl traits ---
 
 @meta::auto_impl("onto_meta/lib:expand_dimension")
 @meta::auto_impl_params(meta::ParamMode::None)
@@ -80,7 +80,7 @@ trait DatasetMeta {
     spec: Fn() -> DatasetSpec,
 };
 
-# --- Shared world builder and query dispatch (identical between legacy & next) ---
+// --- Shared world builder and query dispatch (identical between legacy & next) ---
 
 def build_world: Fn(String, Array(DimensionSpec), Array(DatasetSpec), Array(RelationSpec)) -> World =
     fn(revision, dimensions, datasets, relations) {

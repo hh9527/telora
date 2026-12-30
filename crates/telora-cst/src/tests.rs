@@ -138,7 +138,7 @@ fn lexer_raw_strings_escapes_bytes_and_concat_interpolation() {
 #[test]
 fn cancellation_latches_on_long_tokens() {
     let long_ws_escape = format!("\"\\{}\"", " ".repeat(2 * 1024 * 1024));
-    for (prefix, suffix) in [("\"", "\""), ("#", "\n1"), ("r##\"", "\"##"), ("", "")] {
+    for (prefix, suffix) in [("\"", "\""), ("//", "\n1"), ("/*", "*/"), ("r##\"", "\"##"), ("", "")] {
         let text = format!("{prefix}{}{suffix}", "x".repeat(2 * 1024 * 1024));
         let mut calls = 0usize;
         let stop_at = 2;
@@ -532,8 +532,12 @@ fn whitespace_tokens_split_runs_and_reconstruct_from_length() {
 
     // Verify full mixed snippet reconstructs identically via write_from_len fallback.
     let snippet = concat!(
+        "#!/usr/bin/env telora\n",
         "use std::json as j;\r\n\r\n",
-        "\t# comment\r\r\n",
+        "// line comment\n",
+        "# legacy comment\n",
+        "/* outer /* inner */ outer */\n",
+        "\t// comment\r\r\n",
         "data cfg = import(json) \"./a.json\";\n",
         "def s = `hi \\{x} \"ok\"\\n\\x41\\u{1F600}`;\n",
         "def r = r##\"a\"#b\"##;\n",
@@ -557,7 +561,11 @@ fn whitespace_tokens_split_runs_and_reconstruct_from_length() {
 #[test]
 fn chunked_parse_matches_contiguous_across_every_boundary() {
     let source = concat!(
+        "#!/usr/bin/env telora\n",
         "use std::json as j;\r\n\r\n",
+        "// line comment\n",
+        "# legacy comment\n",
+        "/* outer /* inner */ outer */\n",
         "decl foo: Fn(Int) -> Int;\r\r\n",
         "data cfg = import(json) \"./a.json\";\n",
         "data y = import(yaml) \"./b.yaml\";\n",
@@ -570,7 +578,7 @@ fn chunked_parse_matches_contiguous_across_every_boundary() {
         "def c = `a \\{b} c`;\n",
         "def e = \"\\u{1F600}\\x41\\   \\n\";\n",
         "def n = 123.45e-6;\n",
-        "# trailing comment",
+        "// trailing comment",
     );
     let fingerprint = |cst: &CstData| {
         (0..cst.node_count())
@@ -618,6 +626,9 @@ fn chunked_parse_matches_contiguous_across_every_boundary() {
         "def x = \"\\x4g\"",
         "def x = \"\\q\"",
         "def x = \"\\",
+        "def x = /* unclosed",
+        "def x = /*/",
+        "def x = /* a /* b */",
     ] {
         let base = parse(broken);
         for i in 0..base.syntax.node_count() {
@@ -838,4 +849,95 @@ fn parses_and_reconstructs_decorated_impl_members() {
     };
     assert_eq!(count(Rule::ImplMember), 2);
     assert_eq!(count(Rule::Decorator), 3);
+}
+
+#[test]
+fn line_comments_block_comments_and_shebang() {
+    use crate::lexer::lex;
+
+    // `//` line comments with LF, CRLF, CR, EOF without newline, and inside interpolation.
+    for src in [
+        "def x = 1; // lf\n",
+        "def x = 1; // crlf\r\n",
+        "def x = 1; // cr\rdef y = 2;",
+        "def x = 1; // eof",
+        "def s = `a \\{ 1 // inner\n } b`;",
+    ] {
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty(), "src={src:?} errors={:?}", parsed.errors);
+        assert_eq!(reconstruct(&parsed.syntax, src), src);
+    }
+
+    // `/* ... */` empty, extra stars, inline, multiline, deeply nested, and division unaffected.
+    for src in [
+        "def x = /**/ 1;",
+        "def x = /***/ 1;",
+        "def x = foo(1, /* ms */ 30);",
+        "def x = /*\n * multi\n * line\n */ 1;",
+        "/* 1 /* 2 /* 3 */ 2 */ 1 */ def x = 1;",
+        "def q = a / b / c;",
+    ] {
+        let parsed = parse(src);
+        assert!(parsed.errors.is_empty(), "src={src:?} errors={:?}", parsed.errors);
+        assert_eq!(reconstruct(&parsed.syntax, src), src);
+    }
+
+    let nested = lex("/* outer /* inner */ outer */ def x = 1;");
+    assert!(nested.errors.is_empty(), "{:?}", nested.errors);
+    assert_eq!(nested.tokens[0], Token::BlockComment);
+    assert_eq!(nested.spans[0], 0..29);
+
+    // Unterminated block comments emit ParseError and keep Token::BlockComment trivia.
+    for (src, expect_nested) in [
+        ("/* abc", false),
+        ("/*/", false),
+        ("/* a /* b */", true),
+    ] {
+        let lexed = lex(src);
+        assert_eq!(lexed.tokens[0], Token::BlockComment, "src={src:?}");
+        assert_eq!(lexed.errors.len(), 1, "src={src:?} errors={:?}", lexed.errors);
+        assert_eq!(
+            lexed.errors[0].message.contains("nested"),
+            expect_nested,
+            "src={src:?} msg={:?}",
+            lexed.errors[0].message
+        );
+    }
+
+    // Shebang allowed only at byte 0.
+    let shebang = "#!/usr/bin/env telora\ndef x = 1;";
+    let sb = lex(shebang);
+    assert!(sb.errors.is_empty(), "{:?}", sb.errors);
+    assert_eq!(sb.tokens[0], Token::Comment);
+    assert_eq!(&shebang[sb.spans[0].clone()], "#!/usr/bin/env telora");
+
+    for legacy in ["\n#!/usr/bin/env telora", " #!foo", "# comment"] {
+        let lexed = lex(legacy);
+        assert!(
+            lexed.errors.is_empty(),
+            "expected no lexer error for {legacy:?}, got {:?}",
+            lexed.errors
+        );
+        assert!(
+            lexed.tokens.contains(&Token::LegacyComment),
+            "expected Token::LegacyComment for {legacy:?}, got {:?}",
+            lexed.tokens
+        );
+        assert!(
+            !lexed.tokens.contains(&Token::Comment),
+            "did not expect Token::Comment for {legacy:?}, got {:?}",
+            lexed.tokens
+        );
+        assert!(
+            !lexed.tokens.contains(&Token::Error),
+            "did not expect Token::Error for {legacy:?}, got {:?}",
+            lexed.tokens
+        );
+    }
+
+    // Raw strings with `#` remain valid.
+    let raw = "def r = r#\"a\"b\"#; def r2 = r##\"x\"#y\"##;";
+    let raw_parsed = parse(raw);
+    assert!(raw_parsed.errors.is_empty(), "{:?}", raw_parsed.errors);
+    assert_eq!(reconstruct(&raw_parsed.syntax, raw), raw);
 }

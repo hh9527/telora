@@ -50,7 +50,7 @@ def unknown_route: Fn() -> Value = fn() {
     fail!("unknown service route")
 };
 
-# Initialization-only, JSON metadata owned by the Service build; not a handler root.
+// Initialization-only, JSON metadata owned by the Service build; not a handler root.
 def publish_metadata: Fn(String, Value) -> () = fn(name, value) {
     if rt::publish_service_metadata(name, json::stringify(value)) { () }
     else { fail!("Service metadata requires initialization and a unique nonempty name", name) }

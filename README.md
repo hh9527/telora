@@ -120,6 +120,18 @@ telora fmt --width 80 src/lib.telora   # 默认目标行宽 100
 一批文件全部通过解析和格式化验证后才开始逐文件替换，单文件通过同目录临时文件
 原子替换并保留权限。递归扫描跳过隐藏条目、`target`、`node_modules` 和符号链接。
 
+### 语法迁移
+
+过渡期间旧版 `#` 行注释仍可解析，但会产生 warning。使用 `telora fix` 可安全地将
+存量 `.telora` 文件中的 `#` 行注释迁移为 `//`（保留首行 shebang 和字符串内的 `#`）：
+
+```bash
+telora fix src tests                   # 递归迁移 .telora 文件，原地写入
+telora fix --check src tests           # 只检查；需要迁移时退出码为 1
+telora fix --stdout src/lib.telora     # 单文件输出到 stdout，源文件不变
+cat src/lib.telora | telora fix -      # stdin / stdout
+```
+
 ## 语言模型
 
 ### 值与表达式
@@ -250,9 +262,9 @@ def require_positive: Fn(Int) -> Int = fn(value) {
 常用诊断组合包括：
 
 ```telora
-checker(value).ok_or_warn!()  # Ok -> Some；Err -> warn!，返回 None
-checker(value).unwrap!()      # Ok -> payload；Err -> raise!
-value.dbg!("message")     # 返回原值，向 Host 发送 JSONL 观察
+checker(value).ok_or_warn!()  // Ok -> Some；Err -> warn!，返回 None
+checker(value).unwrap!()      // Ok -> payload；Err -> raise!
+value.dbg!("message")     // 返回原值，向 Host 发送 JSONL 观察
 ```
 
 `raise!` 和 `warn!` 接受 String 或 BlameError：String 只提供 message，BlameError

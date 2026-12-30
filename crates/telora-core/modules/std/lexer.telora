@@ -1,7 +1,7 @@
-# Declarative multi-mode stateful lexer compiler & self-describing token stream runtime.
-# Compiles pure-Telora `Re` rules into a standardized `"TLX2"` binary DFA jump table
-# (zero callbacks, zero host bridge) consumed identically by `telora-wasm-gc`,
-# `telora-js`, and Rust `telora_core::lexer_rt`.
+// Declarative multi-mode stateful lexer compiler & self-describing token stream runtime.
+// Compiles pure-Telora `Re` rules into a standardized `"TLX2"` binary DFA jump table
+// (zero callbacks, zero host bridge) consumed identically by `telora-wasm-gc`,
+// `telora-js`, and Rust `telora_core::lexer_rt`.
 
 use std::array as array;
 use std::dict as dict;
@@ -9,16 +9,16 @@ use std::fmt as fmt;
 use std::map as map;
 use std::string as string;
 
-# Native module ID 43
+// Native module ID 43
 native byte_to_ascii_str: Fn(Int) -> String;
-# (mode_starts, byte_class, num_classes, num_states, trans, accept, rule_actions[6 * rule_count])
+// (mode_starts, byte_class, num_classes, num_states, trans, accept, rule_actions[6 * rule_count])
 native pack_dfa_table: Fn(Array(Int), Array(Int), Int, Int, Array(Int), Array(Int), Array(Int)) -> Bytes;
 native dfa_step: Fn(Bytes, String, Int, Int) -> (Int, Int);
 native dfa_lex_all: Fn(Bytes, String, Int, Int) -> (Array((Int, Int)), Array(String));
 
-# ============================================================================
-# Byte Ranges & Sorted Non-Overlapping ByteSet (0..=255)
-# ============================================================================
+// ============================================================================
+// Byte Ranges & Sorted Non-Overlapping ByteSet (0..=255)
+// ============================================================================
 
 type ByteRange = struct { lo: Int, hi: Int };
 type ByteSet = Array(ByteRange);
@@ -143,9 +143,9 @@ def bs_single_byte: Fn(ByteSet) -> Option(Int) = fn(bs) {
     }
 };
 
-# ============================================================================
-# Declarative Regex AST & Constructors
-# ============================================================================
+// ============================================================================
+// Declarative Regex AST & Constructors
+// ============================================================================
 
 type Re = enum {
     Lit(String),
@@ -179,9 +179,9 @@ impl Re {
     pub def or: Fn(Self, Self) -> Self = fn(a, b) { alt([a, b]) };
 };
 
-# ============================================================================
-# Self-Describing TokenRepr & Automatic Inference
-# ============================================================================
+// ============================================================================
+// Self-Describing TokenRepr & Automatic Inference
+// ============================================================================
 
 type TokenRepr = enum {
     Fixed(String),
@@ -281,9 +281,9 @@ def is_repr_dynamic: Fn(TokenRepr) -> Bool = fn(r) {
     }
 };
 
-# ============================================================================
-# Sorted Int & Edge Helpers (Merge Sort + Dedup)
-# ============================================================================
+// ============================================================================
+// Sorted Int & Edge Helpers (Merge Sort + Dedup)
+// ============================================================================
 
 def merge_ints: Fn(Array(Int), Int, Array(Int), Int, Array(Int)) -> Array(Int) = fn(a, i, b, j, acc) {
     match (array::get(a, i), array::get(b, j)) {
@@ -381,9 +381,9 @@ def pos_set_key: Fn(Array(Int)) -> String = fn(ps) {
     fmt::render(f)
 };
 
-# ============================================================================
-# Glushkov Position-NFA Construction -> Equivalence Classes -> Subset DFA
-# ============================================================================
+// ============================================================================
+// Glushkov Position-NFA Construction -> Equivalence Classes -> Subset DFA
+// ============================================================================
 
 type Action = enum {
     Stay,
@@ -391,9 +391,9 @@ type Action = enum {
     Push(Int),
     Pop,
     IncParam,
-    DecOrPop(Int),           # (alt_kind_id)
-    PushWithLen((Int, Int)), # (target_mode, fixed_len_delta)
-    PopIfLenGe((Int, Int)),  # (fixed_len_delta, body_alt_kind_id)
+    DecOrPop(Int),           // (alt_kind_id)
+    PushWithLen((Int, Int)), // (target_mode, fixed_len_delta)
+    PopIfLenGe((Int, Int)),  // (fixed_len_delta, body_alt_kind_id)
     PopReplay,
 };
 
@@ -766,9 +766,9 @@ def update_mode_first: Fn(Array(Array(Int)), Int, Array(Int)) -> Array(Array(Int
     })
 };
 
-# ============================================================================
-# Type-Safe Lexer, Token Stream, Pull-Based Cursor & Source-Free Reconstruction
-# ============================================================================
+// ============================================================================
+// Type-Safe Lexer, Token Stream, Pull-Based Cursor & Source-Free Reconstruction
+// ============================================================================
 
 type Lexer(K) = struct {
     table: Bytes,
@@ -858,7 +858,7 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
         let mode_count = max_mode_of(rules);
         let reprs = merge_kind_reprs(kind_count, rules, error_kind_id);
 
-        # 1) Compile all rules into Glushkov position-NFA with synthetic accept sentinels
+        // 1) Compile all rules into Glushkov position-NFA with synthetic accept sentinels
         let compiled = array::fold(
             array::enumerate(rules),
             (
@@ -891,13 +891,13 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
         let sorted_edges = sort_dedup_edges(nfa.edges);
         let follow = build_follow_lists(num_pos, sorted_edges, 0, 0, [], []);
 
-        # 2) Build byte equivalence classes (0..=255 -> 0..num_classes)
+        // 2) Build byte equivalence classes (0..=255 -> 0..num_classes)
         let cls = build_byte_classes(nfa.pos_bs);
         let byte_class = cls.0;
         let class_rep = cls.1;
         let num_classes = cls.2;
 
-        # 3) Subset construction (state 0 reserved as DEAD)
+        // 3) Subset construction (state 0 reserved as DEAD)
         let db0: DfaBuild = {
             states: [[]],
             seen: dict::from_pairs([("", 0)]),
@@ -908,7 +908,7 @@ def compile: for(K) Fn(Int, Array(RuleSpec), Fn(Int) -> K, Int) -> Lexer(K) =
         let db_final = expand_dfa_queue(started.0, nfa.pos_bs, nfa.pos_acc, follow, class_rep, 1);
         let num_states = array::length(db_final.states);
 
-        # 4) Pack into standardized "TLX2" binary jump table
+        // 4) Pack into standardized "TLX2" binary jump table
         let table = pack_dfa_table(
             started.1,
             byte_class,
@@ -984,8 +984,8 @@ def next_in: for(K) Fn(Cursor(K), Int) -> Option((LexToken(K), Option(String), C
         let next_pos = step.1;
         if rule_id > 0 && next_pos > cur.pos {
             let tlen = next_pos - cur.pos;
-            # NOTE: Cursor uses the packed table via single-token lex slice fallback only if needed;
-            # extract rule metadata cleanly via lex_raw on the matched span.
+            // NOTE: Cursor uses the packed table via single-token lex slice fallback only if needed;
+            // extract rule metadata cleanly via lex_raw on the matched span.
             let slice_opt = string::slice_bytes(cur.src, cur.pos, next_pos);
             match slice_opt {
                 None => None,
@@ -1103,7 +1103,7 @@ def table_bytes: for(K) Fn(Lexer(K)) -> Bytes = fn(lx) {
     lx.table
 };
 
-# Construct a Lexer(K) directly from precompiled TLX2 table bytes with zero compile overhead.
+// Construct a Lexer(K) directly from precompiled TLX2 table bytes with zero compile overhead.
 def from_table: for(K) Fn(Bytes, Array(TokenRepr), Fn(Int) -> K, Int) -> Lexer(K) =
     fn(table, reprs, kind_from_id, error_kind_id) {
         {

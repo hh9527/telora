@@ -251,6 +251,12 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
     let mut prev_non_trivia: Option<Token> = None;
     let mut steps = 0usize;
 
+    if cur.pos() == 0 && cur.peek_byte() == Some(b'#') && cur.peek_byte_at(1) == Some(b'!') {
+        let start = cur.pos();
+        scan_line_comment(&mut cur, 2, cancelled)?;
+        push_trivia(&mut tokens, &mut spans, Token::Comment, start..cur.pos());
+    }
+
     while let Some(b) = cur.peek_byte() {
         if steps % 256 == 0 && cancelled() {
             return None;
@@ -539,10 +545,45 @@ fn lex_cursor(mut cur: ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> 
                     push_trivia(&mut tokens, &mut spans, Token::FormFeed, start..cur.pos());
                     continue;
                 }
-                // Line comment
+                // Line comment (`// ...`) and nestable block comment (`/* ... */`)
+                if b == b'/' {
+                    match cur.peek_byte_at(1) {
+                        Some(b'/') => {
+                            scan_line_comment(&mut cur, 2, cancelled)?;
+                            push_trivia(&mut tokens, &mut spans, Token::Comment, start..cur.pos());
+                            continue;
+                        }
+                        Some(b'*') => {
+                            let nested_unclosed = scan_block_comment(&mut cur, cancelled)?;
+                            let end = cur.pos();
+                            if let Some(has_nested) = nested_unclosed {
+                                let msg = if has_nested {
+                                    "unterminated block comment (nested '/*' was not closed)"
+                                } else {
+                                    "unterminated block comment"
+                                };
+                                errors.push(ParseError::new(start..end, msg));
+                            }
+                            push_trivia(
+                                &mut tokens,
+                                &mut spans,
+                                Token::BlockComment,
+                                start..end,
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                // Deprecated `# ...` line comment (migrated to `//` via `telora fix`)
                 if b == b'#' {
-                    scan_comment(&mut cur, cancelled)?;
-                    push_trivia(&mut tokens, &mut spans, Token::Comment, start..cur.pos());
+                    scan_line_comment(&mut cur, 1, cancelled)?;
+                    push_trivia(
+                        &mut tokens,
+                        &mut spans,
+                        Token::LegacyComment,
+                        start..cur.pos(),
+                    );
                     continue;
                 }
 
@@ -875,8 +916,12 @@ fn scan_cr_run(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -
     Some(())
 }
 
-fn scan_comment(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) -> Option<()> {
-    cur.advance_bytes(1); // '#'
+fn scan_line_comment(
+    cur: &mut ChunkCursor<'_>,
+    prefix_len: usize,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<()> {
+    cur.advance_bytes(prefix_len);
     let mut n = 0usize;
     while !cur.eof() {
         let slice = cur.current_slice().as_bytes();
@@ -897,6 +942,55 @@ fn scan_comment(cur: &mut ChunkCursor<'_>, cancelled: &mut dyn FnMut() -> bool) 
         }
     }
     Some(())
+}
+
+/// Scans a nestable `/* ... */` block comment.
+/// Returns `None` on cancellation, `Some(None)` when closed, or `Some(Some(saw_nested))` at EOF.
+fn scan_block_comment(
+    cur: &mut ChunkCursor<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Option<Option<bool>> {
+    cur.advance_bytes(2); // "/*"
+    let mut depth = 1usize;
+    let mut saw_nested = false;
+    let mut n = 0usize;
+    while depth > 0 {
+        n += 1;
+        if n >= 1024 {
+            if cancelled() {
+                return None;
+            }
+            n = 0;
+        }
+        let Some(b) = cur.peek_byte() else {
+            return Some(Some(saw_nested));
+        };
+        if b == b'/' && cur.peek_byte_at(1) == Some(b'*') {
+            cur.advance_bytes(2);
+            depth += 1;
+            saw_nested = true;
+            continue;
+        }
+        if b == b'*' && cur.peek_byte_at(1) == Some(b'/') {
+            cur.advance_bytes(2);
+            depth -= 1;
+            continue;
+        }
+        let slice = cur.current_slice().as_bytes();
+        let mut i = 1usize;
+        while i < slice.len() && slice[i] != b'/' && slice[i] != b'*' {
+            n += 1;
+            if n >= 1024 {
+                if cancelled() {
+                    return None;
+                }
+                n = 0;
+            }
+            i += 1;
+        }
+        cur.advance_bytes(i);
+    }
+    Some(None)
 }
 
 fn scan_until_newline(

@@ -275,7 +275,7 @@ def build_public: Fn(UserId, String) -> PublicUser = fn(id, name) {
     { id, name }
 };
 
-# Pure-type type_fn calls also work directly inside Fn(...) contracts!
+// Pure-type type_fn calls also work directly inside Fn(...) contracts!
 def patch_name: Fn(OptionField(PublicUser)) -> Option(String) = fn(p) {
     p.name
 };

@@ -1,4 +1,4 @@
-# Select the provider before its consumers; other roots load consumers first.
+// Select the provider before its consumers; other roots load consumers first.
 use crate::fields as fields;
 use crate::text as text;
 use crate::main as main;

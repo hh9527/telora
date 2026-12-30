@@ -341,7 +341,7 @@ pub(crate) fn compile_stage0_plugin(
             .cloned()
             .ok_or_else(|| format!("missing Stage 0 module {name:?}"))
     });
-    if !mir.diagnostics.is_empty() {
+    if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(render_diagnostics(
             &format!("Stage 0 plugin `{entry}` module resolution failed"),
             &mir,
@@ -349,7 +349,7 @@ pub(crate) fn compile_stage0_plugin(
         ));
     }
     telora_core::symbol_resolve::resolve(&mut mir);
-    if !mir.diagnostics.is_empty() {
+    if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(render_diagnostics(
             &format!("Stage 0 plugin `{entry}` symbol resolution failed"),
             &mir,
@@ -357,7 +357,7 @@ pub(crate) fn compile_stage0_plugin(
         ));
     }
     telora_core::type_resolve::resolve(&mut mir);
-    if !mir.diagnostics.is_empty() {
+    if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(render_diagnostics(
             &format!("Stage 0 plugin `{entry}` type check failed"),
             &mir,
@@ -1231,11 +1231,11 @@ impl AutoImplHost for InMemoryHost<'_> {
                 .cloned()
                 .ok_or_else(|| format!("missing Stage 1 module {name:?}"))
         });
-        if !mir.diagnostics.is_empty() {
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return mir;
         }
         telora_core::symbol_resolve::resolve(&mut mir);
-        if !mir.diagnostics.is_empty() {
+        if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return mir;
         }
         let mut evaluator = crate::type_fn::WasmGcTypeFnEvaluator::new(self.resolver);

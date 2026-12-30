@@ -106,6 +106,8 @@ pub enum Token {
     VTab,
     FormFeed,
     Comment,
+    BlockComment,
+    LegacyComment,
     Error,
 }
 
@@ -131,7 +133,11 @@ impl Token {
 
     #[inline]
     pub const fn is_trivia(self) -> bool {
-        self.is_whitespace() || matches!(self, Token::Comment)
+        self.is_whitespace()
+            || matches!(
+                self,
+                Token::Comment | Token::BlockComment | Token::LegacyComment
+            )
     }
 
     /// Reconstruct the exact source text for fixed and repeatable tokens using only `(self, len)`.
@@ -263,6 +269,8 @@ impl Token {
             | Token::IndexedPlaceholder
             | Token::Identifier
             | Token::Comment
+            | Token::BlockComment
+            | Token::LegacyComment
             | Token::Error => return false,
         }
         true

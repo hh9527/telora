@@ -1,5 +1,5 @@
-# Exploration oracle only: scoped writer for measuring hand-written ArrayMut.
-# Not a proposed public language API; no state is returned to the caller.
+// Exploration oracle only: scoped writer for measuring hand-written ArrayMut.
+// Not a proposed public language API; no state is returned to the caller.
 def alias_probe_collect: for(A) Fn(Fn(Fn(A) -> Bool) -> Bool) -> Array(A) = fn(produce) {
     let output = create_mut_builder(array_plan([].ty!(Array(A))));
     let ignored = produce(fn(item) { oracle_array_push(output, item) });
@@ -68,6 +68,6 @@ def oracle_type_discover: Fn(Array(Type), Fn(Type)->String, Fn(Type)->Array(Type
     oracle_type_walk(seeds,seen,out,expand);
     oracle_dict::values(oracle_dict::from_pairs(arrays::map(oracle_array_finish(out),fn(ty) { (key(ty),ty) })))
 };
-# The visited set never escapes a complete operation. In particular there is no
-# public first/contains interface through which a caller can observe history.
+// The visited set never escapes a complete operation. In particular there is no
+// public first/contains interface through which a caller can observe history.
 pub use self::{oracle_type_unique, oracle_type_discover};

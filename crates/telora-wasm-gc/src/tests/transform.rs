@@ -99,7 +99,7 @@ impl AutoImplHost for ServiceTestHost {
 
 fn compile_transform_service(main_src: &str, data_name: Option<&str>) -> Vec<u8> {
     let full_src = format!(
-        "{main_src}\nuse std::_entry::collection as __entry;\n#[allow(unused)]\npub def __entry_main: __entry::Plan = __entry::prepare((MainService).type);"
+        "{main_src}\nuse std::_entry::collection as __entry;\npub def __entry_main: __entry::Plan = __entry::prepare((MainService).type);"
     );
     let mut host = ServiceTestHost {
         app_src: full_src,
@@ -381,7 +381,7 @@ pub type MainService = struct {
 };
 "#;
     let full_src = format!(
-        "{src}\nuse std::_entry::collection as __entry;\n#[allow(unused)]\npub def __entry_main: __entry::Plan = __entry::prepare((MainService).type);"
+        "{src}\nuse std::_entry::collection as __entry;\npub def __entry_main: __entry::Plan = __entry::prepare((MainService).type);"
     );
     let mut host = ServiceTestHost {
         app_src: full_src,
