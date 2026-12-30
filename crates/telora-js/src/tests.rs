@@ -2635,3 +2635,48 @@ console.log("iife_ok");
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("iife_ok"));
 }
+
+#[test]
+fn wildcard_closure_parameters_execute_in_js() {
+    let source = r#"
+use std::array as array;
+def one: Fn(Int) -> Int = fn(_) { 42 };
+def two: Fn(Int, String) -> Int = fn(_, _) { 42 };
+def keep_second: Fn(Int, Int) -> Int = fn(_: Int, x: Int) -> Int { x };
+pub def answer: Fn() -> Bool = fn() {
+    one(7) == 42
+    && two(1, "ignored") == 42
+    && keep_second(99, 13) == 13
+    && array::map([1, 2, 3], fn(_) { "x" }) == ["x", "x", "x"]
+};
+"#;
+    let bundle = compile_single_source_js_exports_with(
+        source,
+        &["answer"],
+        &CompileJsOptions {
+            format: JsModuleFormat::Iife,
+            ..CompileJsOptions::default()
+        },
+    );
+    let driver = format!(
+        r#"
+import assert from "node:assert/strict";
+const factory = new Function("return " + {code})();
+const m = factory({{}});
+assert.equal(m.answer(), true);
+console.log("wildcard_js_ok");
+"#,
+        code = serde_json::to_string(&bundle.source).unwrap()
+    );
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("wildcard_js_ok"));
+}

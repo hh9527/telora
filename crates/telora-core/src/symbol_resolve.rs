@@ -434,7 +434,7 @@ impl Pass<'_> {
             HirKind::Name(name) | HirKind::PatternName(name) | HirKind::Variable(name) => {
                 Some(name.clone())
             }
-            HirKind::Splice | HirKind::SpliceSpread => None,
+            HirKind::Splice | HirKind::SpliceSpread | HirKind::Missing => None,
             _ => panic!("name-bearing HIR node"),
         }
     }
@@ -530,7 +530,9 @@ impl Pass<'_> {
                     unreachable!()
                 };
                 let module = self.mir.hir[edge.node.index()].module;
-                let name = self.name(edge.node);
+                let Some(name) = self.try_name(edge.node) else {
+                    continue;
+                };
                 let id = self.symbol(
                     Some(module),
                     name,
@@ -645,9 +647,12 @@ impl Pass<'_> {
             let Some(name) = self.child(binding.node, Role::Name) else {
                 continue;
             };
+            let Some(name) = self.try_name(name) else {
+                continue;
+            };
             let symbol = self.symbol(
                 Some(module),
-                self.name(name),
+                name,
                 SymbolKind::Export,
                 Some(binding.node),
                 self.mir.module_scopes[module.index()],

@@ -790,3 +790,23 @@ pub def answer: Bool = {
         outcome.diagnostics
     );
 }
+
+#[test]
+fn wildcard_closure_parameters_execute() {
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+def one: Fn(Int) -> Int = fn(_) { 42 };
+def two: Fn(Int, String) -> Int = fn(_, _) { 42 };
+def keep_second: Fn(Int, Int) -> Int = fn(_: Int, x: Int) -> Int { x };
+pub def answer: Bool =
+    one(7) == 42
+    && two(1, "ignored") == 42
+    && keep_second(99, 13) == 13
+    && array::map([1, 2, 3], fn(_) { "x" }) == ["x", "x", "x"];
+"#
+        ),
+        GcValue::Bool(true)
+    );
+}

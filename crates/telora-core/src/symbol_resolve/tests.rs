@@ -466,3 +466,58 @@ fn incremental_base_snapshot_matches_full_resolution() {
     assert_eq!(summarize(&full_m), summarize(&inc_m));
     assert!(summarize(&inc_m).0.is_empty(), "{:?}", summarize(&inc_m).0);
 }
+
+#[test]
+fn malformed_parameter_syntax_does_not_panic() {
+    let source = "pub def f = fn(123) { 1 };";
+    let inventory = vec![
+        ModuleSpec {
+            native: None,
+            name: "@src".into(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec!["std/prelude".into()],
+        },
+        ModuleSpec {
+            native: crate::static_sources::native_module("std/prelude"),
+            name: "std/prelude".into(),
+            kind: ModuleKind::Source,
+            implicit_imports: vec![],
+        },
+    ];
+    let mut mir = module_resolve::resolve(inventory, &["@src".into()], |_, name| {
+        Ok(if name == "@src" {
+            source.to_owned()
+        } else {
+            "native type Int @4; pub use self::{ Int };".to_owned()
+        })
+    });
+    assert!(
+        !mir.diagnostics.is_empty(),
+        "expected syntax diagnostic for malformed parameter"
+    );
+    resolve(&mut mir);
+    assert!(mir.symbols_closed);
+}
+
+#[test]
+fn wildcard_closure_parameters_resolve_distinctly() {
+    let mut mir = graph(&[(
+        "@src/main",
+        r#"
+pub def f1 = fn(_) { 42 };
+pub def f2 = fn(_, _) { 42 };
+pub def f3 = fn(_: Int, x: Int) -> Int { x };
+"#,
+    )]);
+    resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    let params = mir
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Parameter)
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(params.len(), 5);
+    assert_eq!(params.iter().filter(|n| n.starts_with("\0discard_")).count(), 4);
+    assert!(params.contains(&"x"));
+}

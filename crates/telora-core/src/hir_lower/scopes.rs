@@ -32,6 +32,8 @@ impl Lower<'_> {
     pub(super) fn parameter(&self, node: NodeRef) -> Result<Shape, ()> {
         let (name_input, splice_name) = if let Some(name) = self.token(node, Token::Identifier) {
             (Input::with(Role::Name, name, Mode::Name), None)
+        } else if let Some(placeholder) = self.token(node, Token::Placeholder) {
+            (Input::with(Role::Name, placeholder, Mode::DiscardName), None)
         } else if let Ok(splice) = self.child(node, Rule::SpliceExpr) {
             (Input::expr(Role::Name, splice), Some(splice))
         } else {
