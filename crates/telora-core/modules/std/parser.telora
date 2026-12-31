@@ -2501,6 +2501,27 @@ def define_grammar: Fn(AutoGrammarSpec) -> CompiledGrammar = fn(spec) {
     })
 };
 
+def freeze_grammar: Fn(CompiledGrammar) -> PrecompiledGrammarSpec = fn(g) {
+    {
+        name: g.name,
+        modes: g.modes,
+        tokens: g.tokens,
+        nodes: g.nodes,
+        fields: g.fields,
+        trivia_tokens: g.trivia_tokens,
+        root_node: g.root_node,
+        error_node: g.error_node,
+        error_token: g.error_token,
+        reprs: g.lexer.reprs,
+        tlx2_table: grammar_tlx2(g),
+        tpx1_table: grammar_tpx1(g),
+    }
+};
+
+def precompile_grammar: Fn(AutoGrammarSpec) -> PrecompiledGrammarSpec = fn(spec) {
+    freeze_grammar(define_grammar(spec))
+};
+
 // Named ID lookups & CST query helpers on CompiledGrammar
 def try_tok_id: Fn(CompiledGrammar, String) -> Option(Int) = fn(g, name) { find_name_idx(g.tokens, name) };
 def tok_id: Fn(CompiledGrammar, String) -> Int = fn(g, name) { require_name_idx("token", g.tokens, name) };
@@ -4576,7 +4597,7 @@ pub use self::{
     lex_lits, lex_rules_in, lex_concat,
     n_tok, n_expect, n_ref, n_node, n_seq, n_choice, n_opt, n_many, n_sep_by,
     n_delimited, n_pratt, n_recover_until, n_with_mode, n_required, n_many_until, n_try, n_peek, n_field, n_prefix, n_infix_left,
-    n_infix_right, n_postfix, n_rule, n_tok_any, compile_grammar, define_grammar, load_grammar,
+    n_infix_right, n_postfix, n_rule, n_tok_any, compile_grammar, define_grammar, freeze_grammar, precompile_grammar, load_grammar,
     try_tok_id, tok_id, try_node_id, node_id, try_mode_id, mode_id, try_field_id, field_id, field_name,
     token_name, node_name, node_kind_name, tok_kind_name,
     parse_grammar_output, parse_grammar, child_nodes_named, first_child_named,
