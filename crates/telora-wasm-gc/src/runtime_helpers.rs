@@ -1070,7 +1070,7 @@ impl Emitter<'_> {
                     self.push_local(v);
                     self.extend([
                         I::StructGet { struct_type_index: TY_BOOL, field_index: 1 },
-                        I::LocalTee(val_l),
+                        I::LocalSet(val_l),
                         I::I32Const(4),
                         I::I32Const(5),
                         I::LocalGet(val_l),

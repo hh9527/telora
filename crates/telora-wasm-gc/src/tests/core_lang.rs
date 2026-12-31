@@ -810,3 +810,39 @@ pub def answer: Bool =
         GcValue::Bool(true)
     );
 }
+
+#[test]
+fn string_interpolation_bool_executes() {
+    assert_eq!(
+        eval_val(
+            r#"
+use std::array as array;
+
+def fmt_combo: Fn(Array(String), Bool, Int, Int, Bool) -> Array(String) =
+    fn(acc, dist, agg, ol, has_param) {
+        let skip = if agg == 2 { ol != 0 || has_param } else { False };
+        if skip {
+            acc
+        } else {
+            array::fold([0, 1], acc, fn(acc4, pj) {
+                let id = `d=\{dist}/a=\{agg}/ol=\{ol}/p=\{has_param}/pj=\{pj}`;
+                array::push(acc4, id)
+            })
+        }
+    };
+
+def label: String = "ok";
+pub def answer: Bool =
+    `\{True}` == "True"
+    && `\{False}` == "False"
+    && `\{label}:\{True}:\{42}:\{False}` == "ok:True:42:False"
+    && fmt_combo([].ty!(Array(String)), True, 1, 0, False) == [
+        "d=True/a=1/ol=0/p=False/pj=0",
+        "d=True/a=1/ol=0/p=False/pj=1",
+    ]
+    && fmt_combo([].ty!(Array(String)), False, 2, 1, False) == [].ty!(Array(String));
+"#
+        ),
+        GcValue::Bool(true)
+    );
+}
