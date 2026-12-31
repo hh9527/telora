@@ -14,25 +14,56 @@ use telora_core::source::{Diagnostic, Location, Severity, TextRange};
 use telora_core::static_sources::{BUILTINS, native_module};
 
 const MAX_EXPANSION_ROUNDS: usize = 16;
-const PLUGIN_FUEL: u64 = 50_000_000;
-const PLUGIN_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-static PLUGIN_ENGINE: OnceLock<Result<GcEngine, String>> = OnceLock::new();
-static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<String, CompiledPlugin>>> = OnceLock::new();
+/// Fuel and memory budgets for Stage 0 plugin compilation/execution and build-time evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginLimits {
+    pub fuel_budget: u64,
+    pub memory_limit: usize,
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            // Matches RuntimeOptions::default().buildtime_fuel (5000M) and buildtime_memory_limit (256 MiB).
+            fuel_budget: 5_000_000_000,
+            memory_limit: 256 * 1024 * 1024,
+        }
+    }
+}
+
+static PLUGIN_ENGINES: OnceLock<Mutex<BTreeMap<usize, Arc<GcEngine>>>> = OnceLock::new();
+static STD_PLUGIN_CACHE: OnceLock<Mutex<BTreeMap<(usize, String), CompiledPlugin>>> =
+    OnceLock::new();
 static BUILTINS_FINGERPRINT: OnceLock<String> = OnceLock::new();
 
-pub(crate) fn plugin_engine() -> Result<&'static GcEngine, String> {
-    PLUGIN_ENGINE
-        .get_or_init(|| {
-            GcEngine::new_fast(GcRuntimeConfig {
-                fuel_budget: PLUGIN_FUEL,
-                gc_heap_initial_bytes: 256 << 10,
-                gc_heap_limit_bytes: PLUGIN_MEMORY_LIMIT as u64,
-                linear_memory_limit_bytes: PLUGIN_MEMORY_LIMIT,
-            })
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
+pub(crate) fn plugin_engine_for(memory_limit: usize) -> Result<Arc<GcEngine>, String> {
+    let map = PLUGIN_ENGINES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap();
+    if let Some(existing) = guard.get(&memory_limit) {
+        return Ok(existing.clone());
+    }
+    let engine = Arc::new(GcEngine::new_fast(GcRuntimeConfig {
+        fuel_budget: PluginLimits::default().fuel_budget,
+        gc_heap_initial_bytes: (memory_limit as u64).min(256 << 10),
+        gc_heap_limit_bytes: memory_limit as u64,
+        linear_memory_limit_bytes: memory_limit,
+    })?);
+    guard.insert(memory_limit, engine.clone());
+    Ok(engine)
+}
+
+#[allow(dead_code)]
+pub(crate) fn plugin_engine() -> Result<Arc<GcEngine>, String> {
+    plugin_engine_for(PluginLimits::default().memory_limit)
+}
+
+pub(crate) fn fuel_trap_hint(trap: &str) -> &'static str {
+    if trap.to_ascii_lowercase().contains("fuel") {
+        " (increase runtime.buildtimeFuel in telora-config.json or pass --buildtime-fuel)"
+    } else {
+        ""
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -45,6 +76,7 @@ pub struct AutoImplStats {
 
 #[derive(Clone)]
 pub struct CompiledPlugin {
+    pub(crate) engine: Arc<GcEngine>,
     pub(crate) compiled: Arc<GcCompiled>,
     pub(crate) sha256: String,
 }
@@ -63,6 +95,7 @@ pub struct AutoImplCache {
     plugin_fingerprints: BTreeMap<String, String>,
     outputs: BTreeMap<String, String>,
     disk_dir: Option<PathBuf>,
+    limits: PluginLimits,
     pub stats: AutoImplStats,
 }
 
@@ -72,6 +105,22 @@ impl AutoImplCache {
             disk_dir: Some(dir.into()),
             ..Self::default()
         }
+    }
+
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        self.set_limits(limits);
+        self
+    }
+
+    pub fn set_limits(&mut self, limits: PluginLimits) {
+        if self.limits.memory_limit != limits.memory_limit {
+            self.plugins.clear();
+        }
+        self.limits = limits;
+    }
+
+    pub fn limits(&self) -> PluginLimits {
+        self.limits
     }
 
     pub fn reset_stats(&mut self) {
@@ -85,11 +134,20 @@ pub enum PluginResolver<'a> {
     Prebuilt(BTreeMap<String, CompiledPlugin>),
 }
 
+#[allow(dead_code)]
 pub(crate) fn compiled_plugin_from_wasm_bytes(wasm_bytes: Vec<u8>) -> Result<CompiledPlugin, String> {
-    let engine = plugin_engine()?;
+    compiled_plugin_from_wasm_bytes_with_limits(wasm_bytes, PluginLimits::default())
+}
+
+pub(crate) fn compiled_plugin_from_wasm_bytes_with_limits(
+    wasm_bytes: Vec<u8>,
+    limits: PluginLimits,
+) -> Result<CompiledPlugin, String> {
+    let engine = plugin_engine_for(limits.memory_limit)?;
     let sha256 = sha256_hex(&[b"telora.auto_impl.plugin.gc.v1", &wasm_bytes]);
-    let compiled = GcCompiled::from_wasm_bytes(engine, wasm_bytes)?;
+    let compiled = GcCompiled::from_wasm_bytes(&engine, wasm_bytes)?;
     Ok(CompiledPlugin {
+        engine,
         compiled: Arc::new(compiled),
         sha256,
     })
@@ -291,10 +349,20 @@ fn plugin_source_fingerprint(
     Ok(fp)
 }
 
+#[allow(dead_code)]
 pub(crate) fn compile_stage0_plugin(
     declaring_crate: &str,
     entry: &str,
     resolver: &PluginResolver<'_>,
+) -> Result<CompiledPlugin, String> {
+    compile_stage0_plugin_with_limits(declaring_crate, entry, resolver, PluginLimits::default())
+}
+
+pub(crate) fn compile_stage0_plugin_with_limits(
+    declaring_crate: &str,
+    entry: &str,
+    resolver: &PluginResolver<'_>,
+    limits: PluginLimits,
 ) -> Result<CompiledPlugin, String> {
     if let PluginResolver::Prebuilt(map) = resolver {
         if let Some(compiled) = map.get(entry) {
@@ -384,10 +452,11 @@ pub(crate) fn compile_stage0_plugin(
             "Stage 0 plugin `{entry}` cannot itself rely on unexpanded AutoImpls"
         ));
     }
-    let engine = plugin_engine()?;
-    let compiled = GcCompiled::compile(engine, &executable)?;
+    let engine = plugin_engine_for(limits.memory_limit)?;
+    let compiled = GcCompiled::compile(&engine, &executable)?;
     let sha256 = sha256_hex(&[b"telora.auto_impl.plugin.gc.v1", &compiled.wasm_bytes]);
     Ok(CompiledPlugin {
+        engine,
         compiled: Arc::new(compiled),
         sha256,
     })
@@ -433,11 +502,18 @@ fn invoke_stage0_plugin_typed<R: serde::de::DeserializeOwned>(
     plugin: &CompiledPlugin,
     input_json: &serde_json::Value,
     entry: &str,
+    fuel_budget: u64,
 ) -> Result<R, String> {
-    let engine = plugin_engine()?;
-    let outcome = GcSession::call_root_json(engine, &plugin.compiled, input_json)?;
+    let outcome = GcSession::call_root_json_with_limits(
+        &plugin.engine,
+        &plugin.compiled,
+        input_json,
+        Some(fuel_budget),
+        None,
+    )?;
     if let Some(trap) = outcome.trap {
-        return Err(format!("Stage 0 plugin `{entry}` trapped: {trap}"));
+        let hint = fuel_trap_hint(&trap);
+        return Err(format!("Stage 0 plugin `{entry}` trapped: {trap}{hint}"));
     }
     let Some(result_json) = outcome.json else {
         let msg = outcome
@@ -461,8 +537,9 @@ fn invoke_stage0_plugin(
     plugin: &CompiledPlugin,
     input_json: &serde_json::Value,
     entry: &str,
+    fuel_budget: u64,
 ) -> Result<PluginResult, String> {
-    invoke_stage0_plugin_typed(plugin, input_json, entry)
+    invoke_stage0_plugin_typed(plugin, input_json, entry, fuel_budget)
 }
 
 pub trait AutoImplHost {
@@ -688,17 +765,19 @@ fn expand_pending_inherents_round(
                 compiled.clone()
             } else if record.plugin_entry.starts_with("std/") {
                 let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-                let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
+                let key = (cache.limits.memory_limit, record.plugin_entry.clone());
+                let existing = global.lock().unwrap().get(&key).cloned();
                 let compiled = if let Some(hit) = existing {
                     hit
                 } else {
-                    let compiled =
-                        compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                            .map_err(AutoInherentExpandError::Message)?;
-                    global
-                        .lock()
-                        .unwrap()
-                        .insert(record.plugin_entry.clone(), compiled.clone());
+                    let compiled = compile_stage0_plugin_with_limits(
+                        &trait_spec_crate,
+                        &record.plugin_entry,
+                        resolver,
+                        cache.limits,
+                    )
+                    .map_err(AutoInherentExpandError::Message)?;
+                    global.lock().unwrap().insert(key, compiled.clone());
                     compiled
                 };
                 cache.stats.compiled_plugins += 1;
@@ -707,9 +786,13 @@ fn expand_pending_inherents_round(
                     .insert(record.plugin_entry.clone(), compiled.clone());
                 compiled
             } else {
-                let compiled =
-                    compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                        .map_err(AutoInherentExpandError::Message)?;
+                let compiled = compile_stage0_plugin_with_limits(
+                    &trait_spec_crate,
+                    &record.plugin_entry,
+                    resolver,
+                    cache.limits,
+                )
+                .map_err(AutoInherentExpandError::Message)?;
                 cache.stats.compiled_plugins += 1;
                 cache
                     .plugins
@@ -717,9 +800,13 @@ fn expand_pending_inherents_round(
                 compiled
             };
             cache.stats.executions += 1;
-            let result: InherentPluginResult =
-                invoke_stage0_plugin_typed(&plugin, &input_json, &record.plugin_entry)
-                    .map_err(AutoInherentExpandError::Message)?;
+            let result: InherentPluginResult = invoke_stage0_plugin_typed(
+                &plugin,
+                &input_json,
+                &record.plugin_entry,
+                cache.limits.fuel_budget,
+            )
+            .map_err(AutoInherentExpandError::Message)?;
             match result {
                 InherentPluginResult::Ok(output) => {
                     let snippet = render_auto_inherent_snippet(
@@ -1099,17 +1186,19 @@ pub fn expand_auto_impls(
                     compiled.clone()
                 } else if record.plugin_entry.starts_with("std/") {
                     let global = STD_PLUGIN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-                    let existing = global.lock().unwrap().get(&record.plugin_entry).cloned();
+                    let key = (cache.limits.memory_limit, record.plugin_entry.clone());
+                    let existing = global.lock().unwrap().get(&key).cloned();
                     let compiled = if let Some(hit) = existing {
                         hit
                     } else {
-                        let compiled =
-                            compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                                .map_err(|e| (None, e))?;
-                        global
-                            .lock()
-                            .unwrap()
-                            .insert(record.plugin_entry.clone(), compiled.clone());
+                        let compiled = compile_stage0_plugin_with_limits(
+                            &trait_spec_crate,
+                            &record.plugin_entry,
+                            resolver,
+                            cache.limits,
+                        )
+                        .map_err(|e| (None, e))?;
+                        global.lock().unwrap().insert(key, compiled.clone());
                         compiled
                     };
                     cache.stats.compiled_plugins += 1;
@@ -1118,9 +1207,13 @@ pub fn expand_auto_impls(
                         .insert(record.plugin_entry.clone(), compiled.clone());
                     compiled
                 } else {
-                    let compiled =
-                        compile_stage0_plugin(&trait_spec_crate, &record.plugin_entry, resolver)
-                            .map_err(|e| (None, e))?;
+                    let compiled = compile_stage0_plugin_with_limits(
+                        &trait_spec_crate,
+                        &record.plugin_entry,
+                        resolver,
+                        cache.limits,
+                    )
+                    .map_err(|e| (None, e))?;
                     cache.stats.compiled_plugins += 1;
                     cache
                         .plugins
@@ -1128,8 +1221,13 @@ pub fn expand_auto_impls(
                     compiled
                 };
                 cache.stats.executions += 1;
-                let result = invoke_stage0_plugin(&plugin, &input_json, &record.plugin_entry)
-                    .map_err(|e| (None, e))?;
+                let result = invoke_stage0_plugin(
+                    &plugin,
+                    &input_json,
+                    &record.plugin_entry,
+                    cache.limits.fuel_budget,
+                )
+                .map_err(|e| (None, e))?;
                 match result {
                     PluginResult::Ok(output) => {
                         let snippet = render_auto_impl_snippet(
@@ -1196,6 +1294,7 @@ struct InMemoryHost<'a> {
     resolver: &'a PluginResolver<'a>,
     root_module: String,
     export_name: String,
+    limits: PluginLimits,
 }
 
 impl AutoImplHost for InMemoryHost<'_> {
@@ -1238,7 +1337,8 @@ impl AutoImplHost for InMemoryHost<'_> {
         if mir.diagnostics.iter().any(|d| d.severity == Severity::Error) {
             return mir;
         }
-        let mut evaluator = crate::type_fn::WasmGcTypeFnEvaluator::new(self.resolver);
+        let mut evaluator = crate::type_fn::WasmGcTypeFnEvaluator::new(self.resolver)
+            .with_limits(self.limits);
         telora_core::type_resolve::resolve_with_hooks(
             &mut mir,
             telora_core::CompilerOptions::default(),
@@ -1297,6 +1397,7 @@ pub fn expand_auto_impls_in_mir(
         resolver: &resolver,
         root_module: root_module.to_owned(),
         export_name: export_name.to_owned(),
+        limits: cache.limits(),
     };
     expand_auto_impls(&resolver, cache, &mut host)
 }

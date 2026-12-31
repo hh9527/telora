@@ -29,11 +29,22 @@ static EXECUTION_OPTIONS: std::sync::OnceLock<(
 const QUERY_SCHEMA: &str = "telora.query/v1";
 
 struct ExecutionConfig {
+    buildtime_fuel: u64,
+    buildtime_memory_limit: usize,
     initialization_fuel: u64,
     request_fuel: u64,
     memory_limit: usize,
     report_usage: bool,
     data_limits: DataLimits,
+}
+
+impl ExecutionConfig {
+    pub(crate) fn plugin_limits(&self) -> telora_wasm_gc::auto_impl::PluginLimits {
+        telora_wasm_gc::auto_impl::PluginLimits {
+            fuel_budget: self.buildtime_fuel,
+            memory_limit: self.buildtime_memory_limit,
+        }
+    }
 }
 
 fn execution_config() -> ExecutionConfig {
@@ -84,9 +95,11 @@ fn execution_config_for(
     if let Some(memory) = buildtime_memory {
         runtime.buildtime_memory_limit = memory;
     }
-    let _ = runtime.buildtime_limits()?;
+    let (buildtime_fuel, buildtime_memory_limit) = runtime.buildtime_limits()?;
     let (initialization_fuel, request_fuel, memory_limit) = runtime.limits()?;
     Ok(ExecutionConfig {
+        buildtime_fuel,
+        buildtime_memory_limit,
         initialization_fuel,
         request_fuel,
         memory_limit,
@@ -107,6 +120,7 @@ fn main() {
             cli.buildtime_memory_limit,
         ))
         .expect("execution configuration is initialized once");
+    telora::static_input::set_cli_buildtime_overrides(cli.buildtime_fuel, cli.buildtime_memory_limit);
     match run_cli(cli) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),

@@ -261,6 +261,22 @@ impl GcSession {
         Ok(outcome)
     }
 
+    pub fn eval_with_data_and_fuel(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        data_inputs: &[GcDataInput<'_>],
+        fuel_budget: u64,
+    ) -> Result<GcEvalOutcome, String> {
+        let (outcome, _) = Self::eval_store_state_with_data_and_options(
+            engine,
+            compiled,
+            data_inputs,
+            Some(fuel_budget),
+            None,
+        )?;
+        Ok(outcome)
+    }
+
     pub fn eval_store_state(
         engine: &GcEngine,
         compiled: &GcCompiled,
@@ -291,7 +307,22 @@ impl GcSession {
         data_inputs: &[GcDataInput<'_>],
         bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
     ) -> Result<(GcEvalOutcome, StoreState), String> {
+        Self::eval_store_state_with_data_and_options(engine, compiled, data_inputs, None, bridge)
+    }
+
+    pub(crate) fn eval_store_state_with_data_and_options(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        data_inputs: &[GcDataInput<'_>],
+        fuel_budget: Option<u64>,
+        bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
+    ) -> Result<(GcEvalOutcome, StoreState), String> {
         let (mut store, instance) = instantiate_store(engine, &compiled.module, &compiled.manifest)?;
+        if let Some(fuel) = fuel_budget {
+            store
+                .set_fuel(fuel)
+                .map_err(|e| format!("WasmGC set_fuel: {e}"))?;
+        }
         store.data_mut().sdk_bridge = bridge;
         inject_data_inputs(&mut store, &instance, data_inputs)?;
         let root_fn = instance
@@ -349,6 +380,16 @@ impl GcSession {
         input_json: &serde_json::Value,
         bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
     ) -> Result<GcJsonCallOutcome, String> {
+        Self::call_root_json_with_limits(engine, compiled, input_json, None, bridge)
+    }
+
+    pub fn call_root_json_with_limits(
+        engine: &GcEngine,
+        compiled: &GcCompiled,
+        input_json: &serde_json::Value,
+        fuel_budget: Option<u64>,
+        bridge: Option<std::sync::Arc<dyn crate::sdk_host::SdkCallBridge>>,
+    ) -> Result<GcJsonCallOutcome, String> {
         let root_info = &compiled.manifest.types[compiled.manifest.root_type as usize];
         if root_info.fn_params.len() != 1 {
             return Err("WasmGC call_root_json requires 1-argument root function".into());
@@ -357,6 +398,11 @@ impl GcSession {
         let ret_ty = root_info.fn_ret.ok_or("WasmGC root function missing return type")?;
 
         let (mut store, instance) = instantiate_store(engine, &compiled.module, &compiled.manifest)?;
+        if let Some(fuel) = fuel_budget {
+            store
+                .set_fuel(fuel)
+                .map_err(|e| format!("WasmGC set_fuel: {e}"))?;
+        }
         store.data_mut().sdk_bridge = bridge;
         let type_pres = if let Some(witness) = instance.get_func(&mut store, "__telora_arg_witness")
         {

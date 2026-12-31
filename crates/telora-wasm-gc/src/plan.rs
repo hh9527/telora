@@ -37,6 +37,7 @@ pub enum Special {
     JsonDecodeDirect(TypeId),
     JsonEncodeDirect(TypeId),
     JsonSink,
+    StaticDecode(TypeId),
     RegexParser(usize),
     Equal(TypeId),
     Parse(TypeId),
@@ -98,7 +99,8 @@ impl Key {
             | Special::Encode(_, target)
             | Special::Decode(_, target)
             | Special::DecodeVariant(_, target, _)
-            | Special::JsonDecodeDirect(target) => target,
+            | Special::JsonDecodeDirect(target)
+            | Special::StaticDecode(target) => target,
             Special::RegexParser(index) => self.ty(mir, mir.regex_parsers[index].regex_expr)?,
             Special::NeverCoerce(_, expected) => *mir.types[expected.index()]
                 .arguments
@@ -228,6 +230,7 @@ pub struct Plan {
     pub closure_owner_def: BTreeMap<Key, Key>,
     pub unboxed_def_fns: BTreeMap<Key, (u32, UnboxedSig)>,
     pub json_direct_decoders: BTreeMap<TypeId, u32>,
+    pub static_decoders: BTreeMap<TypeId, u32>,
     pub json_decode_closures: BTreeMap<Key, (TypeId, TypeId, u32)>,
     pub fn_json_buf_ensure: Option<u32>,
     pub fn_json_buf_write_raw: Option<u32>,
@@ -314,6 +317,7 @@ impl Plan {
             closure_owner_def: BTreeMap::new(),
             unboxed_def_fns: BTreeMap::new(),
             json_direct_decoders: BTreeMap::new(),
+            static_decoders: BTreeMap::new(),
             json_decode_closures: BTreeMap::new(),
             fn_json_buf_ensure: None,
             fn_json_buf_write_raw: None,
@@ -981,13 +985,37 @@ impl Plan {
             }
         }
 
+        let mut static_decode_types = BTreeSet::new();
+        for (&sym, &k) in &plan.globals {
+            if mir.static_values.contains_key(&sym)
+                && let Ok(ty) = k.effective_ty(mir, k.node)
+            {
+                crate::emit_static::collect_static_decode_types(
+                    mir,
+                    types,
+                    ty,
+                    &mut static_decode_types,
+                );
+            }
+        }
         if !unboxed_candidates.is_empty()
             || !json_direct_types.is_empty()
             || !json_direct_encode_types.is_empty()
             || !sink_worklist.is_empty()
+            || !static_decode_types.is_empty()
         {
             for &(_, uk, _) in &unboxed_candidates {
                 plan.functions.insert(uk, 0);
+            }
+            for &st in &static_decode_types {
+                plan.functions.insert(
+                    Key {
+                        special: Special::StaticDecode(st),
+                        callable: false,
+                        ..plan.root
+                    },
+                    0,
+                );
             }
             for &dt in &json_direct_types {
                 plan.functions.insert(
@@ -1024,6 +1052,14 @@ impl Plan {
             for (def_k, uk, sig) in unboxed_candidates {
                 let fn_idx = plan.functions[&uk];
                 plan.unboxed_def_fns.insert(def_k, (fn_idx, sig));
+            }
+            for st in static_decode_types {
+                let sk = Key {
+                    special: Special::StaticDecode(st),
+                    callable: false,
+                    ..plan.root
+                };
+                plan.static_decoders.insert(st, plan.functions[&sk]);
             }
             for dt in json_direct_types {
                 let dk = Key {
@@ -1064,6 +1100,7 @@ impl Plan {
                     key.special,
                     Special::Unboxed
                         | Special::JsonDecodeDirect(_)
+                        | Special::StaticDecode(_)
                         | Special::JsonEncodeDirect(_)
                         | Special::JsonSink
                         | Special::SdkAbiWrapper(_)

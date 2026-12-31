@@ -22,6 +22,7 @@ pub mod emit_quote;
 mod emit_regex_dfa;
 pub mod emit_seq;
 pub mod emit_staged;
+mod emit_static;
 mod emit_tco;
 mod emit_unboxed;
 #[cfg(feature = "runtime")]
@@ -52,6 +53,8 @@ pub mod sdk_host;
 #[cfg(feature = "runtime")]
 pub mod session;
 #[cfg(feature = "runtime")]
+pub mod static_eval;
+#[cfg(feature = "runtime")]
 pub mod testing;
 #[cfg(feature = "runtime")]
 pub mod transform;
@@ -63,6 +66,8 @@ pub use codegen::{
     CompiledGcModule, compile_check, compile_export, compile_service, compile_tests,
     compile_transient,
 };
+#[cfg(feature = "runtime")]
+pub use auto_impl::PluginLimits;
 #[cfg(feature = "runtime")]
 pub use host::{GcDebugEvent, GcRuntimeConfig};
 #[cfg(feature = "runtime")]

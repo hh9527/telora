@@ -472,6 +472,19 @@ impl<'a> Emitter<'a> {
             {
                 self.emit_abi_import_fn(node)
             }
+            HirKind::Binding { kind: BindingKind::Def, .. }
+                if self.mir.hir_symbols[node.index()]
+                    .is_some_and(|sym| self.mir.static_values.contains_key(&sym)) =>
+            {
+                let sym = self.mir.hir_symbols[node.index()].unwrap();
+                let static_val = &self.mir.static_values[&sym];
+                let node_ty = self.effective_ty(node)?;
+                let val_expr = self.emit_static_value(static_val, node_ty)?;
+                let var = self.fresh(&format!("static_{}", sym.index()));
+                self.push(format!("const {var} = {val_expr};"));
+                self.bindings.insert(sym, var.clone());
+                Ok(var)
+            }
             HirKind::TypeMetadata => {
                 let ty = self.ty(node)?;
                 let shape = &self.mir.types[ty.index()];
@@ -564,6 +577,125 @@ impl<'a> Emitter<'a> {
         };
         self.push(format!("const {out} = {joined};"));
         Ok(out)
+    }
+
+    fn emit_static_value(
+        &mut self,
+        val: &telora_core::mir::StaticValue,
+        ty: TypeId,
+    ) -> Result<String, String> {
+        use telora_core::mir::StaticValue as SV;
+        let info = self.layout.info(ty).clone();
+        match val {
+            SV::Int(v) => Ok(v.to_string()),
+            SV::FloatBits(bits) => Ok(format_js_float(f64::from_bits(*bits))),
+            SV::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
+            SV::Unit => Ok("null".into()),
+            SV::String(s) => Ok(serde_json::to_string(s).unwrap()),
+            SV::Bytes(b) => {
+                if b.len() <= 64 {
+                    let elems: Vec<_> = b.iter().map(|x| x.to_string()).collect();
+                    Ok(format!("Uint8Array.from([{}])", elems.join(",")))
+                } else {
+                    let encoded = encode_base64(b);
+                    Ok(format!("__b64(\"{encoded}\")"))
+                }
+            }
+            SV::Array(items) => {
+                let elem_ty = info.elem.ok_or("telora-js: static array missing elem")?;
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    parts.push(self.emit_static_value(item, elem_ty)?);
+                }
+                Ok(format!("[{}]", parts.join(", ")))
+            }
+            SV::Tuple(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for (item, &ft) in items.iter().zip(&info.field_types) {
+                    parts.push(self.emit_static_value(item, ft)?);
+                }
+                Ok(format!("[{}]", parts.join(", ")))
+            }
+            SV::Newtype(inner) => {
+                let ft = *info
+                    .field_types
+                    .first()
+                    .ok_or("telora-js: static newtype missing inner type")?;
+                self.emit_static_value(inner, ft)
+            }
+            SV::Record(fields) => {
+                if fields.len() != info.field_names.len() {
+                    return Err("telora-js: static record arity mismatch".into());
+                }
+                let has_proto = info.field_names.iter().any(|n| n == "__proto__");
+                if has_proto {
+                    let out = self.fresh("srec");
+                    self.push(format!("const {out} = {{}};"));
+                    for ((name, &ft), fv) in info
+                        .field_names
+                        .iter()
+                        .zip(&info.field_types)
+                        .zip(fields)
+                    {
+                        let nlit = serde_json::to_string(name).unwrap();
+                        let expr = self.emit_static_value(fv, ft)?;
+                        if name == "__proto__" {
+                            self.push(format!(
+                                "Object.defineProperty({out}, \"__proto__\", {{ value: {expr}, writable: true, enumerable: true, configurable: true }});"
+                            ));
+                        } else {
+                            self.push(format!("{out}[{nlit}] = {expr};"));
+                        }
+                    }
+                    Ok(out)
+                } else {
+                    let mut entries = Vec::with_capacity(fields.len());
+                    for ((name, &ft), fv) in info
+                        .field_names
+                        .iter()
+                        .zip(&info.field_types)
+                        .zip(fields)
+                    {
+                        let nlit = serde_json::to_string(name).unwrap();
+                        let expr = self.emit_static_value(fv, ft)?;
+                        entries.push(format!("{nlit}: {expr}"));
+                    }
+                    Ok(format!("{{ {} }}", entries.join(", ")))
+                }
+            }
+            SV::Enum { variant, payload } => {
+                let vidx = *variant as usize;
+                let vname = info
+                    .variant_names
+                    .get(vidx)
+                    .ok_or("telora-js: static enum variant out of range")?;
+                let vlit = serde_json::to_string(vname).unwrap();
+                match (info.variant_payloads.get(vidx).copied().flatten(), payload) {
+                    (Some(pty), Some(pv)) => {
+                        let pexpr = self.emit_static_value(pv, pty)?;
+                        Ok(format!("{{ tag: {vlit}, value: {pexpr} }}"))
+                    }
+                    (None, None) => Ok(format!("{{ tag: {vlit} }}")),
+                    _ => Err("telora-js: static enum payload mismatch".into()),
+                }
+            }
+            SV::Dict(pairs) => {
+                let key_ty = info.key.ok_or("telora-js: static dict missing key type")?;
+                let val_ty = info.elem.ok_or("telora-js: static dict missing value type")?;
+                let mut entries = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    let ke = self.emit_static_value(k, key_ty)?;
+                    let ve = self.emit_static_value(v, val_ty)?;
+                    entries.push(format!("[{ke}, {ve}]"));
+                }
+                if info.kind == JsTypeKind::Dict {
+                    Ok(format!("__dictNew([{}], 0)", entries.join(", ")))
+                } else {
+                    self.needs_map = true;
+                    Ok(format!("[{}]", entries.join(", ")))
+                }
+            }
+        }
     }
 
     fn emit_array(&mut self, node: HirId) -> Result<String, String> {

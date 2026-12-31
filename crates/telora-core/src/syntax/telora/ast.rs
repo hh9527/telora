@@ -152,6 +152,7 @@ pub enum Binding<'tree> {
     Let(LetBinding<'tree>),
     Decl(DeclBinding<'tree>),
     Def(DefBinding<'tree>),
+    Static(StaticBinding<'tree>),
     Native(NativeBinding<'tree>),
     NativeType(NativeTypeBinding<'tree>),
     Type(TypeBinding<'tree>),
@@ -171,6 +172,7 @@ impl<'tree> Binding<'tree> {
             Rule::LetBinding => Some(Self::Let(LetBinding { syntax })),
             Rule::DeclBinding => Some(Self::Decl(DeclBinding { syntax })),
             Rule::DefBinding => Some(Self::Def(DefBinding { syntax })),
+            Rule::StaticBinding => Some(Self::Static(StaticBinding { syntax })),
             Rule::NativeBinding => Some(Self::Native(NativeBinding { syntax })),
             Rule::NativeTypeBinding => Some(Self::NativeType(NativeTypeBinding { syntax })),
             Rule::TypeBinding => Some(Self::Type(TypeBinding { syntax })),
@@ -188,6 +190,7 @@ impl<'tree> Binding<'tree> {
             Self::Let(node) => node.syntax,
             Self::Decl(node) => node.syntax,
             Self::Def(node) => node.syntax,
+            Self::Static(node) => node.syntax,
             Self::Native(node) => node.syntax,
             Self::NativeType(node) => node.syntax,
             Self::Type(node) => node.syntax,
@@ -204,6 +207,7 @@ impl<'tree> Binding<'tree> {
             Self::Let(node) => node.name(),
             Self::Decl(node) => node.name(),
             Self::Def(node) => node.name(),
+            Self::Static(node) => node.name(),
             Self::Native(node) => node.name(),
             Self::NativeType(node) => node.name(),
             Self::Type(node) => node.name(),
@@ -238,6 +242,7 @@ macro_rules! binding_node {
 binding_node!(LetBinding);
 binding_node!(DeclBinding);
 binding_node!(DefBinding);
+binding_node!(StaticBinding);
 binding_node!(NativeBinding);
 binding_node!(NativeTypeBinding);
 binding_node!(TypeBinding);
@@ -347,6 +352,21 @@ fn contract_in_type_scheme(binding: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
                 Some(Rule::Contract | Rule::ContractExpr | Rule::FunctionContract)
             )
         })
+}
+
+impl<'tree> StaticBinding<'tree> {
+    pub fn type_parameters(self) -> Option<SyntaxNode<'tree>> {
+        child_node(self.syntax, Rule::TypeScheme)
+            .and_then(|scheme| child_node(scheme, Rule::TypeParameters))
+    }
+
+    pub fn contract(self) -> Option<SyntaxNode<'tree>> {
+        contract_in_type_scheme(self.syntax)
+    }
+
+    pub fn value(self) -> Option<Expr<'tree>> {
+        expression_slots(self.syntax).first().copied().flatten()
+    }
 }
 
 impl<'tree> DefBinding<'tree> {
@@ -699,6 +719,7 @@ fn missing_after_keyword(source: SourceId, binding: Binding<'_>) -> SyntaxIssue 
         Binding::Let(_) => Token::Let,
         Binding::Decl(_) => Token::Decl,
         Binding::Def(_) => Token::Def,
+        Binding::Static(_) => Token::Static,
         Binding::Native(_) => Token::Native,
         Binding::NativeType(_) => Token::Native,
         Binding::Type(_) => Token::Type,

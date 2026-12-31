@@ -24,6 +24,7 @@ mod sdk_abi_and_auto_plugins;
 mod sdk_host;
 mod sdk_warm_stage0;
 mod staged_fn;
+mod static_data;
 mod testing;
 mod transform;
 mod type_fn;

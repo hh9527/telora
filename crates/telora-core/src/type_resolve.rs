@@ -28,6 +28,7 @@ mod parse_adapters;
 mod patterns;
 mod propagation;
 mod properties;
+mod static_data;
 mod quote;
 mod record_operations;
 mod sequence_spreads;
@@ -377,6 +378,7 @@ pub fn resolve_with_hooks<'a>(
     solver.prepare_parse_adapters();
     solver.prove_bounds();
     solver.finalize_abi_markers();
+    solver.finalize_static_bindings();
     if !solver.check_type_expansion(None) {
         solver.mir.types_solved = true;
         return;

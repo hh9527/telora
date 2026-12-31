@@ -193,10 +193,21 @@ impl Lower<'_> {
                             }
                         }
                     }
+                    let is_static_binding = matches!(
+                        kind,
+                        HirKind::Binding {
+                            kind: crate::syntax::kinds::BindingKind::Def,
+                            ..
+                        }
+                    ) && matches!(origin, HirOrigin::Source(_))
+                        && self.rule(syntax) == Some(Rule::StaticBinding);
                     let node = self
                         .mir
                         .node(self.module, self.location(syntax), kind, children);
                     self.mir.hir[node.index()].origin = Some(origin);
+                    if is_static_binding {
+                        self.mir.static_binding_nodes.insert(node);
+                    }
                     results.push(node);
                 }
             }

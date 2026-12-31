@@ -71,6 +71,13 @@ fn private(name: &str) -> bool {
     name.split('/').any(|part| part.starts_with('_'))
 }
 
+static CLI_BUILDTIME_OVERRIDES: std::sync::OnceLock<(Option<u64>, Option<u64>)> =
+    std::sync::OnceLock::new();
+
+pub fn set_cli_buildtime_overrides(fuel_millions: Option<u64>, memory_mib: Option<u64>) {
+    let _ = CLI_BUILDTIME_OVERRIDES.set((fuel_millions, memory_mib));
+}
+
 impl Inventory {
     /// Published artifacts use one textual input representation on every OS.
     pub fn normalize_eol(&mut self) {
@@ -79,6 +86,25 @@ impl Inventory {
 
     pub fn runtime_options(&self) -> telora_core::RuntimeOptions {
         self.runtime
+    }
+
+    pub fn plugin_limits(&self) -> telora_wasm_gc::auto_impl::PluginLimits {
+        let mut rt = self.runtime;
+        if let Some(&(fuel, mem)) = CLI_BUILDTIME_OVERRIDES.get() {
+            if let Some(f) = fuel {
+                rt.buildtime_fuel = f;
+            }
+            if let Some(m) = mem {
+                rt.buildtime_memory_limit = m;
+            }
+        }
+        match rt.buildtime_limits() {
+            Ok((fuel_budget, memory_limit)) => telora_wasm_gc::auto_impl::PluginLimits {
+                fuel_budget,
+                memory_limit,
+            },
+            Err(_) => telora_wasm_gc::auto_impl::PluginLimits::default(),
+        }
     }
 
     pub fn read_original_source(&self, module_name: &str) -> Option<String> {
@@ -882,7 +908,8 @@ impl Inventory {
             Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
             None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
         };
-        let mut evaluator = telora_wasm_gc::type_fn::WasmGcTypeFnEvaluator::new(&resolver);
+        let mut evaluator = telora_wasm_gc::type_fn::WasmGcTypeFnEvaluator::new(&resolver)
+            .with_limits(self.plugin_limits());
         if let Some(ws) = self.workspace.as_deref() {
             evaluator = evaluator.with_disk_dir(ws.root().join(".telora-cache/type-fn"));
         }

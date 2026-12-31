@@ -3,7 +3,10 @@ use crate::{
     artifact::GcBundledData,
     auto_impl::{
         AutoImplCache, AutoImplHost, AutoImplStats, expand_auto_impls,
-        runner::{CompiledPlugin, PluginResolver, compiled_plugin_from_wasm_bytes, sha256_hex},
+        runner::{
+            CompiledPlugin, PluginLimits, PluginResolver,
+            compiled_plugin_from_wasm_bytes_with_limits, sha256_hex,
+        },
     },
     host::{GcRuntimeConfig, StoreState, read_bytes_slice},
     host_encode::{TypePres, encode_json_to_anyref},
@@ -525,10 +528,12 @@ impl TypeFnEvaluator for SdkTypeFnEvaluator<'_> {
 pub struct SdkHost {
     meta: SdkMetadata,
     sdk_sha256: String,
+    stage0_wasms: BTreeMap<String, Vec<u8>>,
     stage0_plugins: BTreeMap<String, CompiledPlugin>,
     stage0_outputs: BTreeMap<String, MetaTypeData>,
     stage0_staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
     pub stage0_stats: TypeFnStats,
+    plugin_limits: PluginLimits,
     auto_impl_cache: AutoImplCache,
     warm_sdk: Arc<SharedWarmSdk>,
     transient_engine: GcEngine,
@@ -558,10 +563,16 @@ impl SdkHost {
     ) -> Result<Self, String> {
         let artifact = read_sdk_artifact(sdk_wasm_bytes)?;
         let sdk_sha256 = sha256_hex(&[b"telora.sdk.wasm.v1", sdk_wasm_bytes]);
+        let plugin_limits = PluginLimits {
+            fuel_budget: request_fuel,
+            memory_limit,
+        };
+        let stage0_wasms = artifact.stage0_wasms;
         let mut stage0_plugins = BTreeMap::new();
-        for (entry, bytes) in artifact.stage0_wasms {
-            let compiled = compiled_plugin_from_wasm_bytes(bytes)?;
-            stage0_plugins.insert(entry, compiled);
+        for (entry, bytes) in &stage0_wasms {
+            let compiled =
+                compiled_plugin_from_wasm_bytes_with_limits(bytes.clone(), plugin_limits)?;
+            stage0_plugins.insert(entry.clone(), compiled);
         }
         let sdk_config = GcRuntimeConfig {
             fuel_budget: init_fuel,
@@ -623,11 +634,13 @@ impl SdkHost {
         Ok(Self {
             meta: artifact.meta,
             sdk_sha256,
+            stage0_wasms,
             stage0_plugins,
             stage0_outputs: BTreeMap::new(),
             stage0_staged_outputs: BTreeMap::new(),
             stage0_stats: TypeFnStats::default(),
-            auto_impl_cache: AutoImplCache::default(),
+            plugin_limits,
+            auto_impl_cache: AutoImplCache::default().with_limits(plugin_limits),
             warm_sdk,
             transient_engine,
         })
@@ -660,6 +673,25 @@ impl SdkHost {
         Ok(())
     }
 
+    pub fn set_plugin_limits(&mut self, limits: PluginLimits) -> Result<(), String> {
+        if self.plugin_limits.memory_limit != limits.memory_limit {
+            let mut recompiled = BTreeMap::new();
+            for (entry, bytes) in &self.stage0_wasms {
+                let compiled =
+                    compiled_plugin_from_wasm_bytes_with_limits(bytes.clone(), limits)?;
+                recompiled.insert(entry.clone(), compiled);
+            }
+            self.stage0_plugins = recompiled;
+        }
+        self.plugin_limits = limits;
+        self.auto_impl_cache.set_limits(limits);
+        Ok(())
+    }
+
+    pub fn plugin_limits(&self) -> PluginLimits {
+        self.plugin_limits
+    }
+
     fn resolve_transient_mir(&mut self, root_module: &str, source: &str) -> Result<Mir, Vec<String>> {
         let script_crate = root_module.split('/').next().unwrap_or(root_module);
         if script_crate == self.meta.crate_name
@@ -682,6 +714,7 @@ impl SdkHost {
             sdk_sha256: &'a str,
             warm_sdk: &'a Arc<SharedWarmSdk>,
             resolver: &'a PluginResolver<'a>,
+            plugin_limits: PluginLimits,
             root_module: String,
             root_source: String,
             stage0_outputs: &'a mut BTreeMap<String, MetaTypeData>,
@@ -738,7 +771,8 @@ impl SdkHost {
                     return mir;
                 }
 
-                let mut fallback = WasmGcTypeFnEvaluator::new(self.resolver);
+                let mut fallback = WasmGcTypeFnEvaluator::new(self.resolver)
+                    .with_limits(self.plugin_limits);
                 fallback.outputs = std::mem::take(self.stage0_outputs);
                 fallback.staged_outputs = std::mem::take(self.stage0_staged_outputs);
                 fallback.stats = self.stage0_stats.clone();
@@ -792,6 +826,7 @@ impl SdkHost {
             sdk_sha256: &self.sdk_sha256,
             warm_sdk: &self.warm_sdk,
             resolver: &resolver,
+            plugin_limits: self.plugin_limits,
             root_module: root_module.to_owned(),
             root_source: source.to_owned(),
             stage0_outputs: &mut stage0_outputs,
@@ -850,9 +885,19 @@ impl SdkHost {
     where
         F: FnOnce(&[(&str, telora_core::mir::SealedExecutable<'_>)]) -> Result<T, String>,
     {
-        let mir = self
+        let mut mir = self
             .resolve_transient_mir(root_module, source)
             .map_err(|ds| ds.join("\n"))?;
+        if !mir.static_bindings.is_empty() {
+            crate::static_eval::eval_static_bindings(
+                &mut mir,
+                &[],
+                &crate::static_eval::StaticEvalOptions {
+                    limits: self.plugin_limits,
+                    disk_dir: None,
+                },
+            )?;
+        }
         let ModuleTarget::Bound(root_id) = mir.roots[0] else {
             return Err("transient script root did not bind".into());
         };
@@ -928,9 +973,19 @@ impl SdkHost {
         source: &str,
         export_name: &str,
     ) -> Result<GcCompiled, String> {
-        let mir = self
+        let mut mir = self
             .resolve_transient_mir(root_module, source)
             .map_err(|ds| ds.join("\n"))?;
+        if !mir.static_bindings.is_empty() {
+            crate::static_eval::eval_static_bindings(
+                &mut mir,
+                &[],
+                &crate::static_eval::StaticEvalOptions {
+                    limits: self.plugin_limits,
+                    disk_dir: None,
+                },
+            )?;
+        }
         let exe = seal_mir_export(&mir, export_name)?;
         GcCompiled::compile_transient(&self.transient_engine, &exe)
     }

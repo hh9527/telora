@@ -16,6 +16,7 @@ mod materializations;
 mod record_boundaries;
 mod resolution;
 mod seal;
+mod static_data;
 mod substitution;
 mod type_fn;
 mod type_schemes;
@@ -31,6 +32,7 @@ pub use function_dependencies::{
 };
 pub use resolution::{ResolutionFacts, ResolveTask};
 pub use seal::SealedMir;
+pub use static_data::StaticValue;
 pub use substitution::TypeSubstitution;
 pub use type_fn::*;
 
@@ -832,6 +834,9 @@ pub struct Mir {
     pub staged_calls: std::collections::BTreeMap<HirId, StagedCallRecord>,
     pub abi_exports: Vec<AbiExportRecord>,
     pub abi_imports: std::collections::BTreeMap<SymbolId, AbiImportSpec>,
+    pub static_binding_nodes: std::collections::BTreeSet<HirId>,
+    pub static_bindings: std::collections::BTreeSet<SymbolId>,
+    pub static_values: std::collections::BTreeMap<SymbolId, StaticValue>,
     pub evidence: Vec<EvidenceNode>,
     pub parse_adapters: Vec<ParseAdapter>,
     pub type_conflicts: Vec<TypeConflict>,
@@ -936,6 +941,7 @@ impl Mir {
             resolution_facts: self.resolution_facts.clone(),
             symbols_closed: self.symbols_closed,
             ty_slots: self.ty_slots.clone(),
+            static_binding_nodes: self.static_binding_nodes.clone(),
             diagnostics: self.diagnostics.clone(),
             ..Self::default()
         }

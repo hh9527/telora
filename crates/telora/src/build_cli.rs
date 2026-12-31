@@ -92,7 +92,7 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
         crate::static_input::Inventory::new(&context, args.module.starts_with("std/"))?;
     inventory.normalize_eol();
     let root = inventory.select(&args.module)?;
-    let mir = crate::wasm_cli::solve_and_expand_export(&mut inventory, &root, "main", true)?;
+    let mut mir = crate::wasm_cli::solve_and_expand_export(&mut inventory, &root, "main", true)?;
     if mir
         .diagnostics
         .iter()
@@ -105,6 +105,8 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    crate::wasm_cli::evaluate_statics_for_inventory(&mut mir, &inventory, &config)?;
     let sealed = mir.seal().map_err(|ds| {
         ds.iter()
             .map(|d| mir.sources.render(d))
@@ -132,7 +134,6 @@ pub fn execute(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
 
     let bundle = PhaseTimer::new("data_bundle");
     drop(executable);
-    let config = crate::execution_config_for(inventory.runtime_options())?;
     let mut bundled = Vec::with_capacity(compiled.manifest.data_modules.len());
     for data in &compiled.manifest.data_modules {
         let (format, text) = inventory.read_data_text(&data.name, config.data_limits.file_size)?;
@@ -177,7 +178,7 @@ fn execute_sdk(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
     inventory.normalize_eol();
     let root = inventory.select(&args.module)?;
     let crate_name = root.split('/').next().unwrap_or(&root).to_owned();
-    let mir = crate::wasm_cli::solve_and_expand_modules(&mut inventory, &[root]).map_err(
+    let mut mir = crate::wasm_cli::solve_and_expand_modules(&mut inventory, &[root]).map_err(
         |(maybe_mir, msg)| {
             if let Some(m) = maybe_mir
                 && !m.diagnostics.is_empty()
@@ -205,12 +206,13 @@ fn execute_sdk(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
             .join("\n"));
     }
     let config = crate::execution_config_for(inventory.runtime_options())?;
+    crate::wasm_cli::evaluate_statics_for_inventory(&mut mir, &inventory, &config)?;
     let ws = inventory.workspace();
     let resolver = match ws.as_deref() {
         Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
         None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
     };
-    let bytes = telora_wasm_gc::sdk_build::build_sdk_artifact_with_data_loader(
+    let bytes = telora_wasm_gc::sdk_build::build_sdk_artifact_with_data_loader_and_limits(
         &mir,
         &resolver,
         telora_wasm_gc::sdk_build::SdkBuildOptions {
@@ -223,6 +225,7 @@ fn execute_sdk(context: PathBuf, args: BuildArgs) -> Result<i32, String> {
             },
             bundled_data: Vec::new(),
         },
+        config.plugin_limits(),
         |name| {
             let (format, text) = inventory.read_data_text(name, config.data_limits.file_size)?;
             Ok((

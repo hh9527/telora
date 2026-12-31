@@ -239,6 +239,18 @@ impl Parser<'_> {
                             self.step_stmt(Frame::DataAfterEq);
                         }
                     }
+                    Token::Identifier
+                        if is_module
+                            && self.contextual_word(0) == Some(Token::Static)
+                            && (is_pub
+                                || is_ident_token(self.nth(1))
+                                || matches!(self.nth(1), Token::Colon | Token::Equal)) =>
+                    {
+                        self.builder.complete_at(cp, Rule::StaticBinding);
+                        self.bump_as(Token::Static);
+                        self.expect_ident();
+                        self.stack.push(Frame::DefAfterName);
+                    }
                     _ => {
                         self.builder.complete_at(cp, Rule::Error);
                         if !is_pub {

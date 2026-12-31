@@ -87,6 +87,39 @@ impl<'a> SealedMir<'a> {
         let ResolveState::Bound(target) = symbol.resolution else {
             return Err(failure("execution export is not resolved"));
         };
+        self.seal_target_symbol(target)
+    }
+
+    /// Seal a specific value declaration symbol (including private module-level `static` bindings).
+    pub fn seal_symbol(self, sym: SymbolId) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let failure = |message: &str| {
+            vec![Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: message.into(),
+                locs: vec![],
+            }]
+        };
+        let symbol = mir
+            .symbols
+            .get(sym.index())
+            .ok_or_else(|| failure("execution symbol does not exist"))?;
+        let target = match symbol.resolution {
+            ResolveState::Bound(t) => t,
+            _ => sym,
+        };
+        self.seal_target_symbol(target)
+    }
+
+    fn seal_target_symbol(self, target: SymbolId) -> Result<SealedExecutable<'a>, Vec<Diagnostic>> {
+        let mir = self.mir();
+        let failure = |message: &str| {
+            vec![Diagnostic {
+                severity: crate::source::Severity::Error,
+                message: message.into(),
+                locs: vec![],
+            }]
+        };
         if !matches!(
             mir.symbols[target.index()].kind,
             SymbolKind::Declaration(
@@ -932,8 +965,9 @@ impl SealedMir<'_> {
                     kind: BindingKind::Def,
                     ..
                 }
-            ) && mir.hir_symbols[root.node.index()]
-                .is_some_and(|sym| mir.abi_imports.contains_key(&sym)))
+            ) && mir.hir_symbols[root.node.index()].is_some_and(|sym| {
+                mir.abi_imports.contains_key(&sym) || mir.static_values.contains_key(&sym)
+            }))
             {
                 continue;
             }

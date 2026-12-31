@@ -42,17 +42,18 @@ impl Lower<'_> {
         inputs.extend(self.decorators(node));
         let mut initializer = None;
         let kind = match rule {
-            Rule::DeclBinding | Rule::NativeBinding | Rule::DefBinding => {
+            Rule::DeclBinding | Rule::NativeBinding | Rule::DefBinding | Rule::StaticBinding => {
+                let is_def_like = matches!(rule, Rule::DefBinding | Rule::StaticBinding);
                 if let Some(scheme) = scheme {
                     let contract = self.contract_child(scheme)?;
                     inputs.push(Input::with(Role::Annotation, contract, Mode::Contract));
-                    if rule != Rule::DefBinding {
+                    if !is_def_like {
                         inputs.push(Input::with(Role::Value, contract, Mode::Contract));
                     }
-                } else if rule != Rule::DefBinding {
+                } else if !is_def_like {
                     return Err(self.error(node, "declaration has no type scheme"));
                 }
-                if rule == Rule::DefBinding {
+                if is_def_like {
                     let equal = self.required_token(node, Token::Equal)?;
                     let value = self
                         .expressions(node)
@@ -61,7 +62,7 @@ impl Lower<'_> {
                     inputs.push(self.optional_expression(Role::Value, node, value));
                 }
                 match rule {
-                    Rule::DefBinding => B::Def,
+                    Rule::DefBinding | Rule::StaticBinding => B::Def,
                     Rule::DeclBinding => B::Decl,
                     _ => B::Native,
                 }

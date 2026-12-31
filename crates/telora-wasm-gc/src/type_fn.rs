@@ -1,7 +1,8 @@
 use crate::auto_impl::runner::{
-    CompiledPlugin, PluginResolver, compile_stage0_plugin, plugin_engine, sha256_hex,
+    CompiledPlugin, PluginLimits, PluginResolver, compile_stage0_plugin_with_limits,
+    fuel_trap_hint, sha256_hex,
 };
-use crate::{GcCompiled, GcSession};
+use crate::GcSession;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,6 +37,7 @@ pub struct WasmGcTypeFnEvaluator<'a> {
     pub(crate) outputs: BTreeMap<String, MetaTypeData>,
     pub(crate) staged_outputs: BTreeMap<String, MetaStagedCallOutput>,
     disk_dir: Option<PathBuf>,
+    limits: PluginLimits,
     tmp_seq: usize,
     pub stats: TypeFnStats,
 }
@@ -48,6 +50,7 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
             outputs: BTreeMap::new(),
             staged_outputs: BTreeMap::new(),
             disk_dir: None,
+            limits: PluginLimits::default(),
             tmp_seq: 0,
             stats: TypeFnStats::default(),
         }
@@ -55,6 +58,14 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
 
     pub fn with_disk_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.disk_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        if self.limits.memory_limit != limits.memory_limit {
+            self.plugins.clear();
+        }
+        self.limits = limits;
         self
     }
 
@@ -74,7 +85,8 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
         if let Some(plugin) = self.plugins.get(&key) {
             return Ok(plugin.clone());
         }
-        let compiled = compile_stage0_plugin(declaring_crate, entry, self.resolver)?;
+        let compiled =
+            compile_stage0_plugin_with_limits(declaring_crate, entry, self.resolver, self.limits)?;
         self.stats.compiled_plugins += 1;
         self.plugins.insert(key, compiled.clone());
         Ok(compiled)
@@ -107,7 +119,7 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
 
     fn invoke_json_plugin(
         &mut self,
-        compiled: &GcCompiled,
+        plugin: &CompiledPlugin,
         kind_label: &str,
         plugin_entry: &str,
         expected_desc: &str,
@@ -115,14 +127,20 @@ impl<'a> WasmGcTypeFnEvaluator<'a> {
     ) -> Result<serde_json::Value, MetaTypeDiagnostic> {
         let input_json = serde_json::to_value(input)
             .map_err(|e| Self::diag(format!("failed to serialize {kind_label} input: {e}")))?;
-        let engine = plugin_engine().map_err(Self::diag)?;
-        let outcome =
-            GcSession::call_root_json(engine, compiled, &input_json).map_err(Self::diag)?;
+        let outcome = GcSession::call_root_json_with_limits(
+            &plugin.engine,
+            &plugin.compiled,
+            &input_json,
+            Some(self.limits.fuel_budget),
+            None,
+        )
+        .map_err(Self::diag)?;
         self.stats.executions += 1;
 
         if let Some(trap) = outcome.trap {
+            let hint = fuel_trap_hint(&trap);
             return Err(Self::diag(format!(
-                "Stage 0 {kind_label} `{plugin_entry}` trapped: {trap}"
+                "Stage 0 {kind_label} `{plugin_entry}` trapped: {trap}{hint}"
             )));
         }
         let Some(result_json) = outcome.json else {
@@ -169,7 +187,7 @@ impl TypeFnEvaluator for WasmGcTypeFnEvaluator<'_> {
         }
 
         let result_json = self.invoke_json_plugin(
-            &plugin.compiled,
+            &plugin,
             "type_fn",
             &request.plugin_entry,
             "Result(TypeData, Diagnostic)",
@@ -216,7 +234,7 @@ impl TypeFnEvaluator for WasmGcTypeFnEvaluator<'_> {
         }
 
         let result_json = self.invoke_json_plugin(
-            &plugin.compiled,
+            &plugin,
             "staged_fn",
             &request.plugin_entry,
             "Result(StagedCallOutput, Diagnostic)",

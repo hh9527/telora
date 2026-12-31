@@ -1,7 +1,7 @@
 //! Build a self-contained `sdk.wasm` artifact with stripped pure-interface headers (RFC 0326).
 use crate::{
     artifact::{GcBundledData, GcPublication, attach_data, finish_publication},
-    auto_impl::runner::{PluginResolver, compile_stage0_plugin},
+    auto_impl::runner::{PluginLimits, PluginResolver, compile_stage0_plugin_with_limits},
     codegen::compile_sdk,
     sdk::{
         SDK_VERSION, SdkMetadata, SdkModuleIface, SdkOpKind, SdkRuntimeOp, SdkStage0Entry,
@@ -532,6 +532,22 @@ pub fn build_sdk_artifact_with_data_loader(
     mir: &Mir,
     resolver: &PluginResolver<'_>,
     opts: SdkBuildOptions,
+    load_data: impl FnMut(&str) -> Result<(crate::artifact::GcDataFormat, Vec<u8>), String>,
+) -> Result<Vec<u8>, String> {
+    build_sdk_artifact_with_data_loader_and_limits(
+        mir,
+        resolver,
+        opts,
+        PluginLimits::default(),
+        load_data,
+    )
+}
+
+pub fn build_sdk_artifact_with_data_loader_and_limits(
+    mir: &Mir,
+    resolver: &PluginResolver<'_>,
+    opts: SdkBuildOptions,
+    plugin_limits: PluginLimits,
     mut load_data: impl FnMut(&str) -> Result<(crate::artifact::GcDataFormat, Vec<u8>), String>,
 ) -> Result<Vec<u8>, String> {
     let prefix = format!("{}/", opts.crate_name);
@@ -782,7 +798,8 @@ pub fn build_sdk_artifact_with_data_loader(
     let mut stage0_wasms = BTreeMap::new();
     let mut stage0_plugins = Vec::with_capacity(plugin_entries.len());
     for (entry, decl_crate) in plugin_entries {
-        let compiled = compile_stage0_plugin(&decl_crate, &entry, resolver)?;
+        let compiled =
+            compile_stage0_plugin_with_limits(&decl_crate, &entry, resolver, plugin_limits)?;
         stage0_plugins.push(SdkStage0Plugin {
             entry: entry.clone(),
             sha256: compiled.sha256.clone(),

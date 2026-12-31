@@ -1008,6 +1008,17 @@ impl Emitter<'_> {
                 };
                 self.function_value(node, key, self.ty(node)?, &[])
             }
+            HirKind::Binding { kind: BindingKind::Def, .. }
+                if self.mir.hir_symbols[node.index()]
+                    .is_some_and(|sym| self.mir.static_values.contains_key(&sym)) =>
+            {
+                let sym = self.mir.hir_symbols[node.index()].unwrap();
+                let static_val = &self.mir.static_values[&sym];
+                let node_ty = self.effective_ty(node)?;
+                let result = self.emit_static_binding_value(node, node_ty, static_val)?;
+                self.bindings.insert(sym, result);
+                Ok(result)
+            }
             HirKind::Binding { kind, .. } => {
                 if *kind == BindingKind::Decl
                     && self.mir.modules[self.mir.hir[node.index()].module.index()].kind

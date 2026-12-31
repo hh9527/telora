@@ -274,12 +274,16 @@ pub(crate) fn solve_and_expand_export(
         Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
         None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
     };
+    let plugin_limits = crate::execution_config_for(inventory.runtime_options())
+        .unwrap_or_else(|_| crate::execution_config())
+        .plugin_limits();
     let mut cache = match workspace.as_deref() {
         Some(ws) => telora_wasm_gc::auto_impl::AutoImplCache::with_disk_dir(
             ws.root().join(".telora-cache/auto-impl"),
         ),
         None => telora_wasm_gc::auto_impl::AutoImplCache::default(),
-    };
+    }
+    .with_limits(plugin_limits);
     let mut host = ExportHost {
         inventory,
         root: root.to_owned(),
@@ -356,12 +360,16 @@ pub(crate) fn solve_and_expand_modules(
         Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
         None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
     };
+    let plugin_limits = crate::execution_config_for(inventory.runtime_options())
+        .unwrap_or_else(|_| crate::execution_config())
+        .plugin_limits();
     let mut cache = match workspace.as_deref() {
         Some(ws) => telora_wasm_gc::auto_impl::AutoImplCache::with_disk_dir(
             ws.root().join(".telora-cache/auto-impl"),
         ),
         None => telora_wasm_gc::auto_impl::AutoImplCache::default(),
-    };
+    }
+    .with_limits(plugin_limits);
     let mut host = ModulesHost {
         inventory,
         roots: roots.to_vec(),
@@ -400,12 +408,16 @@ pub(crate) fn expand_auto_inherents_only(
         Some(ws) => telora_wasm_gc::auto_impl::PluginResolver::Workspace(ws),
         None => telora_wasm_gc::auto_impl::PluginResolver::InMemory(Default::default()),
     };
+    let plugin_limits = crate::execution_config_for(inventory.runtime_options())
+        .unwrap_or_else(|_| crate::execution_config())
+        .plugin_limits();
     let mut cache = match workspace.as_deref() {
         Some(ws) => telora_wasm_gc::auto_impl::AutoImplCache::with_disk_dir(
             ws.root().join(".telora-cache/auto-impl"),
         ),
         None => telora_wasm_gc::auto_impl::AutoImplCache::default(),
-    };
+    }
+    .with_limits(plugin_limits);
     let mut host = OnlyHost { inventory, solve };
     match telora_wasm_gc::auto_impl::expand_auto_inherents_from_initial(
         initial_mir,
@@ -423,6 +435,40 @@ pub(crate) fn expand_auto_inherents_only(
     }
 }
 
+pub(crate) fn evaluate_statics_for_inventory(
+    mir: &mut telora_core::mir::Mir,
+    inventory: &Inventory,
+    config: &crate::ExecutionConfig,
+) -> Result<(), String> {
+    if mir.static_bindings.is_empty() {
+        return Ok(());
+    }
+    let mut owned = Vec::new();
+    for (idx, module) in mir.modules.iter().enumerate() {
+        if module.kind != telora_core::mir::ModuleKind::Data {
+            continue;
+        }
+        let (format, text) =
+            inventory.read_data_text(&module.name, config.data_limits.file_size)?;
+        owned.push(OwnedDataInput {
+            symbol: idx as u32,
+            name: module.name.clone(),
+            format: telora_wasm_gc::artifact::GcDataFormat::from_data_plan(format),
+            src_id: 0,
+            bytes: text.into_bytes(),
+        });
+    }
+    let data_refs = data_inputs_as_gc(&owned);
+    let options = telora_wasm_gc::static_eval::StaticEvalOptions {
+        limits: config.plugin_limits(),
+        disk_dir: inventory
+            .workspace()
+            .map(|ws| ws.root().join(".telora-cache/static-eval")),
+    };
+    telora_wasm_gc::static_eval::eval_static_bindings(mir, &data_refs, &options)?;
+    Ok(())
+}
+
 pub(crate) fn eval(
     context: PathBuf,
     module: &str,
@@ -434,6 +480,8 @@ pub(crate) fn eval(
     let mut inventory = Inventory::new(&context, module.starts_with("std/"))?;
     let root = inventory.select(module)?;
     let mut mir = solve_and_expand_export(&mut inventory, &root, export, false)?;
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    evaluate_statics_for_inventory(&mut mir, &inventory, &config)?;
     let sealed = mir.seal().map_err(|diagnostics| {
         mir.diagnostics
             .iter()
@@ -459,7 +507,6 @@ pub(crate) fn eval(
     })?;
     drop(timer);
 
-    let config = crate::execution_config_for(inventory.runtime_options())?;
     let engine = engine_with_fuel(config.request_fuel, config.memory_limit)?;
     let compiled = {
         let _timer = PhaseTimer::new("codegen_link");

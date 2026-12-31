@@ -1456,6 +1456,12 @@ fn function_type_index(
             };
             Ok(types.alloc_fn_type(params, res))
         }
+        Special::StaticDecode(target) => {
+            let b = ref_concrete(false, TY_BYTES);
+            let c = ref_concrete(false, crate::types::TY_I32_ARR);
+            let t = types.valtype(target, true);
+            Ok(types.alloc_fn_type(vec![b, c, ValType::I64], vec![t]))
+        }
         Special::JsonDecodeDirect(target) => {
             let b = ref_concrete(false, TY_BYTES);
             let t = types.valtype(target, true);

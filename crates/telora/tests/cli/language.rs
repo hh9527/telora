@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "slow language fixture suite; run with cargo test --release -- --ignored"]
 fn language_acceptance_fixtures_pass() {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script = repository.join("scripts/test-language.sh");

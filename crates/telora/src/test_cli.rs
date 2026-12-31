@@ -84,6 +84,8 @@ pub(crate) fn run(context: PathBuf, name: &str, pattern: Option<&str>) -> Result
         Err((Some(mir), _)) => mir,
         Err((None, msg)) => return Err(msg),
     };
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    crate::wasm_cli::evaluate_statics_for_inventory(&mut mir, &inventory, &config)?;
     let compiled = mir.seal().and_then(|sealed| {
         let telora_core::mir::ModuleTarget::Bound(module) = mir.roots[0] else {
             unreachable!("sealed root must be resolved");

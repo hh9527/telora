@@ -470,7 +470,7 @@ impl<'a> Parser<'a> {
             Token::Identifier => match self.contextual_word(0) {
                 Some(Token::Use) => is_ident_token(self.nth(1)),
                 Some(Token::Decl) => is_ident_token(self.nth(1)) && self.nth(2) == Token::Colon,
-                Some(Token::Data) => {
+                Some(Token::Data) | Some(Token::Static) => {
                     is_module
                         && (is_ident_token(self.nth(1))
                             || matches!(self.nth(1), Token::Colon | Token::Equal))
@@ -688,6 +688,7 @@ pub(crate) fn is_ident_token(tok: Token) -> bool {
             | Token::Pub
             | Token::Use
             | Token::Data
+            | Token::Static
             | Token::Import
             | Token::As
             | Token::StructInitializer

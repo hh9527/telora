@@ -33,6 +33,8 @@ pub(crate) fn execute(
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    let config = crate::execution_config_for(inventory.runtime_options())?;
+    evaluate_statics_for_inventory(&mut mir, &inventory, &config)?;
     let sealed = mir.seal().map_err(|ds| {
         ds.iter()
             .map(|d| mir.sources.render(d))
@@ -54,7 +56,6 @@ pub(crate) fn execute(
     })?;
     drop(frontend);
 
-    let config = crate::execution_config_for(inventory.runtime_options())?;
     let compiled = {
         let _timer = PhaseTimer::new("codegen_link");
         telora_wasm_gc::compile_service(&executable)?

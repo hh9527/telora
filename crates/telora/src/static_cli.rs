@@ -108,7 +108,20 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
         || !mir.type_unknowns.is_empty()
         || !mir.type_conflicts.is_empty()
         || unproven_bounds != 0;
-    let (sealed, seal_diagnostics) = if static_failed {
+    let mut static_eval_error = None;
+    if !types_only && !static_failed && !mir.static_bindings.is_empty() {
+        match crate::execution_config_for(inventory.runtime_options()) {
+            Ok(cfg) => {
+                if let Err(msg) =
+                    crate::wasm_cli::evaluate_statics_for_inventory(&mut mir, &inventory, &cfg)
+                {
+                    static_eval_error = Some(msg);
+                }
+            }
+            Err(msg) => static_eval_error = Some(msg),
+        }
+    }
+    let (sealed, seal_diagnostics) = if static_failed || static_eval_error.is_some() {
         (None, vec![])
     } else {
         match mir.seal() {
@@ -116,6 +129,9 @@ pub fn check(context: PathBuf, args: crate::CheckArgs, schema: &str) -> Result<i
             Err(diagnostics) => (None, diagnostics),
         }
     };
+    if let Some(msg) = static_eval_error {
+        return Err(msg);
+    }
     let static_failed = static_failed || !seal_diagnostics.is_empty();
     let static_seconds = started.elapsed().as_secs_f64();
     if let (Some(path), Some(sealed)) = (&args.dump_types_layout, &sealed) {

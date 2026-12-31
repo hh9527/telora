@@ -1389,6 +1389,7 @@ fn classify_word(word: &str) -> (Token, Option<Token>) {
         "decl" => (Token::Identifier, Some(Token::Decl)),
         "use" => (Token::Identifier, Some(Token::Use)),
         "data" => (Token::Identifier, Some(Token::Data)),
+        "static" => (Token::Identifier, Some(Token::Static)),
         "json" => (Token::Identifier, Some(Token::Json)),
         "yaml" => (Token::Identifier, Some(Token::Yaml)),
         "toml" => (Token::Identifier, Some(Token::Toml)),

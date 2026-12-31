@@ -27,6 +27,11 @@ impl Emitter<'_> {
             .any(|&it| matches!(self.mir.hir[it.index()].kind, HirKind::Spread));
 
         if !has_spread {
+            if let Some(hoisted) =
+                self.try_emit_const_primitive_array(node, ty, elem_ty, view_w, arr_w, &items)?
+            {
+                return Ok(hoisted);
+            }
             let mut vals = Vec::with_capacity(items.len());
             for item in items {
                 let v = self.expression(item)?;

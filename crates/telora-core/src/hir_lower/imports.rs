@@ -32,9 +32,14 @@ impl Lower<'_> {
                 node,
                 "trait and impl declarations are allowed only at module top level",
             )),
+            Some(Rule::StaticBinding) if !top => Err(self.error(
+                node,
+                "static bindings are allowed only at module top level",
+            )),
             Some(
                 Rule::DeclBinding
                 | Rule::DefBinding
+                | Rule::StaticBinding
                 | Rule::NativeBinding
                 | Rule::NativeTypeBinding
                 | Rule::TypeBinding

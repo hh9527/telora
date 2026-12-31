@@ -2680,3 +2680,117 @@ console.log("wildcard_js_ok");
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("wildcard_js_ok"));
 }
+
+#[test]
+fn static_bindings_emit_matching_values_in_js() {
+    use telora_core::mir::ModuleTarget;
+    use telora_core::module_resolve::{self, ModuleSpec};
+    use telora_core::static_sources::{BUILTINS, native_module};
+    use telora_core::{symbol_resolve, type_resolve};
+    use telora_wasm_gc::static_eval::{StaticEvalOptions, eval_static_bindings};
+
+    let source = r#"
+use std::array as array;
+use std::dict as dict;
+
+type Info = struct {
+    name: String,
+    nums: Array(Int),
+    meta: Dict(Int),
+    tag: Option(Int),
+    flag: Bool,
+};
+
+def build_nums: Fn(Int) -> Array(Int) = fn(n) {
+    array::init(n, fn(i) { i * 2 - 5 })
+};
+
+static INFO: Info = {
+    name: "hello-静态",
+    nums: build_nums(100),
+    meta: dict::from_pairs([("b", 2), ("a", 1)]),
+    tag: Some(77),
+    flag: True,
+};
+
+pub def answer: (String, Int, Int, Int, Int, Bool) = (
+    INFO.name,
+    array::length(INFO.nums),
+    match array::get(INFO.nums, 99) { Some(v) => v, None => -999 },
+    match dict::get(INFO.meta, "a") { Some(v) => v, None => -1 },
+    match INFO.tag { Some(v) => v, None => -1 },
+    INFO.flag,
+);
+"#;
+    let mut specs = Vec::new();
+    let mut texts = BTreeMap::new();
+    for &(name, text) in BUILTINS {
+        specs.push(ModuleSpec {
+            native: native_module(name),
+            name: name.to_owned(),
+            kind: telora_core::mir::ModuleKind::Source,
+            implicit_imports: if name == "std/prelude" {
+                vec![]
+            } else {
+                vec!["std/prelude".into()]
+            },
+        });
+        texts.insert(name.to_owned(), text.to_owned());
+    }
+    specs.push(ModuleSpec {
+        native: None,
+        name: "app/main".to_owned(),
+        kind: telora_core::mir::ModuleKind::Source,
+        implicit_imports: vec!["std/prelude".into()],
+    });
+    texts.insert("app/main".to_owned(), source.to_owned());
+    let mut mir = module_resolve::resolve(specs, &["app/main".to_owned()], |_, name| {
+        texts.get(name).cloned().ok_or_else(|| format!("missing {name}"))
+    });
+    symbol_resolve::resolve(&mut mir);
+    type_resolve::resolve(&mut mir);
+    assert!(mir.diagnostics.is_empty(), "diags: {:?}", mir.diagnostics);
+    eval_static_bindings(&mut mir, &[], &StaticEvalOptions::default()).expect("eval static");
+    let sealed = mir.seal().expect("seal");
+    let ModuleTarget::Bound(root_id) = mir.roots[0] else {
+        panic!("root unbound");
+    };
+    let sym = *mir.exports[root_id.index()]
+        .iter()
+        .find(|s| mir.symbols[s.index()].name == "answer")
+        .expect("export answer");
+    let exe = sealed.seal_export(sym).expect("seal export");
+    let bundle = compile_exports_with_options(
+        &[("answer", &exe)],
+        &CompileJsOptions {
+            format: JsModuleFormat::Iife,
+            ..CompileJsOptions::default()
+        },
+    )
+    .expect("compile js");
+    assert!(
+        !bundle.source.contains("build_nums"),
+        "build_nums should be eliminated from JS output"
+    );
+    let driver = format!(
+        r#"
+import assert from "node:assert/strict";
+const factory = new Function("return " + {code})();
+const m = factory({{}});
+assert.deepEqual(m.answer, ["hello-静态", 100, 193, 1, 77, true]);
+console.log("static_js_ok");
+"#,
+        code = serde_json::to_string(&bundle.source).unwrap()
+    );
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", &driver])
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("static_js_ok"));
+}

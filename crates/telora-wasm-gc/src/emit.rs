@@ -81,6 +81,14 @@ impl<'a> Emitter<'a> {
                 let loc_idx = params.len() as u32 - 1;
                 (params, Some(loc_idx))
             }
+            Special::StaticDecode(_) => (
+                vec![
+                    ref_concrete(false, TY_BYTES),
+                    ref_concrete(false, crate::types::TY_I32_ARR),
+                    ValType::I64,
+                ],
+                Some(2),
+            ),
             Special::JsonDecodeDirect(_) => (
                 vec![
                     ref_concrete(false, TY_BYTES),
@@ -753,6 +761,10 @@ pub fn compile_function(
     let mut emit = Emitter::new(mir, plan, types, data, key)?;
     match key.special {
         Special::Unboxed => emit.emit_unboxed_closure()?,
+        Special::StaticDecode(target) => {
+            let v = emit.emit_static_decode(target)?;
+            emit.push_local(v);
+        }
         Special::JsonDecodeDirect(target) => emit.emit_json_decode_direct(target)?,
         Special::JsonEncodeDirect(src) => emit.emit_json_encode_direct(src)?,
         Special::JsonSink => emit.emit_json_sink_closure()?,
