@@ -809,8 +809,9 @@ impl Emitter<'_> {
             HirKind::Binary(op @ (B::And | B::Or)) => {
                 let lhs = child(self.mir, node, Role::Left)?;
                 let rhs = child(self.mir, node, Role::Right)?;
-                let out = self.eval_bool_depth(lhs, depth + 1)?;
-                self.emit(I::LocalGet(out));
+                let l = self.eval_bool_depth(lhs, depth + 1)?;
+                let out = self.local(ValType::I32);
+                self.extend([I::LocalGet(l), I::LocalTee(out)]);
                 if op == B::Or {
                     self.emit(I::I32Eqz);
                 }

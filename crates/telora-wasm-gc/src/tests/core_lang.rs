@@ -846,3 +846,37 @@ pub def answer: Bool =
         GcValue::Bool(true)
     );
 }
+
+#[test]
+fn unboxed_bool_param_short_circuit_preserves_param() {
+    assert_eq!(
+        eval_val(
+            r#"
+def test_and: Fn(Bool, Int) -> Int = fn(flag, x) {
+    if flag && x >= 0 {
+        100
+    } else {
+        if flag { 1 } else { 2 }
+    }
+};
+
+def test_or: Fn(Bool, Int) -> Int = fn(flag, x) {
+    if flag || x >= 0 {
+        if flag { 10 } else { 20 }
+    } else {
+        30
+    }
+};
+
+pub def answer: Bool =
+    test_and(True, -1) == 1
+    && test_and(True, 5) == 100
+    && test_and(False, -1) == 2
+    && test_or(False, 5) == 20
+    && test_or(True, -1) == 10
+    && test_or(False, -1) == 30;
+"#
+        ),
+        GcValue::Bool(true)
+    );
+}
